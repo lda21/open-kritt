@@ -1,0 +1,370 @@
+import json
+import string
+
+import pytest
+
+from open_kritt_engine.assessments.catalog import load_catalog
+from open_kritt_engine.assessments.evidence import EvidenceRoot, normalize_evidence_item
+from open_kritt_engine.assessments.ranking import (
+    RANKING_BATCH_SIZE,
+    anchor_item,
+    build_ranking_prompt,
+    check_ranking_output,
+    merge_ranked_order,
+    next_ranking_batch,
+    ranking_batches_needed,
+    ranking_candidates,
+    ranking_item,
+    ranking_schema,
+)
+from open_kritt_engine.assessments.schemas import AssessmentOutputError, schema_errors
+from open_kritt_engine.assessments.validation import (
+    build_validation_prompt,
+    check_validation_output,
+    is_secret_finding,
+    validation_claim,
+    validation_schema,
+)
+
+CATALOG = load_catalog()
+KNOWN = frozenset({"CWE-89", "CWE-79", "CWE-798"})
+HELPER = "_kritt_extractor_helper"
+
+
+def record(identifier=1, **overrides):
+    value = {
+        "id": identifier,
+        "cwe": "CWE-89",
+        "finding_class": "vulnerability",
+        "asvs_requirements": ["V1.2.4"],
+        "is_canonical": True,
+        "validation_verdict": None,
+        "validation": None,
+        "rank": None,
+        "impact_level": None,
+        "severity": None,
+        "finding": {
+            "title": "SQL injection in item lookup",
+            "summary": "The id is concatenated into a query.",
+            "finding_class": "vulnerability",
+            "cwe": "CWE-89",
+            "asvs_requirements": ["V1.2.4"],
+            "file_path": "src/app.py",
+            "line": 5,
+            "evidence_locations": ["src/app.py:5"],
+            "preconditions": ["endpoint reachable"],
+            "assumptions": [],
+            "explanation": "ORIGINAL-EXPLANATION-TEXT",
+            "attack_scenario": "ORIGINAL-ATTACK-SCENARIO",
+            "trigger_flow": ["src/app.py:4 handler - reads id", "src/app.py:5 handler - builds query"],
+            "confidence": "high",
+            "verification_needed": "none",
+            "vulnerability_type": "SQL injection",
+        },
+    }
+    value.update(overrides)
+    return value
+
+
+def item(description="checked"):
+    return {
+        "kind": "location",
+        "path": "src/app.py",
+        "line_start": 5,
+        "line_end": 5,
+        "snippet": "db.query(query_text)",
+        "pattern": "",
+        "path_glob": "",
+        "expectation": "match",
+        "description": description,
+    }
+
+
+def fake_verify(items, root):
+    out = []
+    for raw in items:
+        verified = root.available and raw.get("description") != "unverified"
+        status = "verified" if verified else ("unverifiable" if not root.available else "not_verified")
+        out.append(
+            {**normalize_evidence_item(raw), "verified": verified, "verification": {"status": status, "reason": "x"}}
+        )
+    return out
+
+
+def payload(**overrides):
+    value = {
+        HELPER: True,
+        "verdict": "confirmed",
+        "verdict_reasoning": "Traced the id parameter to the query.",
+        "reachable": "yes",
+        "attacker_control": "the id parameter",
+        "evidence": [item()],
+        "finding_class": "vulnerability",
+        "cwe": "CWE-89",
+        "asvs_requirements": ["V1.2.4"],
+        "summary": "User input is concatenated into SQL.",
+        "preconditions": [],
+        "assumptions": [],
+        "verification_steps": ["Read the handler"],
+    }
+    value.update(overrides)
+    return value
+
+
+def check(value, *, root, final=False, target=None):
+    return check_validation_output(
+        value,
+        record=target or record(),
+        catalog=CATALOG,
+        known_cwe_ids=KNOWN,
+        evidence_root=root,
+        final_attempt=final,
+        verify=fake_verify,
+    )
+
+
+@pytest.fixture
+def root(tmp_path):
+    return EvidenceRoot(tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# Validation
+# ---------------------------------------------------------------------------
+
+
+def test_validation_payload_matches_schema():
+    assert schema_errors(payload(), validation_schema()) == []
+
+
+def test_confirmed_with_verified_evidence_is_kept(root):
+    result = check(payload(), root=root)
+    assert result["verdict"] == "confirmed"
+    assert result["model_verdict"] == "confirmed"
+    assert result["downgrade_reason"] is None
+    assert result["verified_evidence_count"] == 1
+    assert result["cwe_status"] == "known"
+    assert result["asvs_requirements"] == ["V1.2.4"]
+    assert result["post_check_notes"] == []
+
+
+def test_schema_errors_raise_even_on_the_final_attempt(root):
+    with pytest.raises(AssessmentOutputError):
+        check(payload(verdict="probably"), root=root, final=True)
+    with pytest.raises(AssessmentOutputError):
+        check({**payload(), "extra": 1}, root=root, final=True)
+
+
+def test_unverified_confirmation_is_feedback_then_downgraded(root):
+    value = payload(evidence=[item("unverified")])
+    with pytest.raises(AssessmentOutputError) as raised:
+        check(value, root=root)
+    assert raised.value.errors[0].startswith("verdict confirmed requires at least one evidence item")
+    result = check(value, root=root, final=True)
+    assert result["verdict"] == "inconclusive"
+    assert result["model_verdict"] == "confirmed"
+    assert result["downgrade_reason"] == "confirmed verdict had no verified evidence after retries"
+    assert result["post_check_notes"][-1].startswith("verdict downgraded from confirmed to inconclusive")
+
+
+def test_unreadable_workspace_downgrades_without_feedback():
+    result = check(payload(), root=EvidenceRoot(None))
+    assert result["verdict"] == "inconclusive"
+    assert result["downgrade_reason"].startswith("evidence_unverifiable")
+
+
+def test_invalid_mapping_is_feedback_then_dropped_with_notes(root):
+    value = payload(cwe="SQL injection", asvs_requirements=["V1.2.4", "V99.9.9", "4.2"])
+    with pytest.raises(AssessmentOutputError) as raised:
+        check(value, root=root)
+    assert len(raised.value.errors) == 2
+    result = check(value, root=root, final=True, target=record(cwe="CWE-79"))
+    assert result["cwe"] == "CWE-79"
+    assert result["asvs_requirements"] == ["V1.2.4"]
+    assert result["post_check_notes"] == [
+        "invalid cwe from the validator was dropped; kept CWE-79",
+        "dropped invalid ASVS identifiers: V99.9.9, 4.2",
+    ]
+
+
+def test_invalid_evidence_shape_is_feedback(root):
+    with pytest.raises(AssessmentOutputError) as raised:
+        check(payload(verdict="false_positive", evidence=[{**item(), "line_start": 0}]), root=root)
+    assert "evidence[0]: line_start must be >= 1 and line_end >= line_start" in raised.value.errors
+
+
+def test_other_verdicts_do_not_need_evidence(root):
+    for verdict in ("false_positive", "needs_runtime", "needs_human", "inconclusive"):
+        result = check(payload(verdict=verdict, evidence=[]), root=root)
+        assert result["verdict"] == verdict
+
+
+def test_secret_findings_have_secret_like_tokens_masked(root):
+    alphabet = string.ascii_letters + string.digits
+    token = "".join(alphabet[(index * 11) % len(alphabet)] for index in range(32))
+    secret_record = record(cwe="CWE-798")
+    result = check(payload(summary=f"The key {token} is hard-coded.", cwe="CWE-798"), root=root, target=secret_record)
+    assert token not in json.dumps(result)
+    assert is_secret_finding(secret_record)
+    plain = check(payload(summary=f"Token {token} appears."), root=root)
+    assert token in plain["summary"]
+
+
+def test_claim_omits_the_original_reasoning():
+    claim = validation_claim(record())
+    assert set(claim) == {
+        "title",
+        "summary",
+        "finding_class",
+        "cwe",
+        "asvs_requirements",
+        "file_path",
+        "line",
+        "evidence_locations",
+        "preconditions",
+        "assumptions",
+    }
+    prompt = build_validation_prompt(target_context="repo at abc", record=record(), catalog=CATALOG, asvs_level=2)
+    assert "Claim JSON:" in prompt
+    assert "ORIGINAL-EXPLANATION-TEXT" not in prompt
+    assert "ORIGINAL-ATTACK-SCENARIO" not in prompt
+    assert "builds query" not in prompt
+    assert "V1.2.4" in prompt
+
+
+def test_prompt_guidance_depends_on_class_and_secret_status():
+    component = record(finding_class="vulnerable_component", cwe="CWE-1395")
+    prompt = build_validation_prompt(target_context="t", record=component, catalog=CATALOG, asvs_level=1)
+    assert "third-party component" in prompt
+    secret = record(cwe="CWE-798", finding_class="insecure_configuration")
+    prompt = build_validation_prompt(target_context="t", record=secret, catalog=CATALOG, asvs_level=1)
+    assert "Never reproduce the credential value" in prompt
+
+
+# ---------------------------------------------------------------------------
+# Ranking
+# ---------------------------------------------------------------------------
+
+
+def ranking(identifier, rank, impact="high"):
+    return {
+        "id": identifier,
+        "rank": rank,
+        "impact_level": impact,
+        "finding_class": "vulnerability",
+        "exploitability": "likely",
+        "attack_vector": "network",
+        "privileges_required": "none",
+        "user_interaction": "none",
+        "confidentiality_impact": "high",
+        "integrity_impact": "low",
+        "availability_impact": "none",
+        "preconditions": [],
+        "reasoning": "reachable",
+        "root_bug": "string-built query",
+        "summary": "summary",
+    }
+
+
+def ranker_payload(rankings):
+    return {HELPER: True, "rankings": rankings}
+
+
+def test_ranking_candidates_skip_duplicates_and_false_positives():
+    records = [
+        record(3),
+        record(1, is_canonical=False),
+        record(2, validation_verdict="false_positive"),
+        record(4, validation_verdict="inconclusive"),
+    ]
+    assert [item["id"] for item in ranking_candidates(records)] == [3, 4]
+
+
+def test_next_batch_returns_anchors_in_rank_order_and_bounded_targets():
+    records = [record(identifier) for identifier in range(1, 8)]
+    records[4]["rank"] = 2
+    records[5]["rank"] = 1
+    anchors, targets = next_ranking_batch(records, batch_size=3)
+    assert [item["id"] for item in anchors] == [6, 5]
+    assert [item["id"] for item in targets] == [1, 2, 3]
+    assert ranking_batches_needed(records, batch_size=3) == 2
+    assert ranking_batches_needed(records) == 1
+    assert RANKING_BATCH_SIZE == 50
+
+
+def test_ranking_item_prefers_validated_values():
+    value = record(
+        validation_verdict="confirmed",
+        validation={"summary": "validated", "cwe": "CWE-564", "reachable": "yes", "verdict_reasoning": "traced"},
+    )
+    item_value = ranking_item(value)
+    assert item_value["summary"] == "validated"
+    assert item_value["cwe"] == "CWE-564"
+    assert item_value["explanation"] == "traced"
+    assert item_value["exploitable"] == "independent validation verdict: confirmed; reachable: yes"
+    assert item_value["trigger_flow"] == "src/app.py:4 handler - reads id -> src/app.py:5 handler - builds query"
+    assert ranking_item(record())["exploitable"] == "not independently validated"
+    anchor = anchor_item(record(impact_level="high", severity={"root_bug": "query building"}))
+    assert (anchor["impact_level"], anchor["root_bug"]) == ("high", "query building")
+
+
+def test_ranking_prompt_uses_the_neutral_ranker_contract():
+    prompt = build_ranking_prompt(
+        target_context="repo at abc",
+        ranker_text="",
+        anchors=[record(9, rank=1, impact_level="high")],
+        targets=[record(1)],
+    )
+    assert "Target findings JSON:" in prompt
+    assert ranking_schema()["required"] == [HELPER, "rankings"]
+
+
+def test_merge_places_targets_at_their_positions_and_keeps_anchor_order():
+    merged = merge_ranked_order([{"id": 1, "rank": 1}, {"id": 2, "rank": 3}], [10, 11])
+    assert [identifier for identifier, _ in merged] == [1, 10, 2, 11]
+    merged = merge_ranked_order([{"id": 3, "rank": 4}], [10, 11, 12])
+    assert [identifier for identifier, _ in merged] == [10, 11, 12, 3]
+    assert [identifier for identifier, _ in merge_ranked_order([], [5, 6])] == [5, 6]
+
+
+def test_check_ranking_output_returns_consecutive_ranks_for_anchors_and_targets():
+    anchors = [record(10, rank=1, impact_level="critical"), record(11, rank=2, impact_level="medium")]
+    targets = [record(1), record(2)]
+    updates = check_ranking_output(
+        ranker_payload([ranking(2, 4, "low"), ranking(1, 2)]),
+        anchors=anchors,
+        targets=targets,
+        ranker={"id": 7, "name": "Neutral"},
+    )
+    assert [(update["id"], update["rank"]) for update in updates] == [(10, 1), (1, 2), (11, 3), (2, 4)]
+    assert set(updates[0]) == {"id", "rank"}
+    target = updates[1]
+    assert target["impact_level"] == "high"
+    assert target["severity"]["ranker_mode"] == "neutral"
+    assert target["severity"]["ranker_id"] == 7
+    assert target["severity"]["requested_rank"] == 2
+    assert target["severity"]["root_bug"] == "string-built query"
+
+
+def test_rank_outside_the_merged_list_is_rejected():
+    with pytest.raises(AssessmentOutputError) as raised:
+        check_ranking_output(
+            ranker_payload([ranking(1, 1), ranking(2, 4)]), anchors=[record(10, rank=1)], targets=[record(1), record(2)]
+        )
+    assert raised.value.errors == ["rankings[1].rank 4 for id 2 is outside 1..3"]
+
+
+@pytest.mark.parametrize(
+    "rankings",
+    [
+        [ranking(1, 1)],
+        [ranking(1, 1), ranking(2, 1)],
+        [ranking(1, 1), ranking(2, 2), ranking(10, 3)],
+        [ranking(1, 0), ranking(2, 2)],
+        [{**ranking(1, 1), "impact_level": "severe"}, ranking(2, 2)],
+    ],
+)
+def test_ranker_validation_errors_become_feedback(rankings):
+    with pytest.raises(AssessmentOutputError) as raised:
+        check_ranking_output(ranker_payload(rankings), anchors=[record(10, rank=1)], targets=[record(1), record(2)])
+    assert raised.value.errors
