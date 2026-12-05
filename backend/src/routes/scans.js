@@ -20,6 +20,7 @@ import { lockWorkflowForScan } from '../lib/workflowLocks.js';
 import { lockPostScriptForScan } from '../lib/postScriptLocks.js';
 import { lockAgentSkillForScan } from '../lib/agentSkillLocks.js';
 import { lockScanForMutation } from '../lib/scanLocks.js';
+import { listScanJobAuditEvents, parseJobAuditQuery } from '../lib/jobAudit.js';
 import {
   createFindingExport,
   createFindingExportLimiter,
@@ -119,6 +120,7 @@ export async function deleteScanOwnedData(tx, scanId) {
   await tx.supplementalPostScriptRun.deleteMany({ where: { scanId } });
   await tx.stepMetadata.deleteMany({ where: { scanId } });
   await tx.postProcessMetadata.deleteMany({ where: { scanId } });
+  await tx.jobAuditEvent.deleteMany({ where: { scanId } });
   await tx.vulnerability.deleteMany({ where: { scanId } });
   await tx.stepResult.deleteMany({ where: { scanId } });
   await tx.scan.delete({ where: { id: scanId } });
@@ -767,6 +769,20 @@ router.get('/:id/supplemental-post-script-runs', async (req, res, next) => {
     const scan = await prisma.scan.findUnique({ where: { id }, select: { id: true } });
     if (!scan) return res.status(404).json({ error: 'Scan not found.' });
     res.json(await listSupplementalPostScriptRuns(prisma, id));
+  } catch (e) {
+    next(e);
+  }
+});
+
+// GET /api/scans/:id/audit-events — append-only engine job audit trail.
+// Optional filters: jobId, jobKind, event; keyset pagination via cursor/limit/order.
+router.get('/:id/audit-events', async (req, res, next) => {
+  try {
+    const id = BigInt(req.params.id);
+    const filters = parseJobAuditQuery(req.query);
+    const scan = await prisma.scan.findUnique({ where: { id }, select: { id: true } });
+    if (!scan) return res.status(404).json({ error: 'Scan not found.' });
+    res.json(await listScanJobAuditEvents(prisma, id, filters));
   } catch (e) {
     next(e);
   }
