@@ -13,3 +13,12 @@ test('database init migrations do not drop columns or tables', () => {
     assert.doesNotMatch(sql, /\bDROP\s+(?:COLUMN|TABLE)\b/i, `${filename} must remain forward-only`);
   }
 });
+
+test('severity ranker mode migration is additive and keeps bug bounty as the default', () => {
+  const sql = fs.readFileSync(path.join(migrationDir, '035_severity_ranker_mode.sql'), 'utf8');
+
+  assert.match(sql, /ADD COLUMN IF NOT EXISTS mode text NOT NULL DEFAULT 'bug_bounty'/);
+  assert.match(sql, /ADD COLUMN IF NOT EXISTS severity_ranker_mode text NOT NULL DEFAULT 'bug_bounty'/);
+  assert.equal((sql.match(/IF NOT EXISTS \(\s*SELECT 1\s+FROM pg_constraint/g) || []).length, 2);
+  assert.doesNotMatch(sql, /DROP CONSTRAINT/i);
+});
