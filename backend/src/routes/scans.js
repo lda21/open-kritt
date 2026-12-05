@@ -16,6 +16,15 @@ import { repoDisplayName, serializeSupplementalPostScriptRun, serializeVulnerabi
 import { SCAN_STATUSES, extractExtraKeys } from '../lib/constants.js';
 import { localRepoNames } from '../lib/localRepos.js';
 import { assertModelSelectionAvailable } from '../lib/modelSelection.js';
+import {
+  assertCodexAccessProgramAvailable,
+  CODEX_ACCESS_PROGRAM_KEY,
+  hasCodexAccessProgramInput,
+  scanModelSelections,
+  storedCodexAccessProgram,
+  validateCodexAccessProgram,
+  withoutCodexAccessProgram,
+} from '../lib/codexAccessProgram.js';
 import { lockWorkflowForScan } from '../lib/workflowLocks.js';
 import { lockPostScriptForScan } from '../lib/postScriptLocks.js';
 import { lockAgentSkillForScan } from '../lib/agentSkillLocks.js';
@@ -667,6 +676,7 @@ export async function patchScanIfPresent(tx, scanId, body, { assertAvailable, av
     }
     data.configuration = configuration;
   }
+  await applyCodexAccessProgramUpdate(tx, { body, existing, runtimeData, data });
   Object.assign(data, runtimeData);
   if (Object.keys(data).length === 0) {
     throw new ValidationError([{ field: 'scan', message: 'Provide a status or runtime setting to update.' }]);
@@ -674,6 +684,51 @@ export async function patchScanIfPresent(tx, scanId, body, { assertAvailable, av
 
   const scan = await tx.scan.update({ where: { id: scanId }, data });
   return { kind: 'updated', scan };
+}
+
+// Validates a requested access-program change, and re-validates the stored
+// program whenever the scan's models change, so a scan can never be left with a
+// program that the catalog does not list for one of its Codex models.
+async function applyCodexAccessProgramUpdate(tx, { body, existing, runtimeData, data }) {
+  const requested = hasCodexAccessProgramInput(body);
+  const configuration =
+    data.configuration ??
+    (existing.configuration && typeof existing.configuration === 'object' && !Array.isArray(existing.configuration)
+      ? existing.configuration
+      : {});
+  const program = requested ? validateCodexAccessProgram(body) : storedCodexAccessProgram(configuration);
+  const modelsChanged =
+    data.configuration !== undefined ||
+    ['model', 'modelProvider', 'harness', 'modelOverrides'].some((key) =>
+      Object.prototype.hasOwnProperty.call(runtimeData, key)
+    );
+  if (program && (requested || modelsChanged)) {
+    const main = {
+      model: runtimeData.model ?? existing.model,
+      modelProvider: runtimeData.modelProvider ?? existing.modelProvider,
+      harness: runtimeData.harness ?? existing.harness,
+    };
+    const postProcessing = {
+      model: configuration.post_processing_model ?? main.model,
+      modelProvider: configuration.post_processing_model_provider ?? main.modelProvider,
+      harness: configuration.post_processing_harness ?? main.harness,
+    };
+    await assertCodexAccessProgramAvailable(
+      program,
+      scanModelSelections({
+        main,
+        postProcessing,
+        modelOverrides: runtimeData.modelOverrides ?? existing.modelOverrides,
+      }),
+      { getCatalog: (provider) => tx.modelCatalog.findUnique({ where: { provider } }) }
+    );
+  }
+  if (requested) {
+    data.configuration = {
+      ...withoutCodexAccessProgram(configuration),
+      ...(program ? { [CODEX_ACCESS_PROGRAM_KEY]: program } : {}),
+    };
+  }
 }
 
 export async function deleteScanIfSafe(tx, scanId) {
@@ -955,6 +1010,16 @@ router.post('/', async (req, res, next) => {
     const valid = validateScan(req.body, { localNames: localRepoNames() });
     await assertModelSelectionAvailable(valid);
     await assertSelectionAvailable(assertModelSelectionAvailable, valid.postProcessingSelection, 'post_processing');
+    const codexAccessProgram = validateCodexAccessProgram(req.body, valid.configuration);
+    await assertCodexAccessProgramAvailable(
+      codexAccessProgram,
+      scanModelSelections({
+        main: valid,
+        postProcessing: valid.postProcessingSelection,
+        modelOverrides: valid.modelOverrides,
+      }),
+      { getCatalog: (provider) => prisma.modelCatalog.findUnique({ where: { provider } }) }
+    );
     const activeScanCount = await prisma.scan.count({ where: { status: { in: ACTIVE_SCAN_STATUSES } } });
     const launchDecision = scanLaunchDecision(req.body, activeScanCount);
     if (launchDecision.kind === 'choice-required') {
@@ -970,10 +1035,9 @@ router.post('/', async (req, res, next) => {
       });
     }
 
-    const configurationObject =
-      valid.configuration && typeof valid.configuration === 'object' && !Array.isArray(valid.configuration)
-        ? valid.configuration
-        : {};
+    // Access-program keys are never taken from the raw configuration: only the
+    // value validated against the catalog above is stored.
+    const configurationObject = withoutCodexAccessProgram(valid.configuration);
     const configuredPostScriptIds = [
       ...new Set(
         [
@@ -1103,6 +1167,7 @@ router.post('/', async (req, res, next) => {
             post_script_ids: configuredPostScriptIds,
             agent_skill_ids: configuredAgentSkillIds,
             post_processing_thinking_effort: valid.postProcessingThinkingEffort,
+            ...(codexAccessProgram ? { [CODEX_ACCESS_PROGRAM_KEY]: codexAccessProgram } : {}),
             ...(valid.postProcessingModelOverride
               ? {
                   post_processing_model: valid.postProcessingSelection.model,
