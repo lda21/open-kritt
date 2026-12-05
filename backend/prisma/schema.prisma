@@ -448,3 +448,149 @@ model JobAuditEvent {
   @@map("job_audit_events")
   @@schema("workflows")
 }
+
+/// Security assessment over one or more completed scans of the same revision
+/// (database/init/036_security_assessments.sql). The engine advances `stage`;
+/// the backend creates rows, accepts tool runs and changes `status`.
+model SecurityAssessment {
+  id             BigInt    @id @default(autoincrement())
+  name           String
+  repoFull       String    @map("repo_full")
+  commitSha      String?   @map("commit_sha")
+  status         String    @default("pending")
+  stage          String    @default("collect")
+  scanIds        BigInt[]  @default([]) @map("scan_ids")
+  asvsLevel      Int       @default(2) @map("asvs_level")
+  configuration  Json      @default("{}")
+  model          String?
+  modelProvider  String?   @map("model_provider")
+  harness        String?
+  thinkingEffort String?   @map("thinking_effort")
+  report         Json?
+  reportMarkdown String?   @map("report_markdown")
+  error          String?
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  startedAt      DateTime? @map("started_at") @db.Timestamptz(6)
+  completedAt    DateTime? @map("completed_at") @db.Timestamptz(6)
+
+  @@index([status, updatedAt, id], map: "security_assessments_queue_idx")
+  @@index([createdAt(sort: Desc), id(sort: Desc)], map: "security_assessments_created_idx")
+  @@map("security_assessments")
+  @@schema("public")
+}
+
+/// Deterministic tool output imported into an assessment. `raw` holds the
+/// upload with secret-bearing fields removed; `rawSha256` hashes the original.
+model AssessmentToolRun {
+  id                BigInt   @id @default(autoincrement())
+  assessmentId      BigInt   @map("assessment_id")
+  toolName          String   @map("tool_name")
+  toolVersion       String?  @map("tool_version")
+  category          String
+  inputFormat       String   @map("input_format")
+  targetDescription String?  @map("target_description")
+  raw               Json?
+  rawSha256         String   @map("raw_sha256")
+  rawBytes          Int      @default(0) @map("raw_bytes")
+  status            String   @default("pending")
+  error             String?
+  findingCount      Int      @default(0) @map("finding_count")
+  summary           Json     @default("{}")
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+
+  @@index([assessmentId, id], map: "assessment_tool_runs_assessment_idx")
+  @@map("assessment_tool_runs")
+  @@schema("workflows")
+}
+
+/// A collected finding (member-scan canonical finding or tool finding) in the
+/// structured finding contract, with dedupe, validation and ranking results.
+model AssessmentFinding {
+  id                    BigInt   @id @default(autoincrement())
+  assessmentId          BigInt   @map("assessment_id")
+  sourceKind            String   @map("source_kind")
+  sourceScanId          BigInt?  @map("source_scan_id")
+  sourceVulnerabilityId BigInt?  @map("source_vulnerability_id")
+  sourceWorkflowId      BigInt?  @map("source_workflow_id")
+  sourceWorkflowName    String?  @map("source_workflow_name")
+  sourceToolRunId       BigInt?  @map("source_tool_run_id")
+  finding               Json     @default("{}")
+  fingerprint           String?
+  clusterId             String?  @map("cluster_id")
+  isCanonical           Boolean? @map("is_canonical")
+  canonicalId           BigInt?  @map("canonical_id")
+  dedupeMethod          String?  @map("dedupe_method")
+  dedupeReason          String?  @map("dedupe_reason")
+  validationVerdict     String?  @map("validation_verdict")
+  validation            Json?
+  cwe                   String?
+  cweStatus             String?  @map("cwe_status")
+  asvsRequirements      String[] @default([]) @map("asvs_requirements")
+  findingClass          String?  @map("finding_class")
+  impactLevel           String?  @map("impact_level")
+  rank                  Int?
+  severity              Json?
+  createdAt             DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt             DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+
+  @@index([assessmentId, id], map: "assessment_findings_assessment_idx")
+  @@map("assessment_findings")
+  @@schema("workflows")
+}
+
+/// Consolidated ASVS requirement decision for one assessment.
+model AssessmentRequirement {
+  assessmentId       BigInt   @map("assessment_id")
+  requirementId      String   @map("requirement_id")
+  sectionId          String?  @map("section_id")
+  chapterId          String?  @map("chapter_id")
+  level              Int?
+  status             String
+  reason             String?
+  verificationMethod String?  @map("verification_method")
+  needsRuntime       Boolean  @default(false) @map("needs_runtime")
+  needsHuman         Boolean  @default(false) @map("needs_human")
+  evidence           Json     @default("[]")
+  findingIds         BigInt[] @default([]) @map("finding_ids")
+  rationale          String?
+  decidedBy          String   @map("decided_by")
+  details            Json     @default("{}")
+  updatedAt          DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+
+  @@id([assessmentId, requirementId])
+  @@map("assessment_requirements")
+  @@schema("workflows")
+}
+
+/// Resumable assessment stage job (model or deterministic) or stage plan row.
+model AssessmentJob {
+  id                 BigInt    @id @default(autoincrement())
+  assessmentId       BigInt    @map("assessment_id")
+  stage              String
+  targetKey          String    @map("target_key")
+  kind               String    @default("model")
+  target             Json      @default("{}")
+  status             String    @default("pending")
+  attempts           Int       @default(0)
+  availableAt        DateTime  @default(now()) @map("available_at") @db.Timestamptz(6)
+  rateLimitDeferrals Int       @default(0) @map("rate_limit_deferrals")
+  promptSha256       String?   @map("prompt_sha256")
+  promptFilled       String?   @map("prompt_filled")
+  outputJson         Json?     @map("output_json")
+  error              String?
+  rawTokenUsage      Json?     @map("raw_token_usage")
+  runTimeMs          BigInt?   @map("run_time_ms")
+  model              String?
+  harness            String?
+  startedAt          DateTime? @map("started_at") @db.Timestamptz(6)
+  finishedAt         DateTime? @map("finished_at") @db.Timestamptz(6)
+  createdAt          DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+
+  @@unique([assessmentId, stage, targetKey], map: "assessment_jobs_target_key")
+  @@index([assessmentId, stage, status, availableAt, id], map: "assessment_jobs_queue_idx")
+  @@map("assessment_jobs")
+  @@schema("workflows")
+}
