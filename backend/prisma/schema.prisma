@@ -422,3 +422,25 @@ model Triage {
   @@map("triage")
   @@schema("workflows")
 }
+
+/// Append-only engine audit trail: one row per job event (attempt started or
+/// finished, retry feedback applied, job finished). Written by the engine with
+/// raw SQL; the backend only reads rows and deletes them with their scan.
+model JobAuditEvent {
+  id           BigInt   @id @default(autoincrement())
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  scanId       BigInt?  @map("scan_id")
+  assessmentId BigInt?  @map("assessment_id")
+  jobKind      String   @map("job_kind")
+  jobId        BigInt?  @map("job_id")
+  attempt      Int?
+  event        String
+  payload      Json     @default("{}")
+
+  @@index([scanId, id], map: "job_audit_events_scan_idx")
+  @@index([scanId, jobKind, jobId, id], map: "job_audit_events_scan_job_idx")
+  @@index([assessmentId, id], map: "job_audit_events_assessment_idx")
+  @@index([createdAt], map: "job_audit_events_created_at_idx")
+  @@map("job_audit_events")
+  @@schema("workflows")
+}
