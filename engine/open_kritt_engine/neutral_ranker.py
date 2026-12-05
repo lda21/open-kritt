@@ -50,6 +50,13 @@ BUG_BOUNTY_RANKER_MODE = "bug_bounty"
 RANKER_MODES = (BUG_BOUNTY_RANKER_MODE, NEUTRAL_RANKER_MODE)
 SEVERITY_RANKER_MODE_COLUMN = "severity_ranker_mode"
 NEUTRAL_RANKER_PROMPT_TEMPLATE = "anchored-neutral-ranker"
+# Findings ranked per neutral batch. Each neutral ranking carries about a dozen
+# structured fields (impact, exploitability, CIA impact, preconditions,
+# reasoning), roughly four times the bug bounty ranking, so a batch of the bug
+# bounty size produces a final answer near common per-response output limits
+# and is more likely to come back as malformed JSON. Already-ranked findings
+# remain anchors for later batches, so smaller batches keep one scale.
+NEUTRAL_RANKER_BATCH_SIZE = 20
 
 IMPACT_LEVELS = ("critical", "high", "medium", "low", "informational")
 FINDING_CLASSES = ("vulnerability", "missing_control", "insecure_configuration", "vulnerable_component")
@@ -595,6 +602,17 @@ class NeutralRankerBatch:
             model=model,
             prompt_filled=self.prompt,
         )
+
+
+def ranker_batch_size_for_scan(scan: dict[str, Any], default: int) -> int:
+    """Targets per ranker batch: smaller for neutral scans, ``default`` otherwise.
+
+    Raises :class:`RankerConfigurationError` for an unknown mode.
+    """
+
+    if severity_ranker_mode(scan) == NEUTRAL_RANKER_MODE:
+        return min(default, NEUTRAL_RANKER_BATCH_SIZE)
+    return default
 
 
 def neutral_ranker_batch_for_scan(

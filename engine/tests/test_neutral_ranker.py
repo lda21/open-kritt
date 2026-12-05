@@ -14,6 +14,7 @@ from open_kritt_engine.neutral_ranker import (
     EXPLOITABILITY_LEVELS,
     FINDING_CLASSES,
     IMPACT_LEVELS,
+    NEUTRAL_RANKER_BATCH_SIZE,
     NEUTRAL_RANKER_MODE,
     PRIVILEGES_REQUIRED_LEVELS,
     USER_INTERACTION_LEVELS,
@@ -25,12 +26,14 @@ from open_kritt_engine.neutral_ranker import (
     neutral_ranker_batch_for_scan,
     neutral_ranker_schema,
     neutral_ranker_validator,
+    ranker_batch_size_for_scan,
     scan_target_context,
     severity_ranker_mode,
     validate_neutral_rank_positions,
     validate_neutral_ranker_payload,
 )
 from open_kritt_engine.post_processing import (
+    BATCH_SIZE,
     PostProcessor,
     PostProcessRateLimited,
     build_ranker_prompt,
@@ -817,3 +820,36 @@ def test_neutral_prompt_reaches_the_harness_even_when_the_run_is_interrupted():
     assert neutral_scan()["severity_ranker"] in captured["prompt"]
     assert database.metadata_updates[-1]["status"] == "interrupted"
     assert database.rank_updates == []
+
+
+def test_neutral_batches_are_smaller_than_bug_bounty_batches():
+    assert NEUTRAL_RANKER_BATCH_SIZE < BATCH_SIZE
+    assert ranker_batch_size_for_scan(neutral_scan(), BATCH_SIZE) == NEUTRAL_RANKER_BATCH_SIZE
+    assert ranker_batch_size_for_scan(neutral_scan(), 5) == 5
+    bounty = {**neutral_scan(), "severity_ranker_mode": "bug_bounty"}
+    assert ranker_batch_size_for_scan(bounty, BATCH_SIZE) == BATCH_SIZE
+    assert ranker_batch_size_for_scan({**neutral_scan(), "severity_ranker_mode": None}, BATCH_SIZE) == BATCH_SIZE
+    with pytest.raises(RankerConfigurationError):
+        ranker_batch_size_for_scan({**neutral_scan(), "severity_ranker_mode": "other"}, BATCH_SIZE)
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [("neutral", NEUTRAL_RANKER_BATCH_SIZE), ("bug_bounty", BATCH_SIZE)],
+)
+def test_ranker_batch_claims_respect_the_mode_batch_size(mode, expected):
+    current = {**neutral_scan(), "severity_ranker_mode": mode}
+    anchors = [finding(1000, bounty_rank=1)]
+    targets = [finding(row_id) for row_id in range(1, BATCH_SIZE + 11)]
+    database = FakeRankerDb(current, anchors + targets)
+    processor = processor_for(database)
+
+    def fake_harness(**_kwargs):
+        raise RuntimeError("stop after the claim")
+
+    processor._run_harness_with_retries = fake_harness
+
+    with pytest.raises(RuntimeError, match="stop after the claim"):
+        processor._run_next_ranker_batch(current, object())
+
+    assert database.claims[0]["target_vulnerability_ids"] == list(range(1, expected + 1))

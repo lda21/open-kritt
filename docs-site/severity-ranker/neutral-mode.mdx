@@ -89,6 +89,10 @@ Responses are validated strictly. A response with an unknown or duplicate findin
 missing finding, a duplicate rank, or a value outside these lists is rejected and the
 ranking step is retried.
 
+Because each neutral ranking carries more fields than a bug bounty ranking, neutral scans
+rank at most 20 findings per batch instead of 50. Findings ranked in earlier batches are
+given to later batches as anchors, so all batches use one scale.
+
 ## Choosing the mode
 
 - **Ranker editor:** pick **Bug bounty** or **Neutral** above the rules. Imported and exported
