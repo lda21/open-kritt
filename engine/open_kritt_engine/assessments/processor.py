@@ -23,6 +23,7 @@ feedback, provider refusals are never retried beyond
 from __future__ import annotations
 
 import hashlib
+import inspect
 import logging
 import threading
 from collections.abc import Callable
@@ -30,7 +31,14 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from ..account_activity import AccountInactiveError
+try:
+    from ..account_activity import AccountInactiveError
+except ImportError:  # deploy backport: engines without per-account active switches never raise it
+
+    class AccountInactiveError(RuntimeError):
+        pass
+
+
 from ..claude_auth import ClaudeCredentialRateLimited
 from ..harnesses import (
     CAPACITY_RATE_LIMIT_FAILURES,
@@ -292,6 +300,14 @@ def _fingerprinted(record: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Processor
 # ---------------------------------------------------------------------------
+
+
+def _lease_kwargs(data_dir, prepared) -> dict:
+    """deploy backport: older engines' provider_account_lease() takes no ``env`` argument."""
+    kwargs = {"data_dir": data_dir or None}
+    if "env" in inspect.signature(provider_account_lease).parameters:
+        kwargs["env"] = prepared.workspace.env
+    return kwargs
 
 
 class AssessmentProcessor:
@@ -1240,9 +1256,7 @@ class AssessmentProcessor:
                 started = self.clock()
                 result = None
                 try:
-                    with provider_account_lease(
-                        provider, account_home, data_dir=self.data_dir or None, env=prepared.workspace.env
-                    ):
+                    with provider_account_lease(provider, account_home, **_lease_kwargs(self.data_dir, prepared)):
                         attempt_prompt = audit.start_attempt(
                             attempt, prompt=final_prompt, feedback_errors=feedback, runner_image=runner_image
                         )
