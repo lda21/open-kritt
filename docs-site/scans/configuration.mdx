@@ -38,6 +38,11 @@ A few keys are meaningful to the engine itself:
   step and input, then returns new records to append. The accumulated task output feeds
   the next depth. Start with `1`; use `2` or `3` when the extra model cost is worthwhile.
 
+Workflows can define keys of their own. The built-in `security-coverage-dependencies`
+workflow, for example, reads software-composition-analysis results from
+`deterministic_tools.sca`; see
+[Supplying SCA and SBOM data](/workflows/security-coverage-workflows#supplying-sca-and-sbom-data).
+
 <Note>
   open·kritt also stores the scan's selected post-script and skill IDs inside the
   configuration object for bookkeeping. Your own keys sit alongside them untouched.

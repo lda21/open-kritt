@@ -3,8 +3,9 @@ title: "Built-in workflows and marketplace"
 description: "Start with preinstalled research workflows today and discover community workflows in the future."
 ---
 
-open·kritt currently comes with two workflows already installed. They appear on the
-**Workflows** page when the system starts, so you can inspect their steps and run a scan
+open·kritt currently comes with eleven workflows already installed: two research workflows
+and nine [security coverage workflows](/workflows/security-coverage-workflows). They appear on
+the **Workflows** page when the system starts, so you can inspect their steps and run a scan
 without building every prompt from scratch.
 
 Built-in workflows are starting points, not black boxes. Read their prompts and output
@@ -61,6 +62,32 @@ production ABCI path could halt consensus:
 Each investigator returns only maliciously triggerable, production-reachable halt paths.
 Use this workflow for Cosmos SDK or CometBFT targets; the general external-flow workflow
 is a better starting point for other application stacks.
+
+## Security coverage workflows
+
+Nine workflows named `security-coverage-*` each own one security concern and review the
+repository unit by unit: an inventory step enumerates analysis units from the code, a
+completeness step re-enumerates them with independent searches, and one analysis job per
+unit reports structured findings with a finding class, CWE, OWASP ASVS 5.0 requirements,
+evidence locations, preconditions and assumptions.
+
+| Workflow | Reviews |
+| --- | --- |
+| `security-coverage-authn-authz` | Every route and authentication mechanism: authentication, authorization, request forgery, enumeration, brute force, tokens and sessions |
+| `security-coverage-business-logic` | Entity lifecycles and state machines: invariants, transitions, replay, duplicates and multi-request abuse |
+| `security-coverage-config-secrets` | Configuration sources: insecure defaults, hard-coded secrets, cookies, debug mode, error detail, cross-origin policy, headers and logging |
+| `security-coverage-dependencies` | Manifests, lockfiles, vendored assets, images and runtimes, using only supplied advisory data for known vulnerabilities |
+| `security-coverage-cryptography` | Every cryptographic primitive and randomness source |
+| `security-coverage-availability` | Blocking work, limits, unbounded growth, unhandled errors, shared state, races and transactions |
+| `security-coverage-controls-logging` | Presence of expected controls and security logging, with evidence of absence |
+| `security-coverage-infrastructure` | Container, orchestration, infrastructure-as-code, CI and entrypoint files |
+| `security-coverage-cross-component` | Stored data written in one place and used in another, chained weaknesses and trust boundaries |
+
+They complement `external-flow-analysis`: it follows input along entrypoint flows, while the
+security coverage workflows also cover configuration, missing controls, dependencies and
+deployment files that have no entrypoint flow. See
+[Security coverage workflows](/workflows/security-coverage-workflows) for the unit model, the
+output contract, cost guidance and how to supply dependency advisory data.
 
 ## Open workflow marketplace
 
