@@ -16,7 +16,7 @@ from .harnesses import (
 from .job_audit import JobAuditTrail, post_process_job_kind
 from .model_output_artifacts import record_model_error_output
 from .models import post_processing_model_selection
-from .neutral_ranker import neutral_ranker_batch_for_scan
+from .neutral_ranker import neutral_ranker_batch_for_scan, ranker_batch_size_for_scan
 from .prompting import (
     append_schema_prompt,
     harness_prompt,
@@ -856,7 +856,9 @@ class PostProcessor:
             if not current or current["status"] != "post_processing":
                 return False
             vulnerabilities = self.db.load_vulnerabilities(conn, scan_id)
-            anchors, targets = ranker_batch(vulnerabilities)
+            anchors, targets = ranker_batch(
+                vulnerabilities, batch_size=ranker_batch_size_for_scan(current, BATCH_SIZE)
+            )
             if not targets:
                 return False
             # Severity ranker mode hook: None keeps the bug bounty ranker; a
