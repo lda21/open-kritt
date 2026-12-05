@@ -26,6 +26,7 @@ class ArtifactCleanupResult:
     legacy_scan_workspaces: int = 0
     legacy_checkout_caches: int = 0
     legacy_repo_caches: int = 0
+    job_transcripts: int = 0
 
     @property
     def total(self) -> int:
@@ -36,6 +37,7 @@ class ArtifactCleanupResult:
             + self.legacy_checkout_caches
             + self.checkout_caches
             + self.legacy_repo_caches
+            + self.job_transcripts
         )
 
 

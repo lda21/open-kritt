@@ -34,6 +34,8 @@ from .harnesses import (
     scan_model_provider,
     validate_scan_runner_configuration,
 )
+from .job_audit import JOB_KIND_STEP, JobAuditTrail
+from .job_transcripts import JOB_TRANSCRIPT_DIR, cleanup_job_transcripts, transcript_retention_seconds
 from .memory_budget import (
     GIB,
     MIB,
@@ -647,6 +649,7 @@ class Worker:
                 self.config.data_dir,
                 f"{self.config.data_dir}/jobs",
                 f"{self.config.data_dir}/scan-workspaces",
+                f"{self.config.data_dir}/{JOB_TRANSCRIPT_DIR}",
                 getattr(self.config, "checkout_cache_persist_dir", None),
                 getattr(self.config, "checkout_cache_dir", None),
             ]
@@ -698,6 +701,14 @@ class Worker:
                     getattr(self.config, "repo_dir", None),
                     quarantine=quarantine,
                 ),
+                # Job transcript retention hook: kept while the scan is retained, then by age.
+                job_transcripts=cleanup_job_transcripts(
+                    self.config.data_dir,
+                    retained_scan_ids=set(retained_scan_ids) | {int(scan["id"]) for scan in active_scans},
+                    retention_seconds=transcript_retention_seconds(self.config.data_dir),
+                    minimum_age_seconds=minimum_age_seconds,
+                    quarantine=quarantine,
+                ),
             )
             conn.commit()
         delete_quarantined_artifacts(quarantine)
@@ -711,13 +722,14 @@ class Worker:
         if result.total:
             LOGGER.info(
                 "removed stale engine artifacts: jobs=%s persisted_scan_caches=%s checkout_caches=%s "
-                "legacy_scan_workspaces=%s legacy_checkout_caches=%s legacy_repo_caches=%s",
+                "legacy_scan_workspaces=%s legacy_checkout_caches=%s legacy_repo_caches=%s job_transcripts=%s",
                 result.job_workspaces,
                 result.persisted_scan_caches,
                 result.checkout_caches,
                 result.legacy_scan_workspaces,
                 result.legacy_checkout_caches,
                 result.legacy_repo_caches,
+                result.job_transcripts,
             )
         return result
 
@@ -1451,6 +1463,13 @@ class Worker:
         checked_out_commit = None
         prompt_filled = ""
         prepared = None
+        # Job audit hook: best-effort per-attempt events (never raises into the job path).
+        audit = JobAuditTrail(
+            getattr(self.db, "connect", None),
+            scan_id=scan.get("id"),
+            job_kind=JOB_KIND_STEP,
+            data_dir=getattr(self.config, "data_dir", None),
+        )
         try:
             schema = output_schema(step.output_format, step.multi_output)
             selection = model_selection or model_selection_for_depth(scan, step.depth)
@@ -1501,6 +1520,17 @@ class Worker:
 
                 if metadata_id is None:
                     return False
+                audit.bind(
+                    job_id=metadata_id,
+                    model=selection.model,
+                    model_provider=model_provider,
+                    harness=harness_name,
+                    thinking_effort=thinking_effort,
+                    workflow_id=workflow_id,
+                    step_id=step.id,
+                    depth=step.depth,
+                    repeat_run=state.repeat_run,
+                )
 
                 try:
                     prepared = prepare_dependency_workspace(
@@ -1604,6 +1634,8 @@ class Worker:
             attempt_errors: list[str] = []
             failure_counts = {"regular": 0, "cyber_safety_blocked": 0}
             last_attempt = 1
+            audit.bind(env=prepared.workspace.env)
+            feedback_errors: list[str] | None = None
             for attempt in range(1, max_attempts + 1):
                 last_attempt = attempt
                 started = now_utc()
@@ -1655,6 +1687,11 @@ class Worker:
                         runner_image = getattr(prepared, "runner_image", None)
                         if runner_image:
                             harness_arguments["runner_image"] = runner_image
+                        # Retry feedback hook: after an output-validation failure the next attempt
+                        # carries the validator's messages; prompt_filled keeps the original prompt.
+                        harness_arguments["prompt"] = audit.start_attempt(
+                            attempt, prompt=prompt_filled, feedback_errors=feedback_errors, runner_image=runner_image
+                        )
                         result = harness.run(
                             **harness_arguments,
                         )
@@ -1667,6 +1704,7 @@ class Worker:
                     payload_stub = bool(result.payload.get("stub"))
                     stub_explanation = (result.payload.get("stub_explanation") or "").strip() or None
                     rows = validate_payload(result.payload, schema, step.multi_output)
+                    audit.attempt_succeeded(attempt, result=result)
                     run_time_ms = int((now_utc() - started).total_seconds() * 1000)
                     with self.db.connect() as conn:
                         self.db.update_metadata(
@@ -1798,6 +1836,9 @@ class Worker:
                                     phase="failed",
                                 )
                                 conn.commit()
+                    feedback_errors = audit.attempt_failed(
+                        attempt, exc, result=result, failed_metadata_id=failed_metadata_id
+                    )
                     LOGGER.warning("step %s failed attempt %s: %s", step.id, attempt, last_error)
                     if isinstance(exc, HarnessError) and exc.code in RETRYABLE_RATE_LIMIT_FAILURES:
                         if exc.code not in CAPACITY_RATE_LIMIT_FAILURES:
@@ -1848,7 +1889,11 @@ class Worker:
                     limit_kind=last_exception.code,
                 )
             raise StepExecutionError(f"step {step.id} {failure_summary}")
+        except BaseException as exc:
+            audit.finish(error=exc)
+            raise
         finally:
+            audit.finish()
             if metadata_id is not None:
                 if prepared is not None:
                     cleanup_workspace(prepared.workspace)

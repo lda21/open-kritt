@@ -13,6 +13,7 @@ from .harnesses import (
     harness_failure_retry_count,
     normalize_harness_name,
 )
+from .job_audit import JobAuditTrail, post_process_job_kind
 from .model_output_artifacts import record_model_error_output
 from .models import post_processing_model_selection, supplemental_post_script_model_selection
 from .prompting import (
@@ -657,8 +658,23 @@ class PostProcessor:
         kind: str = "post_process",
     ) -> tuple[dict[str, Any], dict[str, Any] | None, str | None, str]:
         prepared = None
+        # Job audit hook: best-effort per-attempt events (never raises into the job path).
+        audit = JobAuditTrail(
+            getattr(self.db, "connect", None),
+            scan_id=scan.get("id"),
+            job_kind=post_process_job_kind(kind),
+            job_id=metadata_id,
+            data_dir=getattr(self.config, "data_dir", None),
+            post_process_kind=kind,
+        )
         try:
             selection = post_processing_model_selection(scan)
+            audit.bind(
+                model=selection.model,
+                model_provider=selection.model_provider,
+                harness=normalize_harness_name(selection.harness),
+                thinking_effort=selection.thinking_effort,
+            )
             agent_skills = self._agent_skills(scan)
             prepared = self._prepare_workspace(metadata_id, scan, agent_skills=agent_skills)
             checked_out_commit = prepared.checked_out_commit
@@ -706,6 +722,8 @@ class PostProcessor:
             last_exception: Exception | None = None
             attempt_errors: list[str] = []
             failure_counts = {"regular": 0, "cyber_safety_blocked": 0}
+            audit.bind(env=prepared.workspace.env)
+            feedback_errors: list[str] | None = None
             for attempt in range(1, retry_count + cyber_safety_retry_count + 2):
                 started = now_utc()
                 usage = None
@@ -729,6 +747,11 @@ class PostProcessor:
                         runner_image = getattr(prepared, "runner_image", None)
                         if runner_image:
                             harness_arguments["runner_image"] = runner_image
+                        # Retry feedback hook: after an output-validation failure the next attempt
+                        # carries the validator's messages; prompt_filled keeps the original prompt.
+                        harness_arguments["prompt"] = audit.start_attempt(
+                            attempt, prompt=final_prompt, feedback_errors=feedback_errors, runner_image=runner_image
+                        )
                         result = harness.run(
                             **harness_arguments,
                         )
@@ -739,6 +762,7 @@ class PostProcessor:
                     usage = result.usage
                     codex_session_id = result.codex_session_id
                     validator(result.payload)
+                    audit.attempt_succeeded(attempt, result=result)
                     run_time_ms = int((now_utc() - started).total_seconds() * 1000)
                     with self.db.connect() as conn:
                         self.db.update_post_process_metadata(
@@ -775,6 +799,7 @@ class PostProcessor:
                             attempt_error = f"{attempt_error}; model output: {artifact_dir}"
                     attempt_errors.append(attempt_error)
                     last_error = " | ".join(attempt_errors)
+                    feedback_errors = audit.attempt_failed(attempt, exc, result=result)
                     run_time_ms = int((now_utc() - started).total_seconds() * 1000)
                     with self.db.connect() as conn:
                         self.db.update_post_process_metadata(
@@ -841,7 +866,11 @@ class PostProcessor:
                 account_home=exc.account_home,
                 limit_kind=exc.limit_kind,
             ) from exc
+        except BaseException as exc:
+            audit.finish(error=exc)
+            raise
         finally:
+            audit.finish()
             if prepared is not None:
                 cleanup_workspace(prepared.workspace)
             else:

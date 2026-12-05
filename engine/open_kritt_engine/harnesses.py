@@ -113,6 +113,7 @@ class HarnessError(RuntimeError):
         exit_code: int | None = None,
         harness: str | None = None,
         retry_after_seconds: float | None = None,
+        usage: dict[str, Any] | None = None,
     ):
         super().__init__(message)
         self.output = output
@@ -124,6 +125,9 @@ class HarnessError(RuntimeError):
         self.exit_code = exit_code
         self.harness = harness
         self.retry_after_seconds = retry_after_seconds
+        # Token usage of the run that produced this error, when the harness reported it,
+        # so rejected attempts are still accounted for in job audit logs.
+        self.usage = usage
         self.attempts: int | None = None
 
 
@@ -299,6 +303,7 @@ def _harness_error_with_output(exc: BaseException, output: HarnessOutput) -> Har
             exit_code=exc.exit_code,
             harness=exc.harness,
             retry_after_seconds=exc.retry_after_seconds,
+            usage=exc.usage,
         )
     return HarnessError(str(exc), output=output)
 
@@ -1276,6 +1281,31 @@ def _last_structured_json_object(text: str, schema: dict[str, Any] | None = None
     return None
 
 
+def _json_error_progress(error: BaseException | None) -> int:
+    seen: set[int] = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, json.JSONDecodeError):
+            return error.pos
+        error = error.__cause__
+    return -1
+
+
+def _most_informative_json_error(current: BaseException | None, candidate: BaseException) -> BaseException:
+    """Keep the parse failure that got furthest into a JSON document.
+
+    A response is parsed from several candidates (the whole text, fenced blocks,
+    balanced objects, earlier assistant messages). Prose candidates fail at their
+    first character, while the intended answer usually fails much later, so the
+    furthest failure is the one worth reporting in retry feedback. Ties keep the
+    earlier candidate.
+    """
+
+    if current is None or _json_error_progress(candidate) > _json_error_progress(current):
+        return candidate
+    return current
+
+
 def _parse_json_text(text: str, schema: dict[str, Any] | None = None) -> dict[str, Any]:
     stripped = text.strip()
     if not stripped:
@@ -1296,7 +1326,7 @@ def _parse_json_text(text: str, schema: dict[str, Any] | None = None) -> dict[st
         try:
             parsed = json.loads(candidate)
         except json.JSONDecodeError as exc:
-            last_error = exc
+            last_error = _most_informative_json_error(last_error, exc)
             continue
         structured = _structured_output_candidate(parsed, schema)
         if structured is not None:
@@ -1413,11 +1443,12 @@ def _extract_json_from_claude_stream(
         try:
             return _extract_json(candidate, schema), usage
         except (HarnessError, json.JSONDecodeError) as exc:
-            last_error = exc
+            last_error = _most_informative_json_error(last_error, exc)
     raise HarnessError(
         "Claude did not return a usable structured response.",
         code="invalid_output",
         harness="claude-code",
+        usage=usage,
     ) from last_error
 
 
