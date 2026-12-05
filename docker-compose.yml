@@ -127,6 +127,11 @@ services:
       ENGINE_RETRY_COUNT: ${ENGINE_RETRY_COUNT:-2}
       ENGINE_CYBER_SAFETY_RETRY_COUNT: ${ENGINE_CYBER_SAFETY_RETRY_COUNT:-0}
       ENGINE_HARNESS_TIMEOUT_SECONDS: ${ENGINE_HARNESS_TIMEOUT_SECONDS:-7200}
+      # Scan runner isolation (see docs: Security > Scan runner isolation).
+      ENGINE_DISABLE_SCAN_WEB_TOOLS: ${ENGINE_DISABLE_SCAN_WEB_TOOLS:-false}
+      ENGINE_SCAN_EGRESS_MODE: ${ENGINE_SCAN_EGRESS_MODE:-open}
+      ENGINE_SCAN_EGRESS_PROXY_CONTAINER: ${ENGINE_SCAN_EGRESS_PROXY_CONTAINER:-open-kritt-egress-proxy}
+      ENGINE_SCAN_EGRESS_PROXY_URL: ${ENGINE_SCAN_EGRESS_PROXY_URL:-http://open-kritt-egress-proxy:3128}
       ENGINE_MODEL_CATALOG_REFRESH_SECONDS: ${ENGINE_MODEL_CATALOG_REFRESH_SECONDS:-300}
       ENGINE_MODEL_CATALOG_TIMEOUT_SECONDS: ${ENGINE_MODEL_CATALOG_TIMEOUT_SECONDS:-10}
       ENGINE_CODEX_AUTO_UPDATE: ${ENGINE_CODEX_AUTO_UPDATE:-false}
@@ -180,6 +185,32 @@ services:
       # never needs to be modified by the engine.
       - ${LOCAL_REPOS_PATH:-./local_repos}:/run/open-kritt-secrets/local-repos:ro
       - engine-checkout-cache:/checkout-cache
+
+  # Optional allowlisting CONNECT proxy for scan runners. Start it with
+  # `docker compose --profile egress-proxy up -d` and set
+  # ENGINE_SCAN_EGRESS_MODE=proxy so each per-job network is internal and its
+  # only reachable peer is this proxy. It publishes no ports.
+  egress-proxy:
+    profiles: ['egress-proxy']
+    image: ${ENGINE_IMAGE:-open-kritt-engine:local}
+    container_name: open-kritt-egress-proxy
+    command: ['python', '-m', 'open_kritt_engine.egress_proxy', '--listen', '0.0.0.0:3128']
+    environment:
+      EGRESS_PROXY_ALLOW: ${ENGINE_SCAN_EGRESS_ALLOW:-openrouter.ai:443}
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUNBUFFERED: '1'
+    user: '65534:65534'
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    pids_limit: 128
+    restart: unless-stopped
+    volumes:
+      # Same source as the engine so the proxy always matches the engine code.
+      - ./engine:/app:ro
 
   executor-view:
     build:
