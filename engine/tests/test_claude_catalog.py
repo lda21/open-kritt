@@ -22,12 +22,27 @@ from open_kritt_engine.workspace import configured_claude_homes
 
 MYTHOS = "claude-mythos-5-2"
 SDK_MODELS = [
-    {"value": "default", "resolvedModel": "claude-example-large", "description": "Example Large · Best for everyday",
-     "supportsEffort": True, "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]},
-    {"value": "opus", "resolvedModel": "claude-example-large", "description": "Example Large · duplicate alias",
-     "supportsEffort": True, "supportedEffortLevels": ["low", "high"]},
-    {"value": "haiku", "resolvedModel": "claude-example-small", "description": "Example Small · Fastest",
-     "supportsEffort": True, "supportedEffortLevels": ["low", "medium", "high", "turbo"]},
+    {
+        "value": "default",
+        "resolvedModel": "claude-example-large",
+        "description": "Example Large · Best for everyday",
+        "supportsEffort": True,
+        "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"],
+    },
+    {
+        "value": "opus",
+        "resolvedModel": "claude-example-large",
+        "description": "Example Large · duplicate alias",
+        "supportsEffort": True,
+        "supportedEffortLevels": ["low", "high"],
+    },
+    {
+        "value": "haiku",
+        "resolvedModel": "claude-example-small",
+        "description": "Example Small · Fastest",
+        "supportsEffort": True,
+        "supportedEffortLevels": ["low", "medium", "high", "turbo"],
+    },
     {"value": "sonnet", "resolvedModel": "not a model id", "supportedEffortLevels": ["low"]},
     {"value": "custom", "supportsEffort": False},
     "garbage",
@@ -36,11 +51,15 @@ SDK_MODELS = [
 
 # --- parsing -----------------------------------------------------------------
 
+
 def test_parse_initialize_models_pins_full_ids_and_documented_efforts():
     models = parse_initialize_models(SDK_MODELS)
     assert [m["id"] for m in models] == ["claude-example-large", "claude-example-small"]
-    assert models[0] == {"id": "claude-example-large", "label": "Example Large",
-                         "thinkingEfforts": ["low", "medium", "high", "xhigh", "max"]}
+    assert models[0] == {
+        "id": "claude-example-large",
+        "label": "Example Large",
+        "thinkingEfforts": ["low", "medium", "high", "xhigh", "max"],
+    }
     # Unknown effort names reported by the CLI are dropped, never forwarded.
     assert models[1]["thinkingEfforts"] == ["low", "medium", "high"]
 
@@ -71,11 +90,13 @@ def test_subscription_homes_requires_a_credential_file(tmp_path):
 
 # --- Claude Code runner ----------------------------------------------------------
 
+
 def fake_prepare(calls):
     def prepare(source, target, *, harness_timeout_seconds):
         calls.append((str(source), Path(target).name, harness_timeout_seconds))
         (Path(target) / ".credentials.json").write_text('{"claudeAiOauth": {}}')
         return 4_102_444_800_000
+
     return prepare
 
 
@@ -116,8 +137,19 @@ def runner_with_process(monkeypatch, lines, recorded):
 
 
 def control_response(models):
-    return json.dumps({"type": "control_response", "response": {
-        "subtype": "success", "request_id": "open-kritt-models", "response": {"models": models, "account": {}}}}) + "\n"
+    return (
+        json.dumps(
+            {
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": "open-kritt-models",
+                    "response": {"models": models, "account": {}},
+                },
+            }
+        )
+        + "\n"
+    )
 
 
 def test_discover_uses_sdk_initialize_on_an_isolated_subscription_snapshot(monkeypatch, tmp_path):
@@ -146,7 +178,9 @@ def test_discover_uses_sdk_initialize_on_an_isolated_subscription_snapshot(monke
 
 
 def test_discover_fails_closed_on_error_or_empty_list(monkeypatch, tmp_path):
-    error = json.dumps({"type": "control_response", "response": {"subtype": "error", "request_id": "open-kritt-models"}})
+    error = json.dumps(
+        {"type": "control_response", "response": {"subtype": "error", "request_id": "open-kritt-models"}}
+    )
     with pytest.raises(ClaudeCatalogError):
         runner_with_process(monkeypatch, [error + "\n"], {}).discover(str(tmp_path))
     with pytest.raises(ClaudeCatalogError):
@@ -208,6 +242,7 @@ def test_probe_classifies_provider_denial_and_transient_failures(tmp_path):
 
 # --- catalog assembly ------------------------------------------------------------
 
+
 class FakeRunner:
     def __init__(self, discovered=None, probes=None):
         self.discovered = discovered or {}
@@ -246,7 +281,7 @@ def test_fetch_keeps_existing_models_and_default_and_adds_discovered_and_verifie
     models, default = catalog.fetch(["/a"], [MYTHOS])
 
     assert ids(models)[: len(BASELINE_MODELS)] == [m["id"] for m in BASELINE_MODELS]
-    assert ids(models)[len(BASELINE_MODELS):] == ["claude-example-large", "claude-example-small", MYTHOS]
+    assert ids(models)[len(BASELINE_MODELS) :] == ["claude-example-large", "claude-example-small", MYTHOS]
     assert default == BASELINE_DEFAULT_MODEL
     assert [m["id"] for m in models if m["isDefault"]] == [BASELINE_DEFAULT_MODEL]
     mythos = models[-1]
@@ -270,9 +305,10 @@ def test_fetch_intersects_discovery_across_logins():
     only_opus = [{"id": "claude-example-large", "label": "Example Large", "thinkingEfforts": ["low", "high"]}]
     runner = FakeRunner(discovered={"/b": only_opus})
     models, _ = ClaudeSubscriptionCatalog(runner=runner, clock=Clock()).fetch(["/a", "/b"], [])
-    extra = models[len(BASELINE_MODELS):]
-    assert extra == [{"id": "claude-example-large", "label": "Example Large", "thinkingEfforts": ["low", "high"],
-                      "isDefault": False}]
+    extra = models[len(BASELINE_MODELS) :]
+    assert extra == [
+        {"id": "claude-example-large", "label": "Example Large", "thinkingEfforts": ["low", "high"], "isDefault": False}
+    ]
 
 
 def test_verification_is_cached_and_renewed_after_its_ttl():
@@ -320,6 +356,7 @@ def test_discovery_failure_keeps_cached_result_but_fails_without_one():
 
 # --- refresher wiring --------------------------------------------------------------
 
+
 class FakeConnection:
     def commit(self):
         pass
@@ -356,7 +393,9 @@ def test_refresher_uses_subscription_discovery_without_an_api_key(tmp_path):
     home = logged_in_home(tmp_path)
     seen = []
     refresher = ModelCatalogRefresher(
-        db, env={}, claude_homes=lambda: [home],
+        db,
+        env={},
+        claude_homes=lambda: [home],
         fetch_claude_subscription=lambda: seen.append(1) or SUBSCRIPTION_CATALOG,
     )
     assert refresher.refresh() == {"claude": True}
@@ -368,8 +407,11 @@ def test_refresher_prefers_the_api_key_catalog_when_configured(tmp_path):
     home = logged_in_home(tmp_path)
     api = ([{"id": "claude-opus-5", "label": "Opus 5", "thinkingEfforts": [], "isDefault": True}], "claude-opus-5")
     refresher = ModelCatalogRefresher(
-        db, env={"ANTHROPIC_API_KEY": "key"}, claude_homes=lambda: [home],
-        fetch_anthropic=lambda: api, fetch_claude_subscription=pytest.fail,
+        db,
+        env={"ANTHROPIC_API_KEY": "key"},
+        claude_homes=lambda: [home],
+        fetch_anthropic=lambda: api,
+        fetch_claude_subscription=pytest.fail,
     )
     assert refresher.refresh() == {"claude": True}
     assert db.catalogs[0][2] == "claude-opus-5"
@@ -379,15 +421,19 @@ def test_refresher_skips_claude_without_a_login_or_when_disabled(tmp_path, monke
     db = FakeDatabase()
     empty = tmp_path / "empty" / ".claude"
     empty.mkdir(parents=True)
-    assert ModelCatalogRefresher(
-        db, env={}, claude_homes=lambda: [str(empty)], fetch_claude_subscription=pytest.fail
-    ).refresh() == {}
+    assert (
+        ModelCatalogRefresher(
+            db, env={}, claude_homes=lambda: [str(empty)], fetch_claude_subscription=pytest.fail
+        ).refresh()
+        == {}
+    )
     assert ModelCatalogRefresher(db, env={}, fetch_claude_subscription=pytest.fail).refresh() == {}
     monkeypatch.setenv(claude_catalog.SUBSCRIPTION_DISCOVERY_ENV, "false")
     home = logged_in_home(tmp_path)
-    assert ModelCatalogRefresher(
-        db, env={}, claude_homes=lambda: [home], fetch_claude_subscription=pytest.fail
-    ).refresh() == {}
+    assert (
+        ModelCatalogRefresher(db, env={}, claude_homes=lambda: [home], fetch_claude_subscription=pytest.fail).refresh()
+        == {}
+    )
     assert db.catalogs == []
 
 

@@ -25,7 +25,12 @@ test('a stored Claude subscription catalog replaces the built-in suggestions', (
   assert.equal(entry.status, 'ready');
   assert.equal(entry.defaultModel, 'claude-sonnet-5');
   const mythos = entry.models.find((model) => model.id === 'claude-mythos-5-2');
-  assert.deepEqual(mythos, { id: 'claude-mythos-5-2', label: 'Mythos 5.2', thinkingEfforts: ALL_EFFORTS, isDefault: false });
+  assert.deepEqual(mythos, {
+    id: 'claude-mythos-5-2',
+    label: 'Mythos 5.2',
+    thinkingEfforts: ALL_EFFORTS,
+    isDefault: false,
+  });
 });
 
 test('without a stored catalog, subscription logins keep the built-in list and Mythos is not offered', () => {

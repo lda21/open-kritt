@@ -207,9 +207,10 @@ class ClaudeCodeRunner:
     def _snapshot(self, source_home: str, temp_root: Path) -> dict[str, str]:
         claude_home = temp_root / ".claude"
         claude_home.mkdir(mode=0o700)
-        if self._prepare_credentials(
-            Path(source_home), claude_home, harness_timeout_seconds=SNAPSHOT_WINDOW_SECONDS
-        ) is None:
+        if (
+            self._prepare_credentials(Path(source_home), claude_home, harness_timeout_seconds=SNAPSHOT_WINDOW_SECONDS)
+            is None
+        ):
             raise ClaudeCatalogError("Claude subscription credential is missing")
         (claude_home / ".claude.json").write_text("{}\n", encoding="utf-8")
         env = {key: value for key, value in os.environ.items() if key not in _ALTERNATE_AUTH_VARIABLES}
@@ -251,7 +252,11 @@ class ClaudeCodeRunner:
             except OSError as exc:
                 raise ClaudeCatalogError("Could not start Claude Code model discovery") from exc
             try:
-                request = {"type": "control_request", "request_id": "open-kritt-models", "request": {"subtype": "initialize"}}
+                request = {
+                    "type": "control_request",
+                    "request_id": "open-kritt-models",
+                    "request": {"subtype": "initialize"},
+                }
                 proc.stdin.write(json.dumps(request) + "\n")
                 proc.stdin.flush()
                 response = self._read_control_response(proc, "open-kritt-models")
@@ -291,7 +296,17 @@ class ClaudeCodeRunner:
 
         with tempfile.TemporaryDirectory(prefix="open-kritt-claude-verify-") as temp_name:
             env = self._snapshot(source_home, Path(temp_name))
-            command = ["claude", "-p", "--model", model, "--effort", "low", *_ISOLATION_FLAGS, "--output-format", "json"]
+            command = [
+                "claude",
+                "-p",
+                "--model",
+                model,
+                "--effort",
+                "low",
+                *_ISOLATION_FLAGS,
+                "--output-format",
+                "json",
+            ]
             try:
                 result = self._run_process(
                     command,
@@ -361,7 +376,9 @@ class ClaudeSubscriptionCatalog:
         self._discovered: dict[str, tuple[float, list[dict[str, Any]]]] = {}
         self._verified: dict[tuple[str, str], tuple[float, str]] = {}
 
-    def fetch(self, homes: Sequence[str], gated_models: Sequence[str] | None = None) -> tuple[list[dict[str, Any]], str]:
+    def fetch(
+        self, homes: Sequence[str], gated_models: Sequence[str] | None = None
+    ) -> tuple[list[dict[str, Any]], str]:
         homes = list(dict.fromkeys(homes))
         if not homes:
             raise ClaudeCatalogError("No Claude subscription login is configured")

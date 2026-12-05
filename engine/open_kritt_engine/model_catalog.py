@@ -663,9 +663,7 @@ class ModelCatalogRefresher:
         elif self.claude_homes is not None and subscription_discovery_enabled():
             homes = subscription_homes(self.claude_homes())
             if homes:
-                fetch_subscription = self.fetch_claude_subscription or (
-                    lambda: self._claude_catalog().fetch(homes)
-                )
+                fetch_subscription = self.fetch_claude_subscription or (lambda: self._claude_catalog().fetch(homes))
                 outcomes["claude"] = self._refresh_provider("claude", fetch_subscription)
         if _clean_text(env.get("DEEPSEEK_API_KEY")):
             fetch_deepseek = self.fetch_deepseek or (
