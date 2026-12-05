@@ -15,6 +15,7 @@ from .harnesses import (
 )
 from .model_output_artifacts import record_model_error_output
 from .models import post_processing_model_selection
+from .neutral_ranker import neutral_ranker_batch_for_scan
 from .prompting import (
     append_schema_prompt,
     harness_prompt,
@@ -829,7 +830,10 @@ class PostProcessor:
             anchors, targets = ranker_batch(vulnerabilities)
             if not targets:
                 return False
-            prompt = build_ranker_prompt(current, anchors, targets)
+            # Severity ranker mode hook: None keeps the bug bounty ranker; a
+            # neutral plan supplies its own prompt, schema, validator and updates.
+            neutral = neutral_ranker_batch_for_scan(current, anchors, targets)
+            prompt = neutral.prompt if neutral else build_ranker_prompt(current, anchors, targets)
             batch_index = self.db.next_post_process_batch_index(conn, scan_id, "ranker")
             started = now_utc()
             selection = post_processing_model_selection(current)
@@ -840,7 +844,7 @@ class PostProcessor:
                 kind="ranker",
                 batch_index=batch_index,
                 target_vulnerability_ids=[_int(row["id"]) for row in targets],
-                prompt_template="anchored-ranker",
+                prompt_template=neutral.prompt_template if neutral else "anchored-ranker",
                 prompt_filled="",
                 model=selection.model,
                 harness=selection.harness,
@@ -853,6 +857,8 @@ class PostProcessor:
             return False
 
         def validator(payload):
+            if neutral:
+                return neutral.validate(payload)
             return validate_ranker_payload(payload, targets=targets)
 
         started = now_utc()
@@ -862,18 +868,21 @@ class PostProcessor:
                 scan=current,
                 harness=harness,
                 prompt=prompt,
-                schema=ranker_schema(),
+                schema=neutral.schema if neutral else ranker_schema(),
                 validator=validator,
                 kind="ranker",
             )
-            updates = rank_updates_from_payload(
-                payload,
-                anchors=anchors,
-                targets=targets,
-                rank_run_id=metadata_id,
-                model=selection.model,
-                prompt_filled=prompt,
-            )
+            if neutral:
+                updates = neutral.updates(payload, rank_run_id=metadata_id, model=selection.model)
+            else:
+                updates = rank_updates_from_payload(
+                    payload,
+                    anchors=anchors,
+                    targets=targets,
+                    rank_run_id=metadata_id,
+                    model=selection.model,
+                    prompt_filled=prompt,
+                )
             run_time_ms = int((now_utc() - started).total_seconds() * 1000)
             with self.db.connect() as conn:
                 self.db.apply_rank_updates(conn, scan_id=scan_id, updates=updates)
