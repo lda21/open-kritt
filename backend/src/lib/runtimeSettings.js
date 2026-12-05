@@ -125,6 +125,12 @@ export const RUNTIME_SETTING_DEFINITIONS = Object.freeze({
     recommendedMax: 7200,
     apply: 'live',
   }),
+  disableScanWebTools: Object.freeze({
+    envKey: 'ENGINE_DISABLE_SCAN_WEB_TOOLS',
+    defaultValue: false,
+    type: 'boolean',
+    apply: 'live',
+  }),
 });
 
 async function environmentValues(filePath) {
