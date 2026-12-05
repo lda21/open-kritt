@@ -856,9 +856,7 @@ class PostProcessor:
             if not current or current["status"] != "post_processing":
                 return False
             vulnerabilities = self.db.load_vulnerabilities(conn, scan_id)
-            anchors, targets = ranker_batch(
-                vulnerabilities, batch_size=ranker_batch_size_for_scan(current, BATCH_SIZE)
-            )
+            anchors, targets = ranker_batch(vulnerabilities, batch_size=ranker_batch_size_for_scan(current, BATCH_SIZE))
             if not targets:
                 return False
             # Severity ranker mode hook: None keeps the bug bounty ranker; a
