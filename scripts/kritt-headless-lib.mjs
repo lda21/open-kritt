@@ -8,6 +8,7 @@ import { pipeline } from 'node:stream/promises';
 import { createInterface } from 'node:readline/promises';
 
 import { parseResourceImport, RESOURCE_IMPORT_MAX_BYTES } from '../frontend/src/lib/resourceTransfer.js';
+import { RANKER_MODE_OPTIONS, scanRankerModeState } from '../frontend/src/lib/severityRankerMode.js';
 import { parseWorkflowImport, WORKFLOW_IMPORT_MAX_BYTES } from '../frontend/src/lib/workflowTransfer.js';
 import {
   FullscreenHeadlessPrompter,
@@ -644,7 +645,8 @@ export async function createScanInteractively({ client, prompter, io = defaultIo
     'Severity rankers (custom rules can be added next)',
     severityRankers,
     {
-      label: (item) => `${item.name}${item.isDefault ? ' [default]' : ''}`,
+      label: (item) =>
+        `${item.name}${item.isDefault ? ' [default]' : ''}${item.mode === 'neutral' ? ' [neutral]' : ''}`,
     }
   );
   const customRankerInput = await prompter.ask('Additional severity rules (optional; prefix a path with @)');
@@ -656,6 +658,21 @@ export async function createScanInteractively({ client, prompter, io = defaultIo
     .map((value) => value.trim())
     .join('\n\n');
   if (!severityRanker) throw new Error('Select at least one severity ranker or provide custom severity rules.');
+  // The ranking mode follows the selected rankers; custom rules alone ask for it.
+  let severityRankerMode;
+  if (selectedRankers.length) {
+    const modeState = scanRankerModeState(
+      severityRankers,
+      selectedRankers.map((ranker) => ranker.id)
+    );
+    if (modeState.conflict) throw new Error(modeState.error);
+    severityRankerMode = modeState.mode;
+  } else {
+    const option = await prompter.select('Severity ranking mode', RANKER_MODE_OPTIONS, {
+      label: (item) => `${item.label} - ${item.description}`,
+    });
+    severityRankerMode = option.value;
+  }
 
   const postScriptIds = selectedPostScripts.map((postScript) => postScript.id);
   configuration = {
@@ -686,6 +703,7 @@ export async function createScanInteractively({ client, prompter, io = defaultIo
       : {}),
     model_overrides: modelOverrides,
     severity_ranker: severityRanker,
+    severity_ranker_mode: severityRankerMode,
     extra,
     jobLimit,
   };
@@ -697,7 +715,7 @@ export async function createScanInteractively({ client, prompter, io = defaultIo
     `Target: ${repoKind}:${repoFull}${commitSha ? `@${commitSha}` : ''}`,
     `Model: ${baseModel.model_provider}/${baseModel.model} via ${baseModel.harness}`,
     `Skills: ${selectedSkills.length}`,
-    `Rankers: ${selectedRankers.length}${customRanker ? ' + custom rules' : ''}`,
+    `Rankers: ${selectedRankers.length}${customRanker ? ' + custom rules' : ''} (${severityRankerMode} mode)`,
   ];
   if (
     !setNextContext(prompter, {
