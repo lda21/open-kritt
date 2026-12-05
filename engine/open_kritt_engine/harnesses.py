@@ -14,11 +14,19 @@ from pathlib import Path
 from typing import Any
 
 from .claude_auth import CLAUDE_OAUTH_EXPIRY_ENV, claude_oauth_timeout_seconds
+from .codex_access import (
+    ACCESS_PROGRAMS,
+    access_program_mismatch,
+    access_programs_enabled,
+    session_evidence,
+)
 from .provider_credentials import provider_environment
 from .schema import EXTRACTOR_HELPER_FIELD
 
 NON_RETRYABLE_HARNESS_FAILURES = frozenset(
     {
+        "access_program_unavailable",
+        "access_program_unverified",
         "auth_failed",
         "configuration_error",
         "cyber_safety_blocked",
@@ -34,6 +42,14 @@ CAPACITY_RATE_LIMIT_FAILURES = frozenset({"provider_throttled", "subagent_limite
 RETRYABLE_RATE_LIMIT_FAILURES = frozenset({"rate_limited", "account_quota_limited", *CAPACITY_RATE_LIMIT_FAILURES})
 
 HARNESS_FAILURE_MESSAGES = {
+    "access_program_unavailable": (
+        "The selected Codex cyber access program is not available for this model and account. "
+        "Choose a program the model catalog lists for this model, or use standard access."
+    ),
+    "access_program_unverified": (
+        "Codex did not confirm that the selected cyber access program was used for this request, "
+        "so the result was discarded."
+    ),
     "auth_failed": (
         "The model provider rejected the configured credentials. "
         "Reconfigure this provider with ./kritt setup and try again."
@@ -408,6 +424,18 @@ def _retry_after_seconds(output: str) -> float | None:
 
 def _classify_harness_output(output: str, *, provider: str | None = None) -> str:
     normalized = (output or "").lower()
+    if ("daybreak" in normalized or "access program" in normalized) and any(
+        value in normalized
+        for value in (
+            "isn't available for this model",
+            "is not available for this model",
+            "not available for this account",
+            "not approved for",
+            "not enabled for",
+            "unsupported cyber access program",
+        )
+    ):
+        return "access_program_unavailable"
     if any(
         value in normalized
         for value in (
@@ -1380,6 +1408,7 @@ def codex_exec_command(
     allow_tools: bool,
     codex_model_provider: str | None = None,
     max_subagents: int | None = None,
+    cyber_access_program: str | None = None,
 ) -> list[str]:
     """Build a Codex exec command while preserving scan-mode compatibility."""
 
@@ -1394,6 +1423,7 @@ def codex_exec_command(
     if allow_tools:
         command.append("--search")
     command.extend(["exec", "--json", "-C", repo_dir, "-m", model])
+    command.extend(_cyber_access_program_arguments(cyber_access_program))
     if allow_tools:
         command.append("--dangerously-bypass-approvals-and-sandbox")
         if max_subagents is not None:
@@ -1428,6 +1458,18 @@ def codex_exec_command(
     return command
 
 
+def _cyber_access_program_arguments(program: str | None) -> list[str]:
+    if program is None:
+        return []
+    if program not in ACCESS_PROGRAMS:
+        raise HarnessError(
+            f"unsupported Codex cyber access program {program!r}",
+            code="access_program_unavailable",
+            harness="codex",
+        )
+    return ["--cyber-access-program", program]
+
+
 class CodexHarness:
     name = "codex"
 
@@ -1440,10 +1482,14 @@ class CodexHarness:
         max_subagents: int = 5,
         runner_memory_mb: int = 0,
         runner_memory_reservation_mb: int = 0,
+        cyber_access_program: str | None = None,
+        allowed_access_programs: list[str] | None = None,
     ):
         self.timeout_seconds = timeout_seconds
         self.model_provider = model_provider
         self.codex_model_provider = codex_model_provider
+        self.cyber_access_program = cyber_access_program
+        self.allowed_access_programs = allowed_access_programs
         self.cli_gate = cli_gate
         self.max_subagents = max(1, min(int(max_subagents), 5))
         self.runner_memory_mb = max(0, int(runner_memory_mb))
@@ -1461,9 +1507,61 @@ class CodexHarness:
         allow_tools: bool = True,
         runner_image: str | None = None,
     ) -> HarnessResult:
+        self._check_access_program(model)
         usage = self.cli_gate.use() if self.cli_gate is not None else nullcontext()
         with usage:
             return self._run(prompt, schema, repo_dir, model, thinking_effort, env, allow_tools, runner_image)
+
+    def _check_access_program(self, model: str) -> None:
+        """Fail closed before any request when the configured program is not allowed."""
+
+        program = self.cyber_access_program
+        if program is None:
+            return
+        if normalize_model_provider(self.model_provider) != "codex":
+            reason = "cyber access programs are only available with the Codex provider"
+        elif not access_programs_enabled():
+            reason = "Codex cyber access programs are disabled by ENGINE_CODEX_ACCESS_PROGRAMS"
+        elif program not in ACCESS_PROGRAMS:
+            reason = f"unsupported Codex cyber access program {program!r}"
+        elif self.allowed_access_programs is None or program not in self.allowed_access_programs:
+            reason = f"the model catalog does not list {program!r} for {model!r} on every configured Codex login"
+        else:
+            return
+        raise HarnessError(reason, code="access_program_unavailable", harness="codex")
+
+    def _with_access_evidence(
+        self,
+        result: "HarnessResult",
+        *,
+        codex_home: str | None,
+        started_at: float,
+        allow_tools: bool,
+    ) -> "HarnessResult":
+        """Record the served model and access program, and verify the requested program."""
+
+        evidence = session_evidence(codex_home, started_at) if allow_tools else None
+        record = {
+            "requestedCyberAccessProgram": self.cyber_access_program or "provider_default",
+            "codexSession": evidence
+            or {"source": "unavailable", "reason": "tool-free runs are ephemeral" if not allow_tools else "no session"},
+        }
+        usage = {**(result.usage or {}), "codexAccess": record}
+        if self.cyber_access_program is not None and allow_tools:
+            mismatch = access_program_mismatch(self.cyber_access_program, evidence)
+            if mismatch:
+                raise HarnessError(
+                    mismatch,
+                    output=result.output,
+                    code="access_program_unverified",
+                    harness="codex",
+                )
+        return HarnessResult(
+            payload=result.payload,
+            usage=usage,
+            codex_session_id=result.codex_session_id,
+            output=result.output,
+        )
 
     def _run(
         self,
@@ -1496,6 +1594,7 @@ class CodexHarness:
                 thinking_effort=thinking_effort,
                 allow_tools=allow_tools,
                 max_subagents=self.max_subagents if allow_tools else None,
+                cyber_access_program=self.cyber_access_program,
             )
             if allow_tools:
                 cmd = _scan_docker_command(
@@ -1578,7 +1677,12 @@ class CodexHarness:
                     output_artifact=process_output,
                     provider="openrouter" if normalize_model_provider(self.model_provider) == "openrouter" else None,
                 ) from payload_error
-            return HarnessResult(payload=parsed_payload, usage=usage, codex_session_id=thread_id, output=process_output)
+            return self._with_access_evidence(
+                HarnessResult(payload=parsed_payload, usage=usage, codex_session_id=thread_id, output=process_output),
+                codex_home=actual_env.get("CODEX_HOME"),
+                started_at=started_at,
+                allow_tools=allow_tools,
+            )
 
     def _resume_for_json(
         self,
@@ -1606,6 +1710,7 @@ class CodexHarness:
             "-o",
             output_path,
         ]
+        cmd.extend(_cyber_access_program_arguments(self.cyber_access_program))
         cli_model_provider = codex_cli_model_provider(
             self.model_provider,
             self.codex_model_provider,
@@ -1915,8 +2020,16 @@ def harness_for(
     codex_max_subagents: int = 5,
     runner_memory_mb: int = 0,
     runner_memory_reservation_mb: int = 0,
+    cyber_access_program: str | None = None,
+    allowed_access_programs: list[str] | None = None,
 ):
     normalized = normalize_harness_name(name)
+    if cyber_access_program is not None and normalized != "codex":
+        raise HarnessError(
+            "cyber access programs are only supported with the Codex harness",
+            code="access_program_unavailable",
+            harness=normalized,
+        )
     provider = model_provider if model_provider is not None else codex_model_provider
     if normalized == "codex":
         return CodexHarness(
@@ -1927,6 +2040,8 @@ def harness_for(
             max_subagents=codex_max_subagents,
             runner_memory_mb=runner_memory_mb,
             runner_memory_reservation_mb=runner_memory_reservation_mb,
+            cyber_access_program=cyber_access_program,
+            allowed_access_programs=allowed_access_programs,
         )
     if normalized == "claude-code":
         return ClaudeHarness(

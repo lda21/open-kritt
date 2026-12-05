@@ -1,6 +1,7 @@
 export const MODEL_PROVIDER_IDS = ['codex', 'claude', 'openrouter'];
 export const MODEL_CATALOG_STATUSES = ['ready', 'loading', 'unavailable'];
 const SAFE_MODEL_NOTE_URLS = new Set(['https://chatgpt.com/cyber']);
+export const CODEX_ACCESS_PROGRAMS = ['standard', 'daybreak_blue', 'daybreak_red'];
 
 const PROVIDER_HARNESSES = {
   codex: ['codex'],
@@ -47,6 +48,10 @@ function normalizedModel(model) {
   const note = normalizedString(model.note);
   const requestedNoteUrl = normalizedString(model.noteUrl);
   const noteUrl = note && SAFE_MODEL_NOTE_URLS.has(requestedNoteUrl) ? requestedNoteUrl : '';
+  const requestedPrograms = Array.isArray(model.accessPrograms)
+    ? new Set(model.accessPrograms.map((program) => normalizedString(program).toLowerCase()))
+    : new Set();
+  const accessPrograms = CODEX_ACCESS_PROGRAMS.filter((program) => requestedPrograms.has(program));
 
   return {
     id,
@@ -55,6 +60,7 @@ function normalizedModel(model) {
     ...(noteUrl ? { noteUrl } : {}),
     isDefault: model.isDefault === true,
     ...(thinkingEfforts ? { thinkingEfforts } : {}),
+    ...(accessPrograms.length ? { accessPrograms } : {}),
   };
 }
 
