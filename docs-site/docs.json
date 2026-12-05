@@ -105,6 +105,15 @@
       {
         "group": "Security",
         "pages": ["security/scan-runner-isolation"]
+      },
+      {
+        "group": "Security assessments",
+        "pages": [
+          "assessments/overview",
+          "assessments/api-reference",
+          "assessments/deterministic-tools",
+          "assessments/limitations"
+        ]
       }
     ]
   },
