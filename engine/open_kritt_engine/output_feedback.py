@@ -202,8 +202,35 @@ def prompt_with_validation_feedback(prompt: str, errors: list[str], *, attempt: 
     return f"{prompt}\n\n---\n{section}\nThis is attempt {attempt_number}."
 
 
+# Generic repair hints for the most common JSON syntax errors, keyed by the
+# ``json`` module's message prefix. They describe JSON syntax only.
+JSON_ERROR_HINTS = (
+    (
+        "Expecting ',' delimiter",
+        "Separate adjacent array items and object members with commas, and close every bracket "
+        "with the matching bracket type.",
+    ),
+    (
+        "Expecting property name enclosed in double quotes",
+        "Remove trailing commas and put every property name in double quotes.",
+    ),
+    ("Illegal trailing comma", "Remove the trailing comma before the closing bracket."),
+    ("Unterminated string", "Close every string and escape quotes and line breaks inside strings."),
+    ("Invalid control character", "Escape line breaks and tabs inside strings as \\n and \\t."),
+    ("Invalid \\escape", "Escape backslashes inside strings as \\\\."),
+    ("Extra data", "Return exactly one JSON object and nothing after it."),
+)
+
+
 def _json_error_message(error: json.JSONDecodeError) -> str:
-    return f"The final response was not valid JSON: {error.msg} (line {error.lineno}, column {error.colno})."
+    message = (
+        f"The final response was not valid JSON: {error.msg} "
+        f"(line {error.lineno}, column {error.colno} of the JSON text)."
+    )
+    for prefix, hint in JSON_ERROR_HINTS:
+        if error.msg.startswith(prefix):
+            return f"{message} {hint}"
+    return message
 
 
 def _cause_chain(error: BaseException) -> Iterable[BaseException]:

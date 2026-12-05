@@ -1129,3 +1129,32 @@ def test_worker_artifact_cleanup_removes_expired_transcripts(monkeypatch, tmp_pa
     assert not expired.exists()
     assert active.exists()
     assert not list((data_dir / JOB_TRANSCRIPT_DIR / ".open-kritt-trash").glob("*"))
+
+
+def test_unparseable_answer_records_usage_and_points_feedback_at_the_syntax_error(
+    monkeypatch, tmp_path, runtime_config
+):
+    try:
+        try:
+            json.loads('{"stub": false, "results": ["a" "b"]}')
+        except json.JSONDecodeError as decode_error:
+            raise HarnessError(
+                "Claude did not return a usable structured response.",
+                code="invalid_output",
+                usage={"usage": {"input_tokens": 11, "output_tokens": 7}, "total_cost_usd": 0.02},
+            ) from decode_error
+    except HarnessError as error:
+        rejected_error = error
+    harness = ScriptedHarness([rejected_error, VALID])
+
+    db = run_step(monkeypatch, tmp_path, harness)
+
+    rejected = db.audit_events[1]["payload"]
+    assert rejected["outcome"] == "rejected"
+    assert rejected["error_code"] == "invalid_output"
+    assert rejected["usage"]["input_tokens"] == 11
+    assert rejected["usage"]["output_tokens"] == 7
+    assert rejected["usage"]["total_cost_usd"] == 0.02
+    second_prompt = harness.calls[1]["prompt"]
+    assert "Expecting ',' delimiter (line 1, column 33 of the JSON text)" in second_prompt
+    assert "Separate adjacent array items" in second_prompt

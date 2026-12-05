@@ -155,3 +155,85 @@ def test_detected_refusal_receives_no_feedback_even_for_unparseable_output():
 def test_unrelated_value_errors_receive_no_feedback():
     assert validation_feedback_errors(ValueError("unrelated")) is None
     assert validation_feedback_errors(RuntimeError("unrelated")) is None
+
+
+def _claude_stream(*texts: str, result: str, usage: dict | None = None) -> str:
+    events = [{"type": "system", "subtype": "init"}]
+    for text in texts:
+        events.append({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}})
+    events.append(
+        {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "result": result,
+            "usage": usage or {"input_tokens": 120, "output_tokens": 45},
+            "total_cost_usd": 0.01,
+        }
+    )
+    return "\n".join(json.dumps(event) for event in events)
+
+
+def _missing_comma_answer() -> str:
+    return (
+        "```json\n"
+        '{\n  "stub": false,\n  "stub_explanation": "",\n  "results": [\n'
+        '    {"preconditions": [\n      "first"\n      "second"\n    ]}\n  ]\n}\n'
+        "```"
+    )
+
+
+def test_feedback_reports_the_syntax_error_inside_a_fenced_final_answer():
+    from open_kritt_engine.harnesses import _extract_json_from_claude_stream
+
+    stdout = _claude_stream(
+        "I will review the findings first.",
+        "Now ranking.",
+        _missing_comma_answer(),
+        result=_missing_comma_answer(),
+    )
+    with pytest.raises(HarnessError) as caught:
+        _extract_json_from_claude_stream(stdout, provider="openrouter")
+
+    messages = validation_feedback_errors(caught.value)
+    assert messages[0] == INVALID_OUTPUT_FEEDBACK
+    decoder_message = messages[1]
+    # The error inside the intended JSON answer is reported, not the one from a prose candidate.
+    assert "Expecting ',' delimiter" in decoder_message
+    assert "line 1, column 1 " not in decoder_message
+    assert "(line 7, column 7 of the JSON text)" in decoder_message
+    assert "Separate adjacent array items and object members with commas" in decoder_message
+    # Raw model output is never echoed back.
+    assert "second" not in decoder_message
+
+
+def test_mismatched_closing_bracket_gets_a_syntax_hint():
+    from open_kritt_engine.harnesses import _parse_json_text
+
+    with pytest.raises(json.JSONDecodeError) as caught:
+        _parse_json_text('Answer: {"stub": false, "results": [{"summary": "x"]}]}')
+
+    messages = validation_feedback_errors(caught.value)
+    assert "Expecting ',' delimiter" in messages[0]
+    assert "matching bracket type" in messages[0]
+
+
+def test_prose_only_output_still_reports_the_first_position():
+    from open_kritt_engine.harnesses import _extract_json_from_claude_stream
+
+    with pytest.raises(HarnessError) as caught:
+        _extract_json_from_claude_stream(_claude_stream("Thinking.", result="I could not finish."))
+
+    assert any("line 1, column 1 " in message for message in validation_feedback_errors(caught.value))
+
+
+def test_invalid_output_error_keeps_the_usage_of_the_rejected_run():
+    from open_kritt_engine.harnesses import _extract_json_from_claude_stream
+
+    usage = {"input_tokens": 30565, "output_tokens": 24540, "cache_read_input_tokens": 174272}
+    with pytest.raises(HarnessError) as caught:
+        _extract_json_from_claude_stream(_claude_stream(result=_missing_comma_answer(), usage=usage))
+
+    assert caught.value.code == "invalid_output"
+    assert caught.value.usage["usage"] == usage
+    assert caught.value.usage["total_cost_usd"] == 0.01

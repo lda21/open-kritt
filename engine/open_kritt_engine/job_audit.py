@@ -947,7 +947,7 @@ class JobAuditTrail:
                 "exit_code": getattr(error, "exit_code", None),
                 "validation_errors": validation_errors,
                 "feedback_eligible": bool(feedback),
-                "usage": summarize_usage(getattr(result, "usage", None)),
+                "usage": summarize_usage(getattr(result, "usage", None) or _error_usage(error)),
                 **output_payload,
                 **extra,
             }
@@ -983,6 +983,19 @@ class JobAuditTrail:
             self.record(EVENT_JOB_FINISHED, payload)
         except Exception:  # noqa: BLE001
             LOGGER.debug("job audit finish failed", exc_info=True)
+
+
+def _error_usage(error: BaseException | None) -> Any:
+    """Usage a harness attached to ``error`` (or to an error it wraps), if any."""
+
+    seen: set[int] = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        usage = getattr(error, "usage", None)
+        if isinstance(usage, Mapping):
+            return usage
+        error = error.__cause__ or error.__context__
+    return None
 
 
 def _failure_outcome(code: str | None) -> str:

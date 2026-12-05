@@ -21,6 +21,9 @@ JSON payload.
 | `attempt_finished` | After each model call | Outcome, duration, error code and message, validation errors, token and web-tool usage, tool-use summary |
 | `job_finished` | Once per job | Final status (`completed`, `failed`, or `interrupted`) and the number of attempts |
 
+Token usage is recorded for rejected attempts too, when the harness reports it, so the
+cost of retries appears in the audit trail.
+
 Attempt outcomes are `succeeded`, `rejected` (output failed JSON parsing or schema
 validation), `blocked` (a provider safety block), `rate_limited`, or `failed`. A job is
 `interrupted` when it stops because of a rate limit or is set aside for a later retry.
@@ -47,6 +50,12 @@ the schema already given.
 
 The feedback is built only from the validator's messages. The rejected output is never
 echoed back, quoted fragments are shortened, and control characters are removed.
+
+When the output is not valid JSON, the reported position is the one from the candidate
+that got furthest into a JSON document, such as a fenced block or the final message, not
+from earlier prose. The position is given as a line and column of that JSON text, followed
+by a generic hint for common syntax errors, for example a missing comma between array
+items or a closing bracket of the wrong type.
 
 Feedback is **not** added after a refusal, a provider safety block, a rate limit, or any
 other harness failure. Those attempts retry with the original prompt, and the number of
