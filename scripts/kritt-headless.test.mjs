@@ -287,10 +287,62 @@ test('interactive scan creation asks workflow and post-scripts first and submits
       post_processing_thinking_effort: 'medium',
       model_overrides: {},
       severity_ranker: '- High for account takeover',
+      severity_ranker_mode: 'bug_bounty',
       extra: { environment: 'production' },
       jobLimit: 25,
     },
   ]);
+});
+
+test('interactive scan creation sends the mode of the selected severity rankers', async (t) => {
+  const rootDir = await temporaryProject(t);
+  const client = scanCreationClient();
+  client.severityRankers = async () => [
+    { id: '4', name: 'Neutral levels', content: '- Medium: missing CSRF defence', mode: 'neutral' },
+  ];
+
+  await createScanInteractively({ client, prompter: new ScanPrompter(), io: testIo(), rootDir });
+
+  assert.equal(client.calls[0].severity_ranker_mode, 'neutral');
+});
+
+test('interactive scan creation refuses rankers of different modes', async (t) => {
+  const rootDir = await temporaryProject(t);
+  const client = scanCreationClient();
+  client.severityRankers = async () => [
+    { id: '4', name: 'Bounty', content: '- High for account takeover', mode: 'bug_bounty' },
+    { id: '5', name: 'Neutral', content: '- Medium: missing CSRF defence', mode: 'neutral' },
+  ];
+
+  await assert.rejects(
+    createScanInteractively({ client, prompter: new ScanPrompter(), io: testIo(), rootDir }),
+    /different modes/
+  );
+  assert.deepEqual(client.calls, []);
+});
+
+test('interactive scan creation asks for the mode when only custom rules are given', async (t) => {
+  const rootDir = await temporaryProject(t);
+  const client = scanCreationClient();
+  const prompter = new ScanPrompter();
+  const originalSelect = prompter.select.bind(prompter);
+  const originalSelectMany = prompter.selectMany.bind(prompter);
+  const originalAsk = prompter.ask.bind(prompter);
+  prompter.selectMany = async (question, items) =>
+    question.startsWith('Severity rankers') ? [] : originalSelectMany(question, items);
+  prompter.ask = async (question, options) =>
+    question.startsWith('Additional severity rules')
+      ? '- Low: missing security headers'
+      : originalAsk(question, options);
+  prompter.select = async (question, items, options) => {
+    if (question === 'Severity ranking mode') return items.find((item) => item.value === 'neutral');
+    return originalSelect(question, items, options);
+  };
+
+  await createScanInteractively({ client, prompter, io: testIo(), rootDir });
+
+  assert.equal(client.calls[0].severity_ranker, '- Low: missing security headers');
+  assert.equal(client.calls[0].severity_ranker_mode, 'neutral');
 });
 
 test('interactive scan creation handles the backend launch-policy choice', async (t) => {
