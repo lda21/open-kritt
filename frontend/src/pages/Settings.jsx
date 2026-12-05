@@ -97,6 +97,13 @@ const PRESENTATION = {
     unit: 'seconds',
     description: 'Maximum duration of each future scan harness invocation before it is terminated as timed out.',
   },
+  disableScanWebTools: {
+    label: 'Disable scan web tools',
+    description:
+      'Remove web search and web fetch tools from tool-enabled scan and post-processing runners so agents work only from the repository. Claude Code and Codex runners drop these tools; Cursor and Grok Build scans refuse to start while this is enabled. Shell network access is limited separately by egress proxy mode.',
+    enabledDescription: 'New runners start without web lookup tools; unsupported harnesses refuse to start.',
+    disabledDescription: 'Runners keep their harness’s default web tools.',
+  },
 };
 
 const SOURCE_LABELS = {
@@ -164,6 +171,13 @@ export default function Settings() {
       patch.ignoreLowStorage === true &&
       !window.confirm(
         'Ignore the low-storage safeguard? New scan containers may fill the host disk, causing scans or other services to fail.'
+      )
+    )
+      return;
+    if (
+      patch.disableScanWebTools === true &&
+      !window.confirm(
+        'Disable web lookup tools for future scan runners? Cursor and Grok Build scans will refuse to start until this is turned off. Running jobs are unchanged.'
       )
     )
       return;

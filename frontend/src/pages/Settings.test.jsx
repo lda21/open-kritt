@@ -4,6 +4,37 @@ import { describe, expect, it } from 'vitest';
 import { RuntimeSettingsFields } from './Settings.jsx';
 
 describe('runtime settings fields', () => {
+  it('explains the scan web tools switch and its fail-closed harnesses', () => {
+    const html = renderToStaticMarkup(
+      <RuntimeSettingsFields
+        data={{
+          settings: {
+            disableScanWebTools: {
+              value: true,
+              defaultValue: false,
+              source: 'runtime_config',
+              valid: true,
+              envKey: 'ENGINE_DISABLE_SCAN_WEB_TOOLS',
+              type: 'boolean',
+              apply: 'live',
+            },
+          },
+        }}
+        draft={{ disableScanWebTools: true }}
+        issues={{}}
+        saving={false}
+        onChange={() => {}}
+      />
+    );
+
+    expect(html).toContain('id="setting-disableScanWebTools"');
+    expect(html).toContain('Disable scan web tools');
+    expect(html).toContain('Cursor and Grok Build scans refuse to start');
+    expect(html).toContain('ENGINE_DISABLE_SCAN_WEB_TOOLS');
+    expect(html).toContain('Default disabled');
+    expect(html).toContain('checked=""');
+  });
+
   it('renders available fields and warns when the backend omits newer settings', () => {
     const html = renderToStaticMarkup(
       <RuntimeSettingsFields
