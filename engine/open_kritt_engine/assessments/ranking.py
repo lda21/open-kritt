@@ -19,7 +19,10 @@ from ..schema import OutputValidationError
 from .normalize import flow_text
 from .schemas import AssessmentOutputError
 
-RANKING_BATCH_SIZE = 50
+# Neutral rankings carry about a dozen fields per finding; batches of 20 keep the
+# final answer well below common per-response output limits. Earlier batches stay
+# anchors, so the scale is shared across batches.
+RANKING_BATCH_SIZE = 20
 RANKER_MODE = "neutral"
 
 
