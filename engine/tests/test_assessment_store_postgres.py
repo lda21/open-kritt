@@ -47,6 +47,21 @@ def create_assessment(conn, **fields):
     return int(row["id"])
 
 
+def create_scan(conn, commit_sha: str) -> int:
+    row = conn.execute(
+        """
+        INSERT INTO public.scans
+            (workflow_id, post_script_id, repo_full, commit_sha, repo_scope, dependencies, configuration, model,
+             harness, status, scopes)
+        VALUES (1, 1, 'example/app', %(commit_sha)s, 'full', '{}', '{}', 'example/model', 'codex', 'completed',
+                '{"files": [], "lines": []}')
+        RETURNING id
+        """,
+        {"commit_sha": commit_sha},
+    ).fetchone()
+    return int(row["id"])
+
+
 def test_assessment_lifecycle(conn, store):
     assessment_id = create_assessment(conn)
     assert assessment_id in store.next_assessment_ids(conn, exclude=set(), limit=1000)
@@ -159,9 +174,11 @@ def test_default_ranker_prefers_neutral_mode(conn, store):
 
 
 def test_artifact_retention_keeps_active_and_recently_stopped_assessments(conn, store):
-    active = create_assessment(conn, status="running")
+    kept_scan = create_scan(conn, "c" * 40)
+    dropped_scan = create_scan(conn, "d" * 40)
+    active = create_assessment(conn, status="running", scan_ids=[kept_scan])
     stopped = create_assessment(conn, status="stopped")
-    finished = create_assessment(conn, status="completed")
+    finished = create_assessment(conn, status="completed", scan_ids=[dropped_scan])
     store.insert_jobs(conn, active, "validation", [{"target_key": "finding-1"}])
     job = store.claim_job(conn, active, "validation", now=datetime.now(timezone.utc), serial=False)
     now = datetime.now(timezone.utc)
@@ -176,4 +193,7 @@ def test_artifact_retention_keeps_active_and_recently_stopped_assessments(conn, 
     assert 500_000 + active in workspace_ids
     assert 500_000 + stopped in workspace_ids
     assert 500_000 + finished not in workspace_ids
-    assert scans == []
+    # Other assessments in the database may add their own scans; only these two are checked.
+    retained_scan_ids = {int(scan["id"]) for scan in scans}
+    assert kept_scan in retained_scan_ids
+    assert dropped_scan not in retained_scan_ids
