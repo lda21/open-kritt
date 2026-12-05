@@ -613,6 +613,22 @@ def test_mask_values_replaces_longest_first():
     assert mask_values("unchanged", set()) == "unchanged"
 
 
+def test_mask_values_merges_overlapping_and_adjacent_secrets():
+    assert mask_values("xxabcdef12ghijyy", {"abcdef12", "ef12ghij"}) == "xx[REDACTED]yy"
+    assert mask_values("abcd12345678wxyz", {"abcd1234", "5678wxyz"}) == "[REDACTED]"
+    assert mask_values("abcd1234 and abcd1234", {"abcd1234"}) == "[REDACTED] and [REDACTED]"
+    assert mask_values(["aaaa", 3, None], {"aaaa"}) == ["[REDACTED]", 3, None]
+    assert mask_values("text", {""}) == "text"
+
+
+def test_mask_values_is_independent_of_secret_order():
+    secrets = ["abcdef12", "ef12ghij", "12gh"]
+    text = "--abcdef12ghij--12gh--"
+    expected = "--[REDACTED]--[REDACTED]--"
+    for order in (secrets, list(reversed(secrets)), secrets[1:] + secrets[:1]):
+        assert mask_values(text, set(order)) == expected
+
+
 def test_load_raw_json_accepts_parsed_text_and_bytes_and_enforces_limits():
     assert load_raw_json({"a": 1}) == {"a": 1}
     assert load_raw_json("[1]") == [1]
