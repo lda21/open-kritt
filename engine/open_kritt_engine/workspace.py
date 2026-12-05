@@ -1595,6 +1595,12 @@ def _configured_codex_homes(data_dir: str | None = None) -> list[str]:
     return homes
 
 
+def configured_claude_homes(data_dir: str | None = None) -> list[str]:
+    """Claude login homes that jobs rotate across, in selection order."""
+
+    return _configured_claude_homes(data_dir=data_dir)
+
+
 def _configured_claude_homes(data_dir: str | None = None) -> list[str]:
     raw = runtime_value("ENGINE_CLAUDE_HOME", os.getenv("CLAUDE_HOME") or "/root/.claude", data_dir=data_dir)
     seen: set[str] = set()

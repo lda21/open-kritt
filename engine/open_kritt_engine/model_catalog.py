@@ -17,6 +17,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from .claude_catalog import ClaudeSubscriptionCatalog, subscription_discovery_enabled, subscription_homes
 from .codex_auth import isolated_codex_home
 from .provider_credentials import provider_environment
 
@@ -456,6 +457,9 @@ class ModelCatalogRefresher:
         fetch_anthropic: CatalogFetcher | None = None,
         fetch_openrouter: CatalogFetcher | None = None,
         codex_cli_gate: Any | None = None,
+        claude_homes: Callable[[], list[str]] | None = None,
+        fetch_claude_subscription: CatalogFetcher | None = None,
+        claude_subscription_catalog: ClaudeSubscriptionCatalog | None = None,
     ):
         self.db = db
         self.timeout_seconds = max(1.0, timeout_seconds)
@@ -464,6 +468,11 @@ class ModelCatalogRefresher:
         self.fetch_anthropic = fetch_anthropic
         self.fetch_openrouter = fetch_openrouter
         self.codex_cli_gate = codex_cli_gate
+        # Subscription logins have no API-key model list; when the caller says
+        # where Claude logins live, ask Claude Code for an entitlement-aware one.
+        self.claude_homes = claude_homes
+        self.fetch_claude_subscription = fetch_claude_subscription
+        self._claude_subscription_catalog = claude_subscription_catalog
 
     def refresh(self, env: Mapping[str, str] | None = None) -> dict[str, bool]:
         env = (
@@ -484,12 +493,24 @@ class ModelCatalogRefresher:
                 lambda: fetch_anthropic_models(env["ANTHROPIC_API_KEY"], self.timeout_seconds)
             )
             outcomes["claude"] = self._refresh_provider("claude", fetch_anthropic)
+        elif self.claude_homes is not None and subscription_discovery_enabled():
+            homes = subscription_homes(self.claude_homes())
+            if homes:
+                fetch_subscription = self.fetch_claude_subscription or (
+                    lambda: self._claude_catalog().fetch(homes)
+                )
+                outcomes["claude"] = self._refresh_provider("claude", fetch_subscription)
         if _clean_text(env.get("OPENROUTER_API_KEY")):
             fetch_openrouter = self.fetch_openrouter or (
                 lambda: fetch_openrouter_models(env["OPENROUTER_API_KEY"], self.timeout_seconds)
             )
             outcomes["openrouter"] = self._refresh_provider("openrouter", fetch_openrouter)
         return outcomes
+
+    def _claude_catalog(self) -> ClaudeSubscriptionCatalog:
+        if self._claude_subscription_catalog is None:
+            self._claude_subscription_catalog = ClaudeSubscriptionCatalog()
+        return self._claude_subscription_catalog
 
     def _refresh_provider(self, provider: str, fetcher: CatalogFetcher) -> bool:
         try:
