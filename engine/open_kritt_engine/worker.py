@@ -68,6 +68,7 @@ from .storage_cleanup import prune_docker_build_cache, prune_stopped_scan_contai
 from .workspace import (
     cleanup_job_workspace,
     cleanup_workspace,
+    configured_claude_homes,
     image_workspace_enabled,
     mark_provider_account_available,
     mark_provider_account_rate_limited,
@@ -197,6 +198,7 @@ class Worker:
             self.db,
             timeout_seconds=float(getattr(config, "model_catalog_timeout_seconds", 10.0) or 10.0),
             codex_cli_gate=self.codex_cli_gate,
+            claude_homes=lambda: configured_claude_homes(data_dir=getattr(config, "data_dir", None)),
         )
         self._model_catalog_refresh_seconds = max(
             30.0, float(getattr(config, "model_catalog_refresh_seconds", 300.0) or 300.0)

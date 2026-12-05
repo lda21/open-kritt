@@ -49,6 +49,42 @@ open·kritt refreshes a near-expiry Claude subscription login and gives the job 
 credential snapshot. If refresh cannot produce a usable credential, reconnect Claude in
 **Accounts** and resume the scan.
 
+### Models available to a subscription login
+
+A subscription login cannot read Anthropic's API-key model list, so the engine asks
+Claude Code itself. Every few minutes it refreshes the Claude catalog for the scan form
+and scan API from three sources:
+
+1. The Claude Code models listed in earlier releases, so existing scans and presets keep
+   validating.
+2. The models Claude Code reports for the login through the Agent SDK `initialize`
+   request (the data behind `supportedModels()`), with their supported effort levels.
+   This makes no model request. Aliases such as `opus` are stored as the full model ID
+   they resolve to.
+3. Verification-gated models named in `ENGINE_CLAUDE_VERIFIED_ACCESS_MODELS`, for
+   example `claude-mythos-5-2`. Anthropic serves Claude Mythos only to organizations
+   verified through its verification programs, and Claude Code does not list it. Each
+   named model is offered only after a minimal, tool-free Claude Code request
+   (`Reply with OK.`, effort `low`) is answered by that exact model on **every**
+   configured Claude login, since jobs rotate across logins. A refusal keeps the model
+   out of the catalog. Quota or network errors keep the previous answer. A success is
+   re-checked after `ENGINE_CLAUDE_VERIFICATION_TTL_SECONDS` (default 24 hours), and a
+   refusal after one hour.
+
+Each check runs Claude Code in a disposable home with the same credential snapshot jobs
+use. API-key, Bedrock, Vertex and Foundry variables are removed so only the subscription
+login is used. Verification requests count toward the subscription's usage limits like
+any other request.
+
+```bash
+# .env: offer Claude Mythos 5.2 when the organization is entitled to it
+ENGINE_CLAUDE_VERIFIED_ACCESS_MODELS=claude-mythos-5-2
+```
+
+Set `ENGINE_CLAUDE_SUBSCRIPTION_DISCOVERY=false` to return to the built-in list. If
+discovery has never succeeded, the built-in list is used. When an Anthropic API key is
+configured, the API-key catalog below is used instead.
+
 ## Anthropic API key
 
 <Steps>
