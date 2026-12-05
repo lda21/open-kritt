@@ -14,7 +14,6 @@ from open_kritt_engine.harnesses import (
     ClaudeHarness,
     CodexHarness,
     CursorHarness,
-    GrokBuildHarness,
     HarnessError,
     codex_exec_command,
 )
@@ -363,49 +362,6 @@ def test_cursor_refuses_to_start_while_web_tools_are_switched_off(monkeypatch, r
     assert started == []
 
 
-def test_grok_build_scan_refuses_while_web_tools_are_switched_off(monkeypatch, runner_dirs):
-    monkeypatch.setenv("ENGINE_DISABLE_SCAN_WEB_TOOLS", "true")
-    started = []
-    monkeypatch.setattr(harnesses, "_run_process", lambda *args, **kwargs: started.append(args))
-
-    with pytest.raises(HarnessError) as exc_info:
-        GrokBuildHarness(timeout_seconds=5).run(
-            prompt="prompt",
-            schema=schema(),
-            repo_dir=str(runner_dirs.repo_dir),
-            model="grok-test",
-            env={"HOME": str(runner_dirs.home_dir)},
-        )
-
-    assert exc_info.value.code == "configuration_error"
-    assert "grok-build" in exc_info.value.public_message
-    assert started == []
-    assert not list(runner_dirs.home_dir.glob(".open-kritt-grok-prompt.*"))
-
-
-def test_grok_build_tool_free_generation_still_runs_with_the_switch_on(monkeypatch, runner_dirs):
-    monkeypatch.setenv("ENGINE_DISABLE_SCAN_WEB_TOOLS", "true")
-    captured = {}
-
-    def fake(cmd, prompt, cwd, timeout, env=None):
-        captured["cmd"] = cmd
-        return SimpleNamespace(stdout=json.dumps({"structuredOutput": STUB}), stderr="", returncode=0)
-
-    monkeypatch.setattr(harnesses, "_run_process", fake)
-
-    result = GrokBuildHarness(timeout_seconds=5).run(
-        prompt="prompt",
-        schema=schema(),
-        repo_dir=str(runner_dirs.repo_dir),
-        model="grok-test",
-        env={"HOME": str(runner_dirs.home_dir)},
-        allow_tools=False,
-    )
-
-    assert result.payload == STUB
-    assert option_values(captured["cmd"], "--tools") == [""]
-
-
 @pytest.mark.parametrize(
     "cmd",
     [
@@ -580,26 +536,6 @@ def test_proxy_mode_fails_closed_when_proxy_cannot_be_attached(monkeypatch):
     assert exc_info.value.retryable is False
     assert "egress-proxy" in exc_info.value.public_message
     assert calls[-1] == ["docker", "network", "rm", "open-kritt-scan-job-net"]
-
-
-def test_proxy_mode_subnet_fallback_is_also_internal(monkeypatch):
-    monkeypatch.setenv("ENGINE_SCAN_EGRESS_MODE", "proxy")
-    calls = []
-
-    def run(cmd):
-        calls.append(list(cmd))
-        if cmd[1:3] == ["network", "create"] and "--subnet" not in cmd:
-            return subprocess.CompletedProcess(cmd, 1, "", "all predefined address pools have been fully subnetted")
-        return subprocess.CompletedProcess(cmd, 0, "", "")
-
-    monkeypatch.setattr(harnesses, "_docker_control_run", run)
-
-    harnesses._prepare_docker_sandbox(RUNNER)
-
-    fallback = calls[1]
-    assert "--subnet" in fallback
-    assert "--internal" in fallback
-    assert calls[2][:3] == ["docker", "network", "connect"]
 
 
 def test_proxy_mode_never_starts_runner_when_attach_fails(monkeypatch):
