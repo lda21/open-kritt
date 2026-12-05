@@ -1,0 +1,107 @@
+---
+title: "Neutral mode"
+description: "Rate vulnerabilities, missing controls, insecure configurations, and vulnerable components on one scale."
+---
+
+Every severity ranker has a **mode** that decides how the model frames the ranking step:
+
+| Mode | Framing | Output per finding |
+| ---- | ------- | ------------------ |
+| **Bug bounty** (default) | A bug bounty triager estimating expected priority and payout. | Rank, impact level, minimum and maximum reward, reasoning, root bug. |
+| **Neutral** | An independent application-security assessor rating realistic impact and likelihood. | Rank, impact level, finding class, exploitability, attack metrics, preconditions, reasoning, root bug, summary. No reward fields. |
+
+Your ranker's Markdown rules are inserted in the same place in both modes: they are the
+authoritative level definitions the model applies. Only the surrounding frame changes.
+
+## When to use neutral mode
+
+Use neutral mode when the goal is security verification of an application rather than a
+disclosure program submission, for example an internal review, an ASVS-style assessment, or
+a hardening backlog.
+
+Bug bounty framing asks whether a finding is payable and in scope. That systematically
+demotes **missing controls** (no CSRF defence, no brute-force protection, no security-event
+logging) and **insecure configurations** (insecure cookie flags, debug mode, permissive CORS,
+hard-coded secrets), because programs often exclude them. It also invites reasoning about
+rewards, which says nothing about risk to the application. Neutral mode removes both.
+
+Keep bug bounty mode when you triage for a specific program and want reward estimates.
+
+## How the neutral assessor rates findings
+
+The neutral prompt asks the model to:
+
+- rate **realistic impact combined with likelihood** under the code's actual design, using one
+  scale for every finding class;
+- check each finding against the repository before rating it, because findings produced by
+  earlier automated steps can be wrong;
+- rate missing controls and insecure configurations by **what they concretely enable**, with
+  explicit preconditions and assumptions, without discarding them as hypothetical or
+  inflating them;
+- treat network-position and deployment preconditions as **lowering likelihood**; on their
+  own they never make a finding informational;
+- rate secrets and cryptographic weaknesses by what an attacker can actually achieve with them
+  in this codebase, after verifying the claimed exploit path;
+- rate vulnerable components by whether the affected functionality is reachable;
+- put **likely false positives last**, as `informational`, and say so in the reasoning.
+
+## The scale
+
+The bundled **Neutral application security severity** ranker defines five levels that apply
+to every finding class:
+
+| Level | Examples |
+| ----- | -------- |
+| Critical | Unauthenticated remote code execution; full compromise of the application's data or host. |
+| High | Authentication or authorization bypass, account takeover, privilege escalation, sensitive data exposed at scale, or a control gap that directly enables one of these. |
+| Medium | Meaningful impact with notable preconditions; important missing controls such as no CSRF defence on state-changing actions or no brute-force protection. |
+| Low | Limited impact or hardening gaps with a concrete but minor consequence, such as missing security headers, verbose errors, or insecure cookie attributes when TLS is otherwise enforced. |
+| Informational | No demonstrated security impact, including likely false positives. |
+
+Edit it, or write your own neutral ranker, to adapt the definitions to your
+organization. The bundled ranker is opt-in: new scans still preselect the bundled bug bounty
+ranker.
+
+## Fields
+
+Each neutral ranking contains:
+
+| Field | Values |
+| ----- | ------ |
+| `rank` | Position in the scan's ordered findings (1 is most urgent). |
+| `impact_level` | `critical`, `high`, `medium`, `low`, `informational` |
+| `finding_class` | `vulnerability`, `missing_control`, `insecure_configuration`, `vulnerable_component` |
+| `exploitability` | `proven`, `likely`, `possible`, `theoretical` |
+| `attack_vector` | `network`, `adjacent`, `local`, `physical` |
+| `privileges_required` | `none`, `low`, `high` |
+| `user_interaction` | `none`, `required` |
+| `confidentiality_impact`, `integrity_impact`, `availability_impact` | `none`, `low`, `high` |
+| `preconditions` | Attacker position, privileges, and deployment conditions the attack needs. |
+| `reasoning` | Why this level and position, including what was verified and assumed. |
+| `root_bug` | The underlying defect or absent control. |
+| `summary` | A neutral description of the finding and its realistic impact. |
+
+The attack metrics follow the meaning of the CVSS base metrics. The finding's severity shows
+the impact level, the reasoning and root bug are stored as for bug bounty rankings, and the
+complete neutral ranking is kept with the finding. Reward fields stay empty.
+
+Responses are validated strictly. A response with an unknown or duplicate finding ID, a
+missing finding, a duplicate rank, or a value outside these lists is rejected and the
+ranking step is retried.
+
+## Choosing the mode
+
+- **Ranker editor:** pick **Bug bounty** or **Neutral** above the rules. Imported and exported
+  ranker files carry the mode; files exported before modes existed import as bug bounty.
+- **Scan form:** the scan uses the mode of the rankers you select. Rankers of different modes
+  cannot be combined on one scan. With only scan-specific rules, choose the mode yourself.
+- **API:** send `"mode": "neutral"` when creating or updating a ranker, and
+  `"severity_ranker_mode": "neutral"` when creating a scan. Both default to `bug_bounty` when
+  omitted, and updating a ranker without `mode` keeps its stored mode.
+
+<Note>
+  The mode is fixed when a scan is created. Duplicating a scan keeps its combined rules and
+  its mode.
+</Note>
+
+Next: [how to create a ranker](/severity-ranker/how-to-create).
