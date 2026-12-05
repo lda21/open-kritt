@@ -1,12 +1,18 @@
+import { DEFAULT_RANKER_MODE, rankerModeOf } from './severityRankerMode.js';
+
 export function defaultWorkflowId(workflows, requestedId = '') {
   const items = Array.isArray(workflows) ? workflows : [];
   if (requestedId && items.some((workflow) => workflow.id === requestedId)) return requestedId;
   return items.find((workflow) => workflow.isDefault)?.id || '';
 }
 
+// Preselect the bundled bug bounty rankers only: the bundled neutral ranker is
+// opt-in, and rankers of different modes cannot be combined on one scan.
 export function defaultRankerIds(rankers, currentIds = []) {
   if (Array.isArray(currentIds) && currentIds.length) return currentIds;
-  return (Array.isArray(rankers) ? rankers : []).filter((ranker) => ranker.isDefault).map((ranker) => ranker.id);
+  return (Array.isArray(rankers) ? rankers : [])
+    .filter((ranker) => ranker.isDefault && rankerModeOf(ranker) === DEFAULT_RANKER_MODE)
+    .map((ranker) => ranker.id);
 }
 
 const DELETABLE_SCAN_STATUSES = new Set(['paused', 'failed', 'stopped', 'completed']);

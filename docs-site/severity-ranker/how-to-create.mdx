@@ -27,6 +27,19 @@ instructions. Be concrete about what raises and lowers priority:
 The editor renders a live **preview**. When the status reads **"Severity ranker is
 valid,"** save it.
 
+## Choose a mode
+
+Above the rules, pick the ranking **mode**:
+
+- **Bug bounty** (default) frames the model as a bug bounty triager that also estimates
+  reward ranges.
+- **Neutral** frames the model as an independent application-security assessor that rates
+  every finding class on one scale, without rewards.
+
+Your rules are the authoritative level definitions in either mode. See
+[neutral mode](/severity-ranker/neutral-mode) for the neutral scale and fields; the bundled
+**Neutral application security severity** ranker is a ready-made starting point.
+
 ## Combine rankers on a scan
 
 Rankers are attached at scan time, and you can pick **more than one**:
@@ -35,6 +48,8 @@ Rankers are attached at scan time, and you can pick **more than one**:
   order.
 - Add optional **scan-specific rules** in the free-text box; these are appended after the
   selected rankers.
+- The scan uses the **mode** of the selected rankers, so combine rankers of one mode only.
+  With scan-specific rules alone, choose the mode in the scan form.
 
 The combined ruleset is what the model uses for that scan, so you can keep a stable house
 ranker and layer target-specific rules on top without editing the original.
@@ -47,7 +62,8 @@ ranker and layer target-specific rules on top without editing the original.
 ## Move a ranker between installations
 
 Use **Export** on a severity-ranker card and **Import JSON** on the ranker list to move its
-name, description, and Markdown rules without installation-specific IDs or timestamps.
+name, description, mode, and Markdown rules without installation-specific IDs or timestamps.
+Files exported before modes existed import as bug bounty rankers.
 For a terminal-only server:
 
 ```bash

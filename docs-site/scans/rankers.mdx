@@ -16,6 +16,14 @@ Every scan needs ranking rules. You compose them in the scan form from saved
 The combined text is what the model uses to order this scan's findings. The result can't be
 empty - provide at least one saved ranker or some scan-specific rules.
 
+## Ranking mode
+
+The scan uses the [mode](/severity-ranker/neutral-mode) of the rankers you select: **bug
+bounty** (triager framing with reward estimates) or **neutral** (assessor framing that rates
+every finding class on one scale). Rankers of different modes can't be combined on one scan.
+When you use scan-specific rules alone, choose the mode in the form. New scans preselect the
+bundled bug bounty ranker, so the default behaviour is unchanged.
+
 ## When ranking runs
 
 After the workflow finishes and findings are de-duplicated, the ranker orders the canonical

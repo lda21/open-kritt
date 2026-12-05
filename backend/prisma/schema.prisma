@@ -76,6 +76,8 @@ model SeverityRanker {
   name        String
   description String?
   content     String
+  // Ranking frame: bug_bounty (triager prompt with rewards) | neutral (assessor prompt).
+  mode        String   @default("bug_bounty")
   insertedAt  DateTime @default(now()) @map("inserted_at") @db.Timestamptz(6)
   updatedAt   DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
@@ -170,6 +172,8 @@ model Scan {
   lastResumedAt DateTime? @map("last_resumed_at") @db.Timestamptz(6)
   // Concatenated severity-ranking rules (pre-built rankers + per-scan custom rules).
   severityRanker  String? @map("severity_ranker")
+  // Ranking frame copied from the selected rankers: bug_bounty | neutral.
+  severityRankerMode String @default("bug_bounty") @map("severity_ranker_mode")
   // Optional values for the workflow's expected {{extra.<key>}} keys.
   extra           Json?
   // Optional free-form scan metadata for executor/UI features.

@@ -4,20 +4,24 @@ import { api, ApiError } from '../api/client.js';
 import { usePageChrome } from '../context/ui.jsx';
 import { ErrorState, Spinner } from '../components/ui.jsx';
 import Markdown from '../components/Markdown.jsx';
+import SeverityRankerModeSelector from '../components/SeverityRankerModeSelector.jsx';
 import { rankerDescOf } from '../lib/severityRanker.js';
+import { DEFAULT_RANKER_MODE, rankerModeOf } from '../lib/severityRankerMode.js';
 import { useUnsavedChangesPrompt } from '../lib/useUnsavedChangesPrompt.js';
 
 const STARTER = '# Ranking rules\n\n1. ';
 
 function newSeverityRankerForm() {
-  return { name: 'new-severity-ranker', content: STARTER };
+  return { name: 'new-severity-ranker', content: STARTER, mode: DEFAULT_RANKER_MODE };
 }
 
 export default function SeverityRankerEditor() {
   const { id } = useParams();
   const navigate = useNavigate();
   const [loaded, setLoaded] = useState(!id);
-  const [form, setForm] = useState(() => (id ? { name: '', content: '' } : newSeverityRankerForm()));
+  const [form, setForm] = useState(() =>
+    id ? { name: '', content: '', mode: DEFAULT_RANKER_MODE } : newSeverityRankerForm()
+  );
   const [saving, setSaving] = useState(false);
   const [serverErrors, setServerErrors] = useState([]);
   const [loadError, setLoadError] = useState(null);
@@ -52,7 +56,7 @@ export default function SeverityRankerEditor() {
       .severityRanker(id)
       .then((r) => {
         if (!active) return;
-        const next = { name: r.name || '', content: r.content || '' };
+        const next = { name: r.name || '', content: r.content || '', mode: rankerModeOf(r) };
         initialRef.current = JSON.stringify(next);
         setForm(next);
         setLoaded(true);
@@ -93,7 +97,12 @@ export default function SeverityRankerEditor() {
     if (!canSave) return;
     setSaving(true);
     setServerErrors([]);
-    const body = { name: form.name.trim(), content: form.content, description: rankerDescOf(form.content) };
+    const body = {
+      name: form.name.trim(),
+      content: form.content,
+      description: rankerDescOf(form.content),
+      mode: rankerModeOf(form.mode),
+    };
     try {
       if (id) await api.updateSeverityRanker(id, body);
       else await api.createSeverityRanker(body);
@@ -131,6 +140,14 @@ export default function SeverityRankerEditor() {
           <div style={{ fontSize: 13.5, color: 'var(--text-2)', margin: '6px 0 24px' }}>
             A set of markdown rules the model applies when ranking each finding&rsquo;s severity. Write them as numbered
             or bulleted instructions.
+          </div>
+
+          <div style={{ marginBottom: 24 }}>
+            <SeverityRankerModeSelector
+              value={form.mode}
+              onChange={(mode) => set({ mode })}
+              hint="The rules below are inserted as the authoritative level definitions in either mode. A scan uses the mode of the rankers you select for it."
+            />
           </div>
 
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 24, alignItems: 'start' }}>
