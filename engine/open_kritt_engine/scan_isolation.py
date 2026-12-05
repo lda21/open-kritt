@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from .runtime_config import runtime_value
+from .runtime_config import runtime_value, switch_value_enabled
 
 DISABLE_SCAN_WEB_TOOLS_ENV = "ENGINE_DISABLE_SCAN_WEB_TOOLS"
 SCAN_EGRESS_MODE_ENV = "ENGINE_SCAN_EGRESS_MODE"
@@ -46,7 +46,6 @@ DEFAULT_EGRESS_PROXY_CONTAINER = "open-kritt-egress-proxy"
 DEFAULT_EGRESS_PROXY_URL = "http://open-kritt-egress-proxy:3128"
 SCAN_EGRESS_LABEL = "open-kritt.scan-egress=proxy"
 
-_FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 _CONTAINER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
@@ -108,10 +107,7 @@ def scan_web_tools_disabled(data_dir: str | None = None) -> bool:
         raw = runtime_value(DISABLE_SCAN_WEB_TOOLS_ENV, None, data_dir=_runtime_data_dir(data_dir))
     except OSError:
         raw = os.getenv(DISABLE_SCAN_WEB_TOOLS_ENV)
-    text = str(raw or "").strip().lower()
-    if not text:
-        return False
-    return text not in _FALSE_VALUES
+    return switch_value_enabled(raw)
 
 
 def claude_scan_web_tool_args(data_dir: str | None = None) -> list[str]:
