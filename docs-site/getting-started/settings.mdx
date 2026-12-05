@@ -21,6 +21,7 @@ and whether that value is live or needs an engine container recreation.
 | Model-call retries | Live | Additional attempts for retryable workflow-step and post-script model calls. |
 | Cyber-block retries | Live | Opt-in additional attempts after a provider blocks a request under its cybersecurity safety policy. `0` keeps the fail-fast default. |
 | Model-call timeout | Live | Maximum duration of each future harness invocation. |
+| Disable scan web tools | Live | Removes web search and web fetch tools from future tool-enabled scan runners. Cursor and Grok Build scans refuse to start while it is enabled. Disabled by default. See [Scan runner isolation](/security/scan-runner-isolation). |
 
 Live changes affect future work; already-running model calls keep the values they
 started with. In the bundled Docker Compose deployment, settings are also written to

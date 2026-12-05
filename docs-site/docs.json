@@ -101,6 +101,10 @@
           "scan-results/errors-and-re-runs",
           "scan-results/job-audit-logs"
         ]
+      },
+      {
+        "group": "Security",
+        "pages": ["security/scan-runner-isolation"]
       }
     ]
   },
