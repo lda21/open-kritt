@@ -18,6 +18,7 @@ from open_kritt_engine.claude_catalog import (
     verified_access_models,
 )
 from open_kritt_engine.model_catalog import ModelCatalogRefresher
+from open_kritt_engine.workspace import configured_claude_homes
 
 MYTHOS = "claude-mythos-5-2"
 SDK_MODELS = [
@@ -402,3 +403,21 @@ def test_refresher_records_subscription_failures_without_details(tmp_path):
     ).refresh() == {"claude": False}
     assert db.catalogs == []
     assert db.errors and "secret" not in db.errors[0][1]
+
+
+def test_catalog_logins_are_the_active_accounts_jobs_rotate_across(tmp_path, monkeypatch):
+    monkeypatch.delenv("ENGINE_CLAUDE_HOME", raising=False)
+    monkeypatch.setenv("OPEN_KRITT_PROVIDER_CREDENTIALS_PATH", str(tmp_path / "providers.json"))
+    first, second = tmp_path / "one" / ".claude", tmp_path / "two" / ".claude"
+    monkeypatch.setenv("CLAUDE_HOME", f"{first},{second}")
+    activity = tmp_path / "account-activity.json"
+    assert configured_claude_homes() == [str(first), str(second)]
+
+    activity.write_text(
+        json.dumps({"version": 1, "accounts": [{"provider": "claude", "path": str(first), "active": False}]})
+    )
+    assert configured_claude_homes() == [str(second)]
+
+    # Unreadable preferences block job assignment, so discovery uses no login either.
+    activity.write_text("{invalid")
+    assert configured_claude_homes() == []

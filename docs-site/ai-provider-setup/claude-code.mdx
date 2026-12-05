@@ -66,7 +66,8 @@ and scan API from three sources:
    verified through its verification programs, and Claude Code does not list it. Each
    named model is offered only after a minimal, tool-free Claude Code request
    (`Reply with OK.`, effort `low`) is answered by that exact model on **every**
-   configured Claude login, since jobs rotate across logins. A refusal keeps the model
+   active Claude login, since jobs rotate across them. Logins switched off with
+   **Active** in **Accounts** are skipped, as they are for jobs. A refusal keeps the model
    out of the catalog. Quota or network errors keep the previous answer. A success is
    re-checked after `ENGINE_CLAUDE_VERIFICATION_TTL_SECONDS` (default 24 hours), and a
    refusal after one hour.

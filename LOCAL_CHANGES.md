@@ -1,4 +1,4 @@
-# Local changes on `feat/claude-subscription-mythos` (base: `v1.4.1`)
+# Local changes on `feat/claude-subscription-mythos-on-main` (base: `main`, first written for `v1.4.1`)
 
 ## Purpose
 Offer models that a Claude **subscription** login can use, including the verification-gated
@@ -11,7 +11,8 @@ no Anthropic API key.
   `supportedEffortLevels`). No model request is made.
 - **Verification-gated models:** opt-in through `ENGINE_CLAUDE_VERIFIED_ACCESS_MODELS`.
   - Each listed model is offered only if a minimal, tool-free Claude Code request is
-    answered by that exact model (`modelUsage`) on every configured Claude login.
+    answered by that exact model (`modelUsage`) on every active Claude login (accounts
+    switched off in Accounts are skipped, as they are for jobs).
   - A provider refusal keeps it out of the catalog. Quota or transport errors keep the
     previous answer.
   - Results are cached: 24 h for a success, 1 h for a refusal.
@@ -39,7 +40,7 @@ no Anthropic API key.
 | `engine/open_kritt_engine/claude_catalog.py` | New: discovery, verification, caching and catalog assembly |
 | `engine/open_kritt_engine/model_catalog.py` | Refresher builds the subscription catalog when Claude logins exist and no API key is set |
 | `engine/open_kritt_engine/worker.py` | Passes the configured Claude login homes to the refresher |
-| `engine/open_kritt_engine/workspace.py` | Public `configured_claude_homes()` wrapper |
+| `engine/open_kritt_engine/workspace.py` | Public `configured_claude_homes()`: the active Claude logins jobs rotate across |
 | `engine/open_kritt_engine/harnesses.py` | Keeps `modelUsage` in the usage recorded for native Claude jobs |
 | `engine/Dockerfile`, `engine/Dockerfile.claude-runner`, `backend/Dockerfile` | Claude Code 2.1.215 → 2.1.332 (Mythos 5.2 needs ≥ 2.1.290); Codex 0.145.0 → 0.174.0 |
 | `docker-compose.yml`, `.env.example` | New engine settings (`ENGINE_CLAUDE_SUBSCRIPTION_DISCOVERY`, `ENGINE_CLAUDE_VERIFIED_ACCESS_MODELS`, TTLs) |
@@ -49,7 +50,7 @@ no Anthropic API key.
 | `engine/tests/test_engine.py` | Test for the recorded `modelUsage` |
 
 ## Rollback
-- **Code:** `git checkout v1.4.1`, or check out the previously deployed commit.
+- **Code:** check out the previously deployed commit.
 - **Images:** pre-change images are kept under `*:pre-mythos` tags; see the deployment
   notes in the operator report.
 - **Runtime only:** setting `ENGINE_CLAUDE_SUBSCRIPTION_DISCOVERY=false` and

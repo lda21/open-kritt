@@ -13,7 +13,7 @@ interfaces only:
   Verification Program) are not listed by discovery. An operator may name them
   in ``ENGINE_CLAUDE_VERIFIED_ACCESS_MODELS``. Each one is offered only after a
   minimal, tool-free request through Claude Code succeeds *and* is answered by
-  that exact model on every configured subscription account. Provider denial
+  that exact model on every active subscription account. Provider denial
   keeps the model out of the catalog; nothing is bypassed or substituted.
 
 Every Claude Code run uses a disposable home holding a snapshot taken with
