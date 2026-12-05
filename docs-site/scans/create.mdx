@@ -100,6 +100,7 @@ The create body accepts these fields:
 | `model_overrides` | No | Object keyed by workflow depth. Each value is a complete `{ "model", "model_provider", "harness", "thinking_effort" }` tuple. Missing depths use the top-level tuple. |
 | `jobLimit` | No | Positive whole-number cap on logical workflow and post-processing model jobs. Internal retries do not consume another job. Omit or use `null` for unlimited. |
 | `severity_ranker` | Yes | Non-empty combined Markdown ranking rules, not a ranker ID. |
+| `severity_ranker_mode` | No | `bug_bounty` (default) or `neutral`: the [ranking mode](/severity-ranker/neutral-mode) of the selected rankers. |
 | `extra` | As required by selected prompts | Object containing every `{{extra.<key>}}` referenced by the selected workflow or post-scripts. Unknown keys are discarded. |
 
 Provider/harness combinations are `codex` + `codex`, `claude` + `claude-code`, and
