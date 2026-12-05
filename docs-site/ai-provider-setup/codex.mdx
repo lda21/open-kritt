@@ -138,6 +138,77 @@ OpenAI Platform API key** and enable the same Codex provider. You only need one:
   </Step>
 </Steps>
 
+## Cyber access programs (Daybreak)
+
+OpenAI offers cyber access programs, such as **Daybreak Blue** and **Daybreak Red**,
+for approved security work. Approval is granted by OpenAI to an account or workspace;
+open·kritt does not grant, request or extend it. When an account is approved, Codex
+applies a program per request through its supported CLI option
+`codex exec --cyber-access-program <program>`.
+
+open·kritt only offers what Codex itself reports:
+
+- The engine reads `availableAccessPrograms.cyber` for each model from Codex
+  `model/list` and stores it in the Codex model catalog. With several Codex logins
+  (`ENGINE_CODEX_HOME`), a program is offered for a model only if **every** login lists
+  it, because jobs rotate across logins. If any login's catalog cannot be read, no
+  program is offered.
+- The scan form shows a **Codex access program** selector under *Model & harness*.
+  **Standard (provider default)** is always the default and passes no option to Codex,
+  exactly as before. Other programs appear only when every Codex model of the scan
+  (main, post-processing and per-depth overrides) lists them.
+- The API accepts `codex_access_program` (or `codexAccessProgram`) on scan creation and
+  `PATCH /api/scans/:id`. A value is accepted only for a Codex main model and only if the
+  stored catalog lists it for every Codex model of the scan; changing models later is
+  re-validated. `null`, `""` and `"default"` mean standard access.
+
+### Fail-closed behaviour
+
+- Before every job, the engine re-reads the latest catalog and refuses to start Codex if
+  the program is no longer listed for the job's model
+  (`access_program_unavailable`, not retried).
+- The program is passed explicitly on every Codex invocation of the scan. Steps that run
+  a Claude Code or OpenRouter model are unaffected.
+- After each tool-enabled job, the engine reads the `turn_context` records that Codex
+  writes to its session log and checks that every turn reports the requested program. A
+  missing or different program fails the job (`access_program_unverified`, not retried).
+- Provider refusals keep their existing handling: a cyber-safety block still fails the
+  job as `cyber_safety_blocked`, and `ENGINE_CYBER_SAFETY_RETRY_COUNT` (default `0`) still
+  controls any retry. Codex messages that say a program is not available or not approved
+  fail the job as `access_program_unavailable`. Usage limits and quota handling are
+  unchanged.
+
+### Job metadata
+
+Each Codex job records, in its token-usage metadata under `codexAccess`, the requested
+program (or `provider_default`) and the model and program that Codex reported in its
+session log:
+
+```json
+{
+  "codexAccess": {
+    "requestedCyberAccessProgram": "daybreak_blue",
+    "codexSession": {
+      "source": "codex_session_turn_context",
+      "turns": 3,
+      "models": ["gpt-6-sol"],
+      "cyberAccessPrograms": ["daybreak_blue"]
+    }
+  }
+}
+```
+
+Tool-free calls (such as structured post-processing) run Codex with `--ephemeral`, which
+writes no session log; their metadata says `"source": "unavailable"`. The program is
+still passed to those calls.
+
+### Turn the feature off
+
+Set `ENGINE_CODEX_ACCESS_PROGRAMS=false` and restart the engine. The catalog then stops
+listing programs, so the UI and API offer standard access only, and any queued job that
+still names a program fails closed instead of running with a different access level.
+Scans without a program are not affected.
+
 ## Verify and troubleshoot
 
 - `./kritt setup` should show the chosen login or key as present.
