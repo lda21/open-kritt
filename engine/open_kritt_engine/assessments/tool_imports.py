@@ -111,22 +111,51 @@ def _sarif_drop_secret_messages(value: Any, removed: set[str]) -> Any:
     return value
 
 
+def _mask_text(text: str, secrets: tuple[str, ...]) -> str:
+    # Collect every occurrence of every secret, then redact the merged spans, so
+    # overlapping or adjacent secrets leave no fragment and the result does not
+    # depend on the order in which the secrets are tried.
+    spans: list[tuple[int, int]] = []
+    for secret in secrets:
+        start = text.find(secret)
+        while start != -1:
+            spans.append((start, start + len(secret)))
+            start = text.find(secret, start + 1)
+    if not spans:
+        return text
+    spans.sort()
+    merged: list[list[int]] = []
+    for start, end in spans:
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    parts: list[str] = []
+    last = 0
+    for start, end in merged:
+        parts.append(text[last:start])
+        parts.append(REDACTED)
+        last = end
+    parts.append(text[last:])
+    return "".join(parts)
+
+
 def mask_values(value: Any, secrets: set[str]) -> Any:
     """Replace any occurrence of a removed secret string inside retained strings."""
 
-    if not secrets:
+    ordered = tuple(sorted((secret for secret in secrets if secret), key=lambda item: (-len(item), item)))
+    if not ordered:
         return value
-    ordered = sorted(secrets, key=len, reverse=True)
+    return _mask_deep(value, ordered)
+
+
+def _mask_deep(value: Any, secrets: tuple[str, ...]) -> Any:
     if isinstance(value, str):
-        text = value
-        for secret in ordered:
-            if secret in text:
-                text = text.replace(secret, REDACTED)
-        return text
+        return _mask_text(value, secrets)
     if isinstance(value, dict):
-        return {key: mask_values(item, secrets) for key, item in value.items()}
+        return {key: _mask_deep(item, secrets) for key, item in value.items()}
     if isinstance(value, list):
-        return [mask_values(item, secrets) for item in value]
+        return [_mask_deep(item, secrets) for item in value]
     return value
 
 
