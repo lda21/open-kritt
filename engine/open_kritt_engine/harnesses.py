@@ -15,6 +15,7 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 
+from . import scan_isolation
 from .claude_auth import CLAUDE_OAUTH_EXPIRY_ENV, claude_oauth_timeout_seconds
 from .provider_credentials import provider_environment
 from .resource_diagnostics import local_resource_failure_message
@@ -374,11 +375,13 @@ def _prepare_docker_sandbox(cmd: list[str]):
     _name, network = details
     if not network or not network.startswith(SCAN_SANDBOX_NETWORK_PREFIX):
         raise HarnessError("Scan runner must use a dedicated per-job Docker network.", code="configuration_error")
+    # scan-isolation hook: proxy egress mode adds --internal (empty in open mode).
+    egress_args = scan_isolation.scan_network_create_args()
     create = _docker_control_run(
-        [cmd[0], "network", "create", "--label", "open-kritt.scan-sandbox=1", network],
+        [cmd[0], "network", "create", *egress_args, "--label", "open-kritt.scan-sandbox=1", network],
     )
     if create.returncode == 0:
-        return
+        return scan_isolation.attach_egress_proxy(cmd[0], network, run=_docker_control_run)
 
     create_error = f"{create.stdout}\n{create.stderr}".lower()
     address_pool_exhausted = (
@@ -392,6 +395,7 @@ def _prepare_docker_sandbox(cmd: list[str]):
                     cmd[0],
                     "network",
                     "create",
+                    *egress_args,
                     "--subnet",
                     subnet,
                     "--label",
@@ -400,7 +404,7 @@ def _prepare_docker_sandbox(cmd: list[str]):
                 ],
             )
             if fallback.returncode == 0:
-                return
+                return scan_isolation.attach_egress_proxy(cmd[0], network, run=_docker_control_run)
 
     raise HarnessError("Could not create the scan network.", code="start_failed")
 
@@ -412,7 +416,8 @@ def _cleanup_docker_run_container(cmd: list[str], env: dict[str, str] | None = N
     name, network = details
     _docker_control_run([cmd[0], "rm", "-f", name])
     if network and network.startswith(SCAN_SANDBOX_NETWORK_PREFIX):
-        _docker_control_run([cmd[0], "network", "rm", network])
+        # scan-isolation hook: detaches the egress proxy first in proxy mode.
+        scan_isolation.remove_scan_network(cmd[0], network, run=_docker_control_run)
 
 
 def cleanup_stale_scan_sandboxes():
@@ -430,7 +435,8 @@ def cleanup_stale_scan_sandboxes():
         [docker, "network", "ls", "-q", "--filter", "label=open-kritt.scan-sandbox=1"],
     )
     for network in networks.stdout.split():
-        _docker_control_run([docker, "network", "rm", network])
+        # scan-isolation hook: detaches a (possibly stale) egress proxy before removal.
+        scan_isolation.remove_scan_network(docker, network, run=_docker_control_run, recover_stale_proxy=True)
 
 
 def _env_enabled(name: str, default: bool = False) -> bool:
@@ -949,6 +955,9 @@ def _scan_docker_command(
             "Docker is required to run a tool-enabled scan harness in isolation.",
             code="configuration_error",
         )
+    # scan-isolation hook: fail closed when web tools are switched off but this
+    # runner command does not provably remove them.
+    scan_isolation.enforce_scan_runner_web_tools(cmd, tool_free_disabled_features=TOOL_FREE_CODEX_DISABLED_FEATURES)
     home = env.get("HOME")
     if not home:
         raise HarnessError("Isolated scan runner requires HOME in the job environment", code="configuration_error")
@@ -1064,6 +1073,8 @@ def _scan_docker_command(
     for key in inherited_env:
         if key in env:
             docker_cmd.extend(["--env", key])
+    # scan-isolation hook: proxy egress mode routes the runner through the proxy (empty in open mode).
+    docker_cmd.extend(scan_isolation.scan_runner_egress_docker_args())
     container_cmd = [_container_path(str(part), repo_dir=repo_dir, home=home) for part in cmd]
     docker_cmd.extend([image, *container_cmd])
     return docker_cmd
@@ -1663,8 +1674,13 @@ def codex_exec_command(
     codex_model_provider: str | None = None,
     max_subagents: int | None = None,
     fast_mode: bool = False,
+    disable_web_tools: bool | None = None,
 ) -> list[str]:
-    """Build a Codex exec command while preserving scan-mode compatibility."""
+    """Build a Codex exec command while preserving scan-mode compatibility.
+
+    ``disable_web_tools`` defaults to the operator's scan web tools setting for
+    tool-enabled commands; tool-free generation commands are already tool-less.
+    """
 
     cli_model_provider = codex_cli_model_provider(
         model_provider,
@@ -1675,11 +1691,16 @@ def codex_exec_command(
         model = OPENROUTER_MODEL_ALIASES.get(model, model)
     command = ["codex"]
     selected_provider = normalize_model_provider(model_provider)
-    if allow_tools and selected_provider != "deepseek":
+    if disable_web_tools is None:
+        disable_web_tools = allow_tools and scan_isolation.scan_web_tools_disabled()
+    if allow_tools and selected_provider != "deepseek" and not disable_web_tools:
         command.append("--search")
     command.extend(["exec", "--json", "-C", repo_dir, "-m", model])
     if allow_tools:
         command.append("--dangerously-bypass-approvals-and-sandbox")
+        if disable_web_tools:
+            # scan-isolation hook: remove web search and web-capable optional tools.
+            command.extend(scan_isolation.codex_web_tool_disable_args(TOOL_FREE_CODEX_DISABLED_FEATURES))
         if max_subagents is not None:
             command.extend(["-c", f"agents.max_concurrent_threads_per_session={max_subagents}"])
         if fast_mode and normalize_model_provider(model_provider) == "codex":
@@ -1905,6 +1926,9 @@ class CodexHarness:
         ]
         if self.fast_mode and normalize_model_provider(self.model_provider) == "codex":
             cmd.extend(["-c", "features.fast_mode=true", "-c", 'service_tier="fast"'])
+        if scan_isolation.scan_web_tools_disabled():
+            # scan-isolation hook: a resumed session must not regain web tools.
+            cmd.extend(scan_isolation.codex_web_tool_disable_args(TOOL_FREE_CODEX_DISABLED_FEATURES))
         cli_model_provider = codex_cli_model_provider(
             self.model_provider,
             self.codex_model_provider,
@@ -2031,6 +2055,8 @@ class ClaudeHarness:
             )
         if allow_tools:
             cmd.extend(["--dangerously-skip-permissions", "--tools", "default"])
+            # scan-isolation hook: removes WebFetch/WebSearch when scan web tools are off.
+            cmd.extend(scan_isolation.claude_scan_web_tool_args())
         else:
             # No tools, MCP configuration, or user/project settings are loaded for
             # untrusted generation requests. The response is schema-only text.
@@ -2162,6 +2188,8 @@ class CursorHarness:
                 code="configuration_error",
                 harness="cursor",
             )
+        # scan-isolation hook: Cursor cannot provably remove its web tools.
+        scan_isolation.refuse_unsupported_web_tools_harness("cursor")
         actual_env = env or _base_env()
         executable = _cursor_executable(actual_env)
         model_name = _cursor_model_name(model, self.model_provider, thinking_effort)
@@ -2296,6 +2324,10 @@ class GrokBuildHarness:
         allow_tools: bool = True,
         runner_image: str | None = None,
     ) -> HarnessResult:
+        if allow_tools:
+            # scan-isolation hook: --disable-web-search is always passed, but other
+            # web-capable Grok Build tools cannot be verified as removed.
+            scan_isolation.refuse_unsupported_web_tools_harness("grok-build")
         actual_env = dict(env if env is not None else _base_env())
         # These are scanner-enforced settings, not user configuration: hostile
         # repository content and ambient process variables must not relax them.

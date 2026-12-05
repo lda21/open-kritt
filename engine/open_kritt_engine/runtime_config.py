@@ -27,6 +27,7 @@ RUNTIME_ENV_ALIASES = {
     "ENGINE_RETRY_COUNT": ("ENGINE_RETRY_COUNT",),
     "ENGINE_CYBER_SAFETY_RETRY_COUNT": ("ENGINE_CYBER_SAFETY_RETRY_COUNT",),
     "ENGINE_HARNESS_TIMEOUT_SECONDS": ("ENGINE_HARNESS_TIMEOUT_SECONDS",),
+    "ENGINE_DISABLE_SCAN_WEB_TOOLS": ("ENGINE_DISABLE_SCAN_WEB_TOOLS",),
 }
 
 
@@ -72,6 +73,7 @@ def ensure_runtime_config_file(data_dir: str | None = None) -> Path:
         "ENGINE_RETRY_COUNT": os.getenv("ENGINE_RETRY_COUNT") or "2",
         "ENGINE_CYBER_SAFETY_RETRY_COUNT": os.getenv("ENGINE_CYBER_SAFETY_RETRY_COUNT") or "0",
         "ENGINE_HARNESS_TIMEOUT_SECONDS": os.getenv("ENGINE_HARNESS_TIMEOUT_SECONDS") or "7200",
+        "ENGINE_DISABLE_SCAN_WEB_TOOLS": os.getenv("ENGINE_DISABLE_SCAN_WEB_TOOLS") or "false",
     }
 
     lines = [
@@ -100,6 +102,7 @@ def ensure_runtime_config_file(data_dir: str | None = None) -> Path:
         "# ENGINE_POST_PROCESS_WORKSPACE_MODE=image uses immutable Docker snapshots for workflow and post-processing jobs.",
         "# Accounts updates ENGINE_CODEX_HOME, ENGINE_CLAUDE_HOME, and ENGINE_GROK_HOME live; no engine restart is required.",
         "# Each list controls the provider homes copied into future job workspaces.",
+        "# ENGINE_DISABLE_SCAN_WEB_TOOLS=true removes web lookup tools from future tool-enabled scan runners.",
         "",
     ]
     lines.extend(f"{key}={_quote_env_value(value)}" for key, value in values.items())
