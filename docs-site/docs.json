@@ -102,6 +102,15 @@
           "scan-results/errors-and-re-runs",
           "scan-results/job-audit-logs"
         ]
+      },
+      {
+        "group": "Security assessments",
+        "pages": [
+          "assessments/overview",
+          "assessments/api-reference",
+          "assessments/deterministic-tools",
+          "assessments/limitations"
+        ]
       }
     ]
   },

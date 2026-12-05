@@ -1,0 +1,73 @@
+---
+title: "Limitations"
+description: "What a security assessment does not establish, and the attribution for the bundled ASVS catalog."
+---
+
+An assessment is designed to say clearly what it did not verify. Read its results with
+these limits in mind.
+
+## Static analysis of one revision
+
+- An assessment reads the code of **one repository revision**: the checkout of its first
+  member scan. It does not run the application, call its endpoints, inspect its deployment
+  or review its operational processes.
+- Its findings come from the member scans' workflows and the imported tools. Parts of the
+  code base that none of them looked at are listed under surface coverage; an assessment does
+  not search them on its own.
+- A `pass` means the engine verified evidence that the control exists where the model said it
+  does. It does not mean the control is free of defects, or that it is effective in every
+  deployment.
+- Model-backed stages are not fully deterministic. Rerunning an assessment can produce
+  different verdicts or decisions; the deterministic checks make sure every decision that
+  stands rests on verified evidence.
+- The `deploymentContext` you supply is treated as an untrusted description. It can explain
+  why a finding needs a precondition; it can never prove that a control exists.
+
+## What needs runtime verification
+
+Requirements are marked `needs_runtime` (and are `not_tested` unless a confirmed finding
+fails them) when only the running system can settle them. Typical examples:
+
+- transport security as actually served (TLS versions, certificates, HSTS) and HTTP
+  security headers added by proxies or gateways;
+- rate limiting, lockout and anti-automation controls enforced by infrastructure;
+- session lifetime, cookie attributes and logout behavior as observed by a client;
+- whether logs, alerts and monitoring actually receive security events;
+- findings whose validation verdict is `needs_runtime`.
+
+## What needs human verification
+
+Requirements are marked `needs_human` when a person has to confirm them, for example:
+
+- documented policies, inventories, threat models and data classifications;
+- review, approval and incident processes;
+- key, secret and certificate management procedures outside the code;
+- findings whose validation verdict is `needs_human`.
+
+The report lists both groups so that they can be handed to a penetration tester or the
+responsible team.
+
+## Other limits
+
+- **Tool coverage.** Imported tool output covers only what the tools were run on. The runner
+  script audits only the npm lockfile at the root of the checkout; run npm audit per package
+  for monorepos and import each report. Tools honor configuration files shipped in the
+  checkout (the manifest notes them).
+- **Member scans.** If a member scan is deleted or changes while the assessment runs, the
+  assessment fails rather than reporting on partial data.
+- **Job limit.** Work skipped because of the job limit is reported as `not_validated` findings
+  and `not_assessed` requirements, never as passes.
+- **No UI yet.** Assessments are created and read through the
+  [API](/assessments/api-reference). The Markdown report is the readable view.
+
+## OWASP ASVS attribution
+
+open·kritt bundles the requirements of the **OWASP Application Security Verification Standard
+5.0.0**, Copyright 2008-2025 The OWASP Foundation, licensed under the
+[Creative Commons Attribution-ShareAlike 4.0 International license](https://creativecommons.org/licenses/by-sa/4.0/)
+(CC BY-SA 4.0). The requirement text is unmodified. The catalog was taken from the
+[OWASP ASVS repository](https://github.com/OWASP/ASVS) (`5.0/docs_en`, the flat JSON
+export), with CWE links from the project's 5.0 CWE mapping; the source commit and file hash
+are recorded in the catalog file
+`engine/open_kritt_engine/security_catalog/asvs-5.0.0.json`. open·kritt is not
+affiliated with or endorsed by the OWASP Foundation.

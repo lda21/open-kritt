@@ -1,0 +1,218 @@
+---
+title: "Security assessments"
+description: "Combine completed scans and deterministic tool output into one verified OWASP ASVS 5.0.0 report."
+---
+
+A **security assessment** takes one or more completed scans of the same repository
+revision, plus any deterministic tool output you import, and turns them into one report:
+
+- a de-duplicated list of findings, each **independently validated** against the code and
+  ranked on one neutral severity scale;
+- a status for every OWASP ASVS 5.0.0 requirement at the selected level (1, 2 or 3:
+  70, 253 or 345 requirements) - `pass`, `fail`, `not_applicable` or `not_tested`;
+- a coverage view of the files no scan or tool looked at;
+- an **assurance statement** that never claims more than the evidence supports.
+
+An assessment only reads its member scans; it never changes them. Everything it produces is
+stored in its own tables. There is no UI for assessments yet: use the
+[API](/assessments/api-reference).
+
+<Note>
+  An assessment is static analysis of one revision. It does not test the running system,
+  its deployment or operational processes. See [limitations](/assessments/limitations).
+</Note>
+
+## Member scans
+
+Every member scan must exist, be `completed`, and target the **same repository and the same
+commit**. One to 50 scans can be combined, for example several workflows that each cover a
+different part of the attack surface. The first member scan's checkout is the code the
+assessment verifies evidence against.
+
+From each member scan, the assessment collects the findings the scan kept after its own
+de-duplication (findings a scan never de-duplicated are collected too).
+
+## Stages
+
+The engine works through fixed stages. Every unit of work is a job row, so a completed job
+is never rerun and an interrupted engine resumes where it stopped.
+
+| Stage | Kind | What happens |
+| --- | --- | --- |
+| `collect` | deterministic | Normalizes the member-scan findings into one contract (title, class, CWE, ASVS ids, locations, preconditions). Re-checks that every member scan is still completed and on the same revision. |
+| `tool_normalize` | deterministic | Parses the imported [tool output](/assessments/deterministic-tools) into findings. Secret-bearing fields are removed again before anything is stored. |
+| `dedupe` | model | Merges findings that share one root cause. An exact pass always merges findings with the same fingerprint (normalized path, 10-line bucket, CWE and class; for tool findings also rule, component and version). Candidate groups of up to 25 findings (same file within 15 lines, same CWE family in one file, or one component with a shared advisory id) are then confirmed by the model. |
+| `validation` | model | One job per de-duplicated finding: an independent validator re-derives the issue from the code. |
+| `ranking` | model | Ranks validated findings with the [neutral severity ranker](/severity-ranker/neutral-mode), 50 at a time, into one unique, consecutive order. |
+| `applicability` | model | One job: builds a technology profile and decides for every ASVS section whether it applies. |
+| `requirements` | model | One job per applicable (or undecided) ASVS section: a status, verification method, evidence and rationale per requirement. The deterministic [decision rules](#requirement-decision-rules) then set the stored status. |
+| `surface` | deterministic | Classifies every first-party file and marks the files no scan, finding, tool or evidence mentioned. |
+| `report` | deterministic | Builds the JSON report, the Markdown rendering and the assurance statement. |
+
+### Stage switches
+
+`configuration.stages` turns model work off per stage. All switches default to `true`.
+
+| Switch | Effect when `false` |
+| --- | --- |
+| `dedupe` | Only the exact, deterministic pass merges findings. |
+| `validation` | No finding is validated, so findings stay `not_validated` and block `pass` decisions on the requirements they map to. |
+| `ranking` | Findings are not ranked. |
+| `requirements` | Neither `applicability` nor `requirements` runs. Consolidation still runs, so every requirement is `not_tested` with reason `not_assessed` unless a confirmed finding makes it `fail`. |
+
+### Job limit
+
+`jobLimit` (default 300, at most 5,000) caps the number of **model jobs** in the
+assessment. Retries of a job do not count again. When a stage is planned, the engine keeps
+back enough jobs for the later enabled stages (one for applicability, one per ASVS section
+for requirements, and the ranking batches). Work that does not fit is recorded as
+skipped: findings stay `not_validated`, and requirements of skipped sections become
+`not_tested` with reason `not_assessed`. Validation takes the most promising findings
+first: higher confidence, then findings reported by more workflows or tools.
+
+## Statuses
+
+| Status | Meaning |
+| --- | --- |
+| `pending` | Waiting for an engine worker. |
+| `running` | A worker is processing the current `stage`. |
+| `completed` | The report is available. |
+| `failed` | An unrecoverable error stopped the assessment; `error` says why. |
+| `stopped` | Paused by a user, or created with `"autoStart": false`. |
+
+You can change the status with `PATCH`:
+
+| From | To | Effect |
+| --- | --- | --- |
+| `pending`, `running` | `stopped` | The engine stops before the next job. A job that is already running finishes. |
+| `stopped` | `pending` | Resumes from the current stage. |
+| `failed` | `pending` | Retries: the failed jobs of the current stage run again. |
+
+A `completed` assessment cannot change status. Completed, failed and stopped assessments can
+be deleted when none of their jobs is running.
+
+### Failures and retries
+
+Model jobs follow the same retry policy as scan post-processing. Output that is not valid
+JSON or does not match the job's schema is retried with bounded
+[validation feedback](/scan-results/job-audit-logs#validation-feedback-on-retries)
+(`ENGINE_RETRY_COUNT`, default 2). Provider safety blocks are retried only up to
+`ENGINE_CYBER_SAFETY_RETRY_COUNT` (default 0). A rate-limited job waits at least 60 seconds
+and is deferred at most 50 times.
+
+Failures that no other job could avoid fail the whole assessment: missing or changed member
+scans, provider authentication, configuration, quota, model access or model availability
+errors, and errors in a deterministic stage. A model job that fails for another reason is
+marked `failed`; what it would have decided is treated as not assessed.
+
+Every model attempt is recorded in the [job audit trail](/scan-results/job-audit-logs) with
+the assessment id.
+
+## Finding validation
+
+The validator receives only the **claim**: title, summary, class, CWE, ASVS requirement ids,
+primary location, evidence locations, preconditions and assumptions. It does not see the
+original explanation, attack scenario or trigger flow, so it has to re-derive them from the
+code. It returns one verdict:
+
+| Verdict | Meaning |
+| --- | --- |
+| `confirmed` | The issue exists as claimed. Needs at least one evidence item the engine can verify; otherwise it is downgraded to `inconclusive` with the reason recorded. |
+| `false_positive` | The claim does not hold. The finding stays in the report with its verdict but no longer affects requirement decisions, and it is not ranked. |
+| `needs_runtime` | Only a running system can settle it. |
+| `needs_human` | Needs a person, for example to check a process or a deployment fact. |
+| `inconclusive` | The validator could not decide. |
+
+CWE and ASVS ids in the validator's answer are checked against the bundled catalog; invalid
+ids are sent back as retry feedback and dropped after the last attempt.
+
+## Evidence verification
+
+Models cite evidence; the engine checks every item itself against an untouched copy of the
+code that no runner can write to. Unverified evidence never counts.
+
+- **`location`** items cite a repository-relative path, a line range and a snippet. The path
+  must resolve (symlinks included) to a regular, non-binary file inside the checkout, and the
+  whitespace-normalized snippet (at least 8 characters) must occur within three lines of the
+  cited range. `..` segments and paths that escape the checkout are rejected.
+- **`search`** items give a regular expression, a path glob and an expectation (`match` or
+  `no_match`). The engine runs the search itself over first-party files (version control,
+  vendored dependency and build directories, symlinks, binaries and files over 2 MiB are
+  skipped) under a byte budget and a timeout, in a separate process. Patterns are limited to
+  256 characters, with no backreferences and no nested repetition. `match` is verified by at
+  least one matching file; `no_match` only by a complete search that scanned at least one
+  file and matched nothing.
+
+If the engine cannot prepare the evidence copy, every item is `unverifiable`, which counts as
+unverified: nothing can be confirmed, passed or judged not applicable.
+
+## Requirement decision rules
+
+A finding maps to a requirement when the finding names the requirement's ASVS id, or, when
+it names none, when its CWE is linked to the requirement in the ASVS catalog. A finding the
+model related to the requirement in the `requirements` stage counts as well. A finding is
+**open** unless its verdict is `false_positive`; an open finding that is not `confirmed` is
+**unresolved** (`not_validated`, `needs_runtime`, `needs_human` or `inconclusive`).
+
+The stored status is decided in this order; the first rule that applies wins:
+
+1. **`fail`** - a `confirmed` finding maps to the requirement, or the model said `fail` and at
+   least one of its evidence items is verified.
+2. **`not_tested`, reason `evidence_unverifiable`** - the engine could not read the code.
+3. **`not_applicable`** - the applicability stage judged the section not applicable with at
+   least one verified `search` item, or the model said `not_applicable` with a rationale and
+   verified evidence. A requirement that an unresolved finding maps to is never
+   `not_applicable`; it falls through to `not_tested`.
+4. **`not_tested`, reason `not_assessed`** - the section was not assessed (job limit,
+   requirements stage disabled, or its job failed).
+5. **`pass`** - the model said `pass`, its verification method is `static` or `tool`, at least
+   one evidence item is verified, and no unresolved finding maps to the requirement.
+6. **`not_tested`** with the most specific reason:
+   - `needs_runtime` - the method is `runtime`, or an open finding needs runtime verification;
+   - `needs_human` - the method is `human`, or an open finding needs a person, or the
+     requirement is about documentation, policy, inventory, review or process and nothing
+     else blocked it;
+   - `insufficient_evidence` - everything else, with the details (for example "model status
+     pass had no verified evidence" or the ids of the unresolved findings).
+
+A model's statement on its own never produces `pass` or `not_applicable`. Every requirement
+also carries `needsRuntime` and `needsHuman` flags, the sources of the `needsHuman` flag,
+the model's own status, the mapped finding ids, the verified evidence and `decidedBy`
+(`deterministic`, `model` or `model+verified-evidence`).
+
+## Surface coverage
+
+The `surface` stage classifies every first-party file as source, configuration, manifest,
+infrastructure, CI, documentation, test or asset. A file is **covered** when any member-scan
+step result, finding, tool finding, or validation or requirement evidence mentions its path. The report lists
+uncovered source, configuration, manifest and infrastructure files, so you can see which
+parts of the code base nothing looked at. It also counts the analysis units each member scan
+recorded, by origin (`inventory` or `completeness_check`), when the scan's workflow records
+them.
+
+## The assurance statement
+
+The report says that the assessed requirements are fully covered **only** when all of these
+hold:
+
+- the engine could read the code;
+- every applicable requirement at the selected level is `pass` or `fail`, and none is
+  `not_tested`;
+- every `pass` and `fail` decision has verified evidence;
+- at least one requirement is applicable.
+
+Otherwise it states: "Comprehensive assurance is NOT established for OWASP ASVS 5.0.0 level
+N on revision R." and lists every reason, such as the number of `not_tested` requirements
+per reason. Even when established, the statement is limited to static analysis of that
+revision.
+
+## Engine settings
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `ENGINE_ASSESSMENT_WORKERS` | `1` | How many engine worker threads may run assessment work at the same time (0 disables assessments). Assessment jobs run on the scan worker pool, alternating with scan work, so they share its capacity and admission checks. |
+| `ENGINE_RETRY_COUNT` | `2` | Retries of a model job after invalid output. |
+| `ENGINE_CYBER_SAFETY_RETRY_COUNT` | `0` | Retries after a provider safety block. |
+| `ENGINE_CWE_CATALOG_PATH` | unset | Optional MITRE CWE XML or CSV export; CWE ids found in it are reported as known instead of unverified. |
+
+Next: [API reference](/assessments/api-reference).
