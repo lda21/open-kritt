@@ -180,6 +180,56 @@ def test_runtime_config_sync_applies_explicit_environment_value(monkeypatch, tmp
     assert parse_env_text(path.read_text(encoding="utf-8"))["ENGINE_DISABLE_SCAN_WEB_TOOLS"] == "true"
 
 
+def _set_runtime_value(path, key, value):
+    lines = [
+        f"{key}={value}" if line.startswith(f"{key}=") else line
+        for line in path.read_text(encoding="utf-8").splitlines()
+    ]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize("stale_value", ["false", "0", "off", ""])
+def test_restart_does_not_turn_web_tools_back_on(monkeypatch, tmp_path, caplog, stale_value):
+    # Switched off live in Settings, while the container still carries the value it was created with.
+    path = ensure_runtime_config_file(str(tmp_path))
+    _set_runtime_value(path, "ENGINE_DISABLE_SCAN_WEB_TOOLS", "true")
+    monkeypatch.setenv("ENGINE_DISABLE_SCAN_WEB_TOOLS", stale_value)
+    monkeypatch.setenv("ENGINE_RETRY_COUNT", "4")
+
+    with caplog.at_level("WARNING"):
+        sync_runtime_config_file(str(tmp_path))
+
+    values = parse_env_text(path.read_text(encoding="utf-8"))
+    assert values["ENGINE_DISABLE_SCAN_WEB_TOOLS"] == "true"
+    assert scan_isolation.scan_web_tools_disabled(str(tmp_path)) is True
+    # Other settings still follow explicit startup values.
+    assert values["ENGINE_RETRY_COUNT"] == "4"
+    assert "kept ENGINE_DISABLE_SCAN_WEB_TOOLS on" in caplog.text
+
+
+def test_restart_keeps_web_tools_off_without_a_warning_when_values_agree(monkeypatch, tmp_path, caplog):
+    path = ensure_runtime_config_file(str(tmp_path))
+    _set_runtime_value(path, "ENGINE_DISABLE_SCAN_WEB_TOOLS", '"yes"')
+    monkeypatch.setenv("ENGINE_DISABLE_SCAN_WEB_TOOLS", "true")
+
+    with caplog.at_level("WARNING"):
+        sync_runtime_config_file(str(tmp_path))
+
+    assert parse_env_text(path.read_text(encoding="utf-8"))["ENGINE_DISABLE_SCAN_WEB_TOOLS"] == "yes"
+    assert scan_isolation.scan_web_tools_disabled(str(tmp_path)) is True
+    assert "kept ENGINE_DISABLE_SCAN_WEB_TOOLS" not in caplog.text
+
+
+def test_startup_value_still_turns_web_tools_off_when_the_file_has_them_on(monkeypatch, tmp_path):
+    path = ensure_runtime_config_file(str(tmp_path))
+    _set_runtime_value(path, "ENGINE_DISABLE_SCAN_WEB_TOOLS", "false")
+    monkeypatch.setenv("ENGINE_DISABLE_SCAN_WEB_TOOLS", "true")
+
+    sync_runtime_config_file(str(tmp_path))
+
+    assert parse_env_text(path.read_text(encoding="utf-8"))["ENGINE_DISABLE_SCAN_WEB_TOOLS"] == "true"
+
+
 # --------------------------------------------------------------------------
 # Claude Code
 # --------------------------------------------------------------------------

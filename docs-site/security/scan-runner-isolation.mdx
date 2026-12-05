@@ -42,6 +42,12 @@ environment setting is `ENGINE_DISABLE_SCAN_WEB_TOOLS=true` (default `false`). V
 other than `true`/`false`, `1`/`0`, `yes`/`no`, or `on`/`off` are treated as enabled so
 that a typo cannot silently re-enable web tools; Settings marks such values as invalid.
 
+Once enabled, the setting stays enabled when the engine restarts. A restarted container
+still carries the environment it was created with, and the engine copies those values
+into its live runtime config at startup; for this setting, a startup value of `false`
+is ignored (and logged) while the live config says `true`. To turn web tools back on,
+disable the setting in **Settings**.
+
 | Harness | Behavior while enabled |
 | --- | --- |
 | Claude Code | Keeps `--dangerously-skip-permissions --tools default` and adds `--disallowedTools WebFetch,WebSearch --strict-mcp-config`. Both tools are removed from the agent's tool list, and MCP servers declared by the repository or job home are not started. |
