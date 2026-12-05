@@ -12,6 +12,7 @@
     "prisma:pull": "prisma db pull",
     "migrate": "node prisma/migrate.js",
     "seed": "node prisma/seed.js",
+    "build:security-workflows": "node scripts/security-workflows/build.js",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
     "format": "prettier --write .",
