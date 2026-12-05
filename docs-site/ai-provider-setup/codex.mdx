@@ -181,6 +181,9 @@ open·kritt only offers what Codex itself reports:
   (`access_program_unavailable`, not retried).
 - The program is passed explicitly on every Codex invocation of the scan. Steps that run
   a Claude Code or OpenRouter model are unaffected.
+- Supplemental post-script runs queued on the scan use its program whenever their own
+  model is a Codex model. The API refuses to queue or retry such a run if the catalog
+  does not list the program for that model, and the engine re-checks it before each job.
 - After each tool-enabled job, the engine reads the `turn_context` records that Codex
   writes to its session log and checks that every turn reports the requested program. A
   missing or different program fails the job (`access_program_unverified`, not retried).

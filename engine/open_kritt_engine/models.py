@@ -18,8 +18,9 @@ class ModelSelection:
 
 
 def _with_access_program(scan: dict[str, Any], selection: ModelSelection) -> ModelSelection:
-    # The scan-level program applies to every Codex run of the scan (steps and
-    # post-processing). Other providers never receive it.
+    # The scan-level program applies to every Codex run of the scan (steps,
+    # post-processing and supplemental post-scripts). Other providers never
+    # receive it.
     if selection.model_provider != "codex" or selection.harness not in {"", "codex", "codex-cli"}:
         return selection
     return replace(selection, access_program=scan_access_program(scan))
@@ -110,15 +111,21 @@ def _post_processing_model_selection(scan: dict[str, Any]) -> ModelSelection:
 
 
 def supplemental_post_script_model_selection(scan: dict[str, Any], run: dict[str, Any]) -> ModelSelection:
-    """Resolve a run's snapshotted model settings with legacy scan fallbacks."""
+    """Resolve a run's snapshotted model settings with legacy scan fallbacks.
+
+    Supplemental post-scripts run against the same scan, so a Codex
+    supplemental run uses the scan's access program too. Other providers never
+    receive it.
+    """
 
     default = post_processing_model_selection(scan)
-    return ModelSelection(
+    selection = ModelSelection(
         model=_selection_value(run, "model", "model", default.model),
         model_provider=_selection_value(run, "model_provider", "modelProvider", default.model_provider),
         harness=_selection_value(run, "harness", "harness", default.harness),
         thinking_effort=_selection_value(run, "thinking_effort", "thinkingEffort", default.thinking_effort),
     )
+    return _with_access_program(scan, selection)
 
 
 @dataclass(frozen=True)

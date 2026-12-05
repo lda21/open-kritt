@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import {
   assertCodexAccessProgramAvailable,
+  assertScanCodexAccessProgramForSelection,
   scanModelSelections,
   storedCodexAccessProgram,
   validateCodexAccessProgram,
@@ -10,7 +11,7 @@ import {
 } from '../src/lib/codexAccessProgram.js';
 import { buildModelCatalogResponse, modelCatalogModels } from '../src/lib/modelCatalog.js';
 import { ValidationError } from '../src/lib/validation.js';
-import { patchScanIfPresent } from '../src/routes/scans.js';
+import { createSupplementalPostScriptRun, patchScanIfPresent } from '../src/routes/scans.js';
 
 const CODEX_CATALOG = {
   provider: 'codex',
@@ -184,4 +185,66 @@ test('PATCH refuses a model change that the stored program does not support', as
     ),
     rejectsWith('codex_access_program')
   );
+});
+
+test('supplemental post-script runs need the scan program listed for their own Codex model', async () => {
+  const scan = { configuration: { codex_access_program: 'daybreak_blue' } };
+  await assertScanCodexAccessProgramForSelection(scan, sol, { getCatalog });
+  await assert.rejects(
+    assertScanCodexAccessProgramForSelection(scan, astra, { getCatalog }),
+    rejectsWith('codex_access_program')
+  );
+  await assert.rejects(
+    assertScanCodexAccessProgramForSelection(scan, sol, { getCatalog: async () => null }),
+    rejectsWith('codex_access_program')
+  );
+  const unread = async () => assert.fail('the catalog is only read for a Codex run of a scan with a program');
+  await assertScanCodexAccessProgramForSelection(scan, claude, { getCatalog: unread });
+  await assertScanCodexAccessProgramForSelection({ configuration: {} }, astra, { getCatalog: unread });
+});
+
+test('a supplemental post-script run is refused when its Codex model lacks the scan program', async () => {
+  const created = [];
+  const tx = {
+    $queryRaw: async () => [],
+    modelCatalog: { findUnique: async ({ where }) => getCatalog(where.provider) },
+    scan: {
+      findUnique: async () => ({
+        id: 9n,
+        status: 'completed',
+        model: 'gpt-6-sol',
+        modelProvider: 'codex',
+        harness: 'codex',
+        thinkingEffort: 'high',
+        configuration: { codex_access_program: 'daybreak_blue' },
+      }),
+    },
+    postScript: {
+      findUnique: async () => ({ id: 4n, name: 'Report', content: 'Inspect {{repo_full}}', outputFormat: '{}' }),
+    },
+    vulnerability: { findMany: async () => [{ id: 31n }] },
+    supplementalPostScriptRun: {
+      create: async ({ data }) => {
+        created.push(data);
+        return { id: 71n, ...data };
+      },
+    },
+    supplementalPostScriptTarget: { createMany: async () => {}, findMany: async () => [] },
+  };
+  const request = { postScriptId: '4', vulnerabilityIds: ['31'] };
+
+  await assert.rejects(
+    createSupplementalPostScriptRun(
+      tx,
+      9n,
+      { ...request, model: 'gpt-6.2-astra', model_provider: 'codex', harness: 'codex' },
+      { assertAvailable: async () => {} }
+    ),
+    rejectsWith('codex_access_program')
+  );
+  assert.equal(created.length, 0);
+
+  const result = await createSupplementalPostScriptRun(tx, 9n, request, { assertAvailable: async () => {} });
+  assert.equal(result.kind, 'created');
+  assert.equal(created.length, 1);
 });

@@ -14,7 +14,12 @@ from open_kritt_engine.harnesses import (
     codex_exec_command,
     harness_failure_retry_count,
 )
-from open_kritt_engine.models import ModelSelection, model_selection_for_depth, post_processing_model_selection
+from open_kritt_engine.models import (
+    ModelSelection,
+    model_selection_for_depth,
+    post_processing_model_selection,
+    supplemental_post_script_model_selection,
+)
 
 
 def _entry(model, programs, availability="available"):
@@ -166,6 +171,18 @@ def test_program_never_reaches_other_providers():
     assert model_selection_for_depth(scan, 1).access_program is None
     assert model_selection_for_depth(scan, 2).access_program == "daybreak_blue"
     assert post_processing_model_selection(scan).access_program is None
+
+
+def test_program_applies_to_codex_supplemental_post_scripts_only():
+    scan = _codex_scan("daybreak_blue")
+    codex_run = {"model": "gpt-6-terra", "model_provider": "codex", "harness": "codex", "thinking_effort": "low"}
+    selection = supplemental_post_script_model_selection(scan, codex_run)
+    assert selection.model == "gpt-6-terra"
+    assert selection.access_program == "daybreak_blue"
+    assert supplemental_post_script_model_selection(scan, {}).access_program == "daybreak_blue"
+    other_run = {"model": "claude-x", "model_provider": "claude", "harness": "claude-code"}
+    assert supplemental_post_script_model_selection(scan, other_run).access_program is None
+    assert supplemental_post_script_model_selection(_codex_scan(), codex_run).access_program is None
 
 
 def test_unknown_stored_program_is_kept_so_jobs_fail_closed():

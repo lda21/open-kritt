@@ -33,7 +33,8 @@ prefilled from the scan's post-processing model, and you can choose a different 
 model, harness, or thinking effort for this supplemental run. The execution still gets the
 same repository workspace, scan context, finding fields, and agent skills as normal
 post-processing; submitted extra values override the matching scan extras for that execution
-only.
+only. If the scan uses a [Codex access program](/ai-provider-setup/codex#cyber-access-programs-daybreak),
+a supplemental run on a Codex model uses it too, so that model must list the program.
 
 Supplemental runs are additive. Their output is attached as a new enrichment instead of
 replacing an earlier result, and the findings list shows how many additional runs targeted

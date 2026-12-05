@@ -18,6 +18,7 @@ import { localRepoNames } from '../lib/localRepos.js';
 import { assertModelSelectionAvailable } from '../lib/modelSelection.js';
 import {
   assertCodexAccessProgramAvailable,
+  assertScanCodexAccessProgramForSelection,
   CODEX_ACCESS_PROGRAM_KEY,
   hasCodexAccessProgramInput,
   scanModelSelections,
@@ -281,6 +282,9 @@ export async function createSupplementalPostScriptRun(tx, scanId, body, { assert
   const valid = validateSupplementalPostScriptRequest(body, postScript);
   const selection = supplementalModelSelection(scan, body);
   if (typeof assertAvailable === 'function') await assertAvailable(selection);
+  await assertScanCodexAccessProgramForSelection(scan, selection, {
+    getCatalog: (provider) => tx.modelCatalog.findUnique({ where: { provider } }),
+  });
 
   const findings = await tx.vulnerability.findMany({
     where: {
@@ -352,6 +356,9 @@ export async function retrySupplementalPostScriptRun(tx, scanId, runId, body = {
 
   const selection = supplementalModelSelection(scan, body, original);
   if (typeof assertAvailable === 'function') await assertAvailable(selection);
+  await assertScanCodexAccessProgramForSelection(scan, selection, {
+    getCatalog: (provider) => tx.modelCatalog.findUnique({ where: { provider } }),
+  });
   return createSupplementalRunRecords(
     tx,
     scanId,

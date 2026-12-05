@@ -110,6 +110,17 @@ export async function assertCodexAccessProgramAvailable(program, selections, { g
   if (errors.length) throw new ValidationError(errors);
 }
 
+/**
+ * Supplemental post-script runs of a scan run with the scan's access program
+ * whenever their own model is a Codex model, so the stored catalog must list the
+ * program for that model too. Other providers never receive the program.
+ */
+export async function assertScanCodexAccessProgramForSelection(scan, selection, { getCatalog }) {
+  const program = storedCodexAccessProgram(scan?.configuration);
+  if (!program || !isCodexSelection(selection)) return;
+  await assertCodexAccessProgramAvailable(program, [{ field: '', selection }], { getCatalog });
+}
+
 /** Every model selection a scan will run, for access-program validation. */
 export function scanModelSelections({ main, postProcessing, modelOverrides }) {
   const selections = [{ field: '', selection: main }];
