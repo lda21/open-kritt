@@ -1,0 +1,531 @@
+"""PostgreSQL storage for security assessments.
+
+All SQL for the assessment tables lives here. Methods take an open psycopg
+connection (``dict_row``) so callers control transactions; the processor uses
+short transactions and never holds a row lock while a model runs. Member scan
+tables are only read.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from datetime import datetime
+from typing import Any
+
+from psycopg.types.json import Jsonb
+
+ASSESSMENT_COLUMNS = (
+    "id, name, repo_full, commit_sha, status, stage, scan_ids, asvs_level, configuration, model, model_provider, "
+    "harness, thinking_effort, error, created_at, updated_at, started_at, completed_at"
+)
+FINDING_COLUMNS = (
+    "id, assessment_id, source_kind, source_scan_id, source_vulnerability_id, source_workflow_id, "
+    "source_workflow_name, source_tool_run_id, finding, fingerprint, cluster_id, is_canonical, canonical_id, "
+    "dedupe_method, dedupe_reason, validation_verdict, validation, cwe, cwe_status, asvs_requirements, "
+    "finding_class, impact_level, rank, severity"
+)
+JOB_COLUMNS = (
+    "id, assessment_id, stage, target_key, kind, target, status, attempts, available_at, rate_limit_deferrals, "
+    "prompt_sha256, output_json, error, raw_token_usage, run_time_ms, model, harness, started_at, finished_at"
+)
+TOOL_RUN_COLUMNS = (
+    "id, assessment_id, tool_name, tool_version, category, input_format, target_description, raw_sha256, raw_bytes, "
+    "status, error, finding_count, summary, created_at"
+)
+JOB_UPDATE_FIELDS = frozenset(
+    {
+        "status",
+        "attempts",
+        "available_at",
+        "rate_limit_deferrals",
+        "prompt_sha256",
+        "prompt_filled",
+        "output_json",
+        "error",
+        "raw_token_usage",
+        "run_time_ms",
+        "model",
+        "harness",
+        "started_at",
+        "finished_at",
+    }
+)
+FINDING_UPDATE_FIELDS = frozenset(
+    {
+        "fingerprint",
+        "cluster_id",
+        "is_canonical",
+        "canonical_id",
+        "dedupe_method",
+        "dedupe_reason",
+        "validation_verdict",
+        "validation",
+        "cwe",
+        "cwe_status",
+        "asvs_requirements",
+        "finding_class",
+        "impact_level",
+        "rank",
+        "severity",
+    }
+)
+JSON_FIELDS = frozenset({"output_json", "raw_token_usage", "validation", "severity", "finding", "summary", "target"})
+STEP_ANSWER_BATCH = 500
+
+
+def _json(value: Any) -> Any:
+    return Jsonb(value) if value is not None else None
+
+
+def _set_clause(fields: dict[str, Any], allowed: frozenset[str]) -> tuple[str, list[Any]]:
+    unknown = set(fields) - allowed
+    if unknown:
+        raise ValueError(f"unknown assessment columns: {sorted(unknown)}")
+    parts: list[str] = []
+    values: list[Any] = []
+    for key in sorted(fields):
+        parts.append(f"{key} = %s")
+        values.append(_json(fields[key]) if key in JSON_FIELDS else fields[key])
+    return ", ".join(parts), values
+
+
+class PostgresAssessmentStore:
+    """Assessment persistence on top of ``Database.connect``."""
+
+    def __init__(self, database):
+        self.database = database
+
+    def connect(self):
+        return self.database.connect()
+
+    # -- assessments ---------------------------------------------------------
+
+    def next_assessment_ids(self, conn, *, exclude: set[int], limit: int = 10) -> list[int]:
+        rows = conn.execute(
+            """
+            SELECT id FROM public.security_assessments
+            WHERE status IN ('pending', 'running') AND NOT (id = ANY(%s))
+            ORDER BY (status = 'running') DESC, updated_at ASC, id ASC
+            LIMIT %s
+            """,
+            (sorted(exclude), limit),
+        ).fetchall()
+        return [int(row["id"]) for row in rows]
+
+    def load_assessment(self, conn, assessment_id: int) -> dict[str, Any] | None:
+        return conn.execute(
+            f"SELECT {ASSESSMENT_COLUMNS} FROM public.security_assessments WHERE id = %s", (assessment_id,)
+        ).fetchone()
+
+    def lock_assessment(self, conn, assessment_id: int) -> dict[str, Any] | None:
+        return conn.execute(
+            f"SELECT {ASSESSMENT_COLUMNS} FROM public.security_assessments WHERE id = %s FOR UPDATE",
+            (assessment_id,),
+        ).fetchone()
+
+    def mark_running(self, conn, assessment_id: int) -> None:
+        conn.execute(
+            """
+            UPDATE public.security_assessments
+            SET status = 'running', error = NULL, started_at = coalesce(started_at, now()), updated_at = now()
+            WHERE id = %s
+            """,
+            (assessment_id,),
+        )
+
+    def set_stage(self, conn, assessment_id: int, stage: str) -> None:
+        conn.execute(
+            "UPDATE public.security_assessments SET stage = %s, updated_at = now() WHERE id = %s",
+            (stage, assessment_id),
+        )
+
+    def touch(self, conn, assessment_id: int) -> None:
+        conn.execute("UPDATE public.security_assessments SET updated_at = now() WHERE id = %s", (assessment_id,))
+
+    def fail_assessment(self, conn, assessment_id: int, error: str) -> None:
+        conn.execute(
+            """
+            UPDATE public.security_assessments
+            SET status = 'failed', error = %s, updated_at = now()
+            WHERE id = %s AND status IN ('pending', 'running')
+            """,
+            (error, assessment_id),
+        )
+
+    def store_report(self, conn, assessment_id: int, report: dict[str, Any], markdown: str) -> None:
+        conn.execute(
+            """
+            UPDATE public.security_assessments
+            SET report = %s, report_markdown = %s, updated_at = now()
+            WHERE id = %s
+            """,
+            (Jsonb(report), markdown, assessment_id),
+        )
+
+    def complete_assessment(self, conn, assessment_id: int) -> None:
+        conn.execute(
+            """
+            UPDATE public.security_assessments
+            SET status = 'completed', stage = 'completed', completed_at = now(), updated_at = now()
+            WHERE id = %s AND status = 'running'
+            """,
+            (assessment_id,),
+        )
+
+    def load_severity_ranker(self, conn, ranker_id: int | None) -> dict[str, Any] | None:
+        if ranker_id is not None:
+            return conn.execute(
+                "SELECT id, name, content FROM public.severity_rankers WHERE id = %s", (ranker_id,)
+            ).fetchone()
+        # Default: the seeded neutral ranker when present (the mode column may not exist on older bases).
+        return conn.execute(
+            """
+            SELECT r.id, r.name, r.content
+            FROM public.severity_rankers r
+            WHERE to_jsonb(r) ->> 'mode' = 'neutral' OR r.name ILIKE '%%neutral%%'
+            ORDER BY (to_jsonb(r) ->> 'mode' = 'neutral') DESC NULLS LAST, r.id ASC
+            LIMIT 1
+            """
+        ).fetchone()
+
+    # -- member scans (read only) -------------------------------------------
+
+    def load_member_scans(self, conn, scan_ids: list[int]) -> list[dict[str, Any]]:
+        return conn.execute(
+            "SELECT * FROM public.scans WHERE id = ANY(%s) ORDER BY id ASC", (list(scan_ids),)
+        ).fetchall()
+
+    def load_member_vulnerabilities(self, conn, scan_id: int) -> list[dict[str, Any]]:
+        return conn.execute(
+            """
+            SELECT v.id, v.scan_id, v.workflow_id, v.json_answer, v.dedupe_is_canonical, w.name AS workflow_name
+            FROM workflows.vulnerabilities v
+            LEFT JOIN public.llm_workflows w ON w.id = v.workflow_id
+            WHERE v.scan_id = %s
+            ORDER BY v.id ASC
+            """,
+            (scan_id,),
+        ).fetchall()
+
+    def iter_step_answers(self, conn, scan_id: int) -> Iterator[Any]:
+        last_id = 0
+        while True:
+            rows = conn.execute(
+                """
+                SELECT id, json_answer FROM workflows.step_results
+                WHERE scan_id = %s AND id > %s
+                ORDER BY id ASC
+                LIMIT %s
+                """,
+                (scan_id, last_id, STEP_ANSWER_BATCH),
+            ).fetchall()
+            if not rows:
+                return
+            for row in rows:
+                yield row["json_answer"]
+            last_id = int(rows[-1]["id"])
+
+    def iter_member_finding_answers(self, conn, scan_id: int) -> Iterator[Any]:
+        rows = conn.execute(
+            "SELECT json_answer, post_script_answer FROM workflows.vulnerabilities WHERE scan_id = %s", (scan_id,)
+        ).fetchall()
+        for row in rows:
+            yield row["json_answer"]
+            yield row["post_script_answer"]
+
+    # -- tool runs ------------------------------------------------------------
+
+    def load_tool_runs(self, conn, assessment_id: int, *, with_raw: bool = False) -> list[dict[str, Any]]:
+        columns = TOOL_RUN_COLUMNS + (", raw" if with_raw else "")
+        return conn.execute(
+            f"SELECT {columns} FROM workflows.assessment_tool_runs WHERE assessment_id = %s ORDER BY id ASC",
+            (assessment_id,),
+        ).fetchall()
+
+    def update_tool_run(self, conn, run_id: int, *, status: str, error: str | None, finding_count: int, summary):
+        conn.execute(
+            """
+            UPDATE workflows.assessment_tool_runs
+            SET status = %s, error = %s, finding_count = %s, summary = %s, updated_at = now()
+            WHERE id = %s
+            """,
+            (status, error, finding_count, Jsonb(summary or {}), run_id),
+        )
+
+    # -- findings -------------------------------------------------------------
+
+    def load_findings(self, conn, assessment_id: int) -> list[dict[str, Any]]:
+        return conn.execute(
+            f"SELECT {FINDING_COLUMNS} FROM workflows.assessment_findings WHERE assessment_id = %s ORDER BY id ASC",
+            (assessment_id,),
+        ).fetchall()
+
+    def delete_findings(self, conn, assessment_id: int, *, source_kind: str) -> None:
+        conn.execute(
+            "DELETE FROM workflows.assessment_findings WHERE assessment_id = %s AND source_kind = %s",
+            (assessment_id, source_kind),
+        )
+
+    def insert_findings(self, conn, assessment_id: int, records: list[dict[str, Any]]) -> list[int]:
+        ids: list[int] = []
+        for record in records:
+            row = conn.execute(
+                """
+                INSERT INTO workflows.assessment_findings (
+                    assessment_id, source_kind, source_scan_id, source_vulnerability_id, source_workflow_id,
+                    source_workflow_name, source_tool_run_id, finding, fingerprint, cwe, cwe_status,
+                    asvs_requirements, finding_class
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING id
+                """,
+                (
+                    assessment_id,
+                    record["source_kind"],
+                    record.get("source_scan_id"),
+                    record.get("source_vulnerability_id"),
+                    record.get("source_workflow_id"),
+                    record.get("source_workflow_name"),
+                    record.get("source_tool_run_id"),
+                    Jsonb(record["finding"]),
+                    record.get("fingerprint"),
+                    record.get("cwe"),
+                    record.get("cwe_status"),
+                    list(record.get("asvs_requirements") or []),
+                    record.get("finding_class"),
+                ),
+            ).fetchone()
+            ids.append(int(row["id"]))
+        return ids
+
+    def update_finding(self, conn, finding_id: int, **fields: Any) -> None:
+        if not fields:
+            return
+        clause, values = _set_clause(fields, FINDING_UPDATE_FIELDS)
+        conn.execute(
+            f"UPDATE workflows.assessment_findings SET {clause}, updated_at = now() WHERE id = %s",
+            (*values, finding_id),
+        )
+
+    # -- jobs -----------------------------------------------------------------
+
+    def plan_exists(self, conn, assessment_id: int, stage: str) -> bool:
+        row = conn.execute(
+            "SELECT 1 FROM workflows.assessment_jobs WHERE assessment_id = %s AND stage = %s AND kind = 'plan'",
+            (assessment_id, stage),
+        ).fetchone()
+        return row is not None
+
+    def insert_jobs(self, conn, assessment_id: int, stage: str, specs: list[dict[str, Any]]) -> None:
+        for spec in specs:
+            conn.execute(
+                """
+                INSERT INTO workflows.assessment_jobs
+                    (assessment_id, stage, target_key, kind, target, status, output_json, error, finished_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, CASE WHEN %s IN ('completed', 'skipped') THEN now() END)
+                ON CONFLICT (assessment_id, stage, target_key) DO NOTHING
+                """,
+                (
+                    assessment_id,
+                    stage,
+                    spec["target_key"],
+                    spec.get("kind", "model"),
+                    Jsonb(spec.get("target") or {}),
+                    spec.get("status", "pending"),
+                    _json(spec.get("output_json")),
+                    spec.get("error"),
+                    spec.get("status", "pending"),
+                ),
+            )
+
+    def requeue_orphaned_jobs(self, conn, assessment_id: int, *, started_before: datetime) -> int:
+        rows = conn.execute(
+            """
+            UPDATE workflows.assessment_jobs
+            SET status = 'pending', error = 'interrupted by an engine restart; requeued', updated_at = now()
+            WHERE assessment_id = %s AND status = 'running' AND (started_at IS NULL OR started_at < %s)
+            RETURNING id
+            """,
+            (assessment_id, started_before),
+        ).fetchall()
+        return len(rows)
+
+    def claim_job(self, conn, assessment_id: int, stage: str, *, now: datetime, serial: bool) -> dict[str, Any] | None:
+        if serial:
+            running = conn.execute(
+                """
+                SELECT 1 FROM workflows.assessment_jobs
+                WHERE assessment_id = %s AND stage = %s AND status = 'running' AND kind <> 'plan'
+                LIMIT 1
+                """,
+                (assessment_id, stage),
+            ).fetchone()
+            if running is not None:
+                return None
+        row = conn.execute(
+            f"""
+            SELECT {JOB_COLUMNS} FROM workflows.assessment_jobs
+            WHERE assessment_id = %s AND stage = %s AND status = 'pending' AND kind <> 'plan' AND available_at <= %s
+            ORDER BY id ASC
+            LIMIT 1
+            FOR UPDATE SKIP LOCKED
+            """,
+            (assessment_id, stage, now),
+        ).fetchone()
+        if row is None:
+            return None
+        conn.execute(
+            """
+            UPDATE workflows.assessment_jobs
+            SET status = 'running', started_at = %s, error = NULL, updated_at = now()
+            WHERE id = %s
+            """,
+            (now, row["id"]),
+        )
+        return {**row, "status": "running", "started_at": now}
+
+    def count_open_jobs(self, conn, assessment_id: int, stage: str) -> int:
+        row = conn.execute(
+            """
+            SELECT count(*) AS n FROM workflows.assessment_jobs
+            WHERE assessment_id = %s AND stage = %s AND status IN ('pending', 'running') AND kind <> 'plan'
+            """,
+            (assessment_id, stage),
+        ).fetchone()
+        return int(row["n"])
+
+    def count_model_jobs(self, conn, assessment_id: int) -> int:
+        row = conn.execute(
+            "SELECT count(*) AS n FROM workflows.assessment_jobs WHERE assessment_id = %s AND kind = 'model'",
+            (assessment_id,),
+        ).fetchone()
+        return int(row["n"])
+
+    def load_jobs(self, conn, assessment_id: int, stage: str | None = None) -> list[dict[str, Any]]:
+        if stage is None:
+            return conn.execute(
+                f"SELECT {JOB_COLUMNS} FROM workflows.assessment_jobs WHERE assessment_id = %s ORDER BY id ASC",
+                (assessment_id,),
+            ).fetchall()
+        return conn.execute(
+            f"""
+            SELECT {JOB_COLUMNS} FROM workflows.assessment_jobs
+            WHERE assessment_id = %s AND stage = %s ORDER BY id ASC
+            """,
+            (assessment_id, stage),
+        ).fetchall()
+
+    def update_job(self, conn, job_id: int, **fields: Any) -> None:
+        if not fields:
+            return
+        clause, values = _set_clause(fields, JOB_UPDATE_FIELDS)
+        conn.execute(
+            f"UPDATE workflows.assessment_jobs SET {clause}, updated_at = now() WHERE id = %s", (*values, job_id)
+        )
+
+    def reset_failed_jobs(self, conn, assessment_id: int, stage: str) -> int:
+        rows = conn.execute(
+            """
+            UPDATE workflows.assessment_jobs
+            SET status = 'pending', available_at = now(), updated_at = now()
+            WHERE assessment_id = %s AND stage = %s AND status = 'failed' AND kind <> 'plan'
+            RETURNING id
+            """,
+            (assessment_id, stage),
+        ).fetchall()
+        return len(rows)
+
+    # -- requirements -----------------------------------------------------------
+
+    def replace_requirements(self, conn, assessment_id: int, rows: list[dict[str, Any]]) -> None:
+        conn.execute("DELETE FROM workflows.assessment_requirements WHERE assessment_id = %s", (assessment_id,))
+        for row in rows:
+            conn.execute(
+                """
+                INSERT INTO workflows.assessment_requirements (
+                    assessment_id, requirement_id, section_id, chapter_id, level, status, reason,
+                    verification_method, needs_runtime, needs_human, evidence, finding_ids, rationale, decided_by,
+                    details
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    assessment_id,
+                    row["requirement_id"],
+                    row.get("section_id"),
+                    row.get("chapter_id"),
+                    row.get("level"),
+                    row["status"],
+                    row.get("reason"),
+                    row.get("verification_method"),
+                    bool(row.get("needs_runtime")),
+                    bool(row.get("needs_human")),
+                    Jsonb(row.get("evidence") or []),
+                    [int(value) for value in row.get("finding_ids") or []],
+                    row.get("rationale"),
+                    row["decided_by"],
+                    Jsonb(
+                        {
+                            "needs_human_sources": row.get("needs_human_sources") or [],
+                            "model_status": row.get("model_status"),
+                        }
+                    ),
+                ),
+            )
+
+    def load_requirements(self, conn, assessment_id: int) -> list[dict[str, Any]]:
+        rows = conn.execute(
+            """
+            SELECT requirement_id, section_id, chapter_id, level, status, reason, verification_method, needs_runtime,
+                   needs_human, evidence, finding_ids, rationale, decided_by, details
+            FROM workflows.assessment_requirements
+            WHERE assessment_id = %s
+            """,
+            (assessment_id,),
+        ).fetchall()
+        out = []
+        for row in rows:
+            details = row.get("details") or {}
+            out.append(
+                {
+                    **{key: value for key, value in row.items() if key != "details"},
+                    "finding_ids": [int(value) for value in row.get("finding_ids") or []],
+                    "needs_human_sources": details.get("needs_human_sources") or [],
+                    "model_status": details.get("model_status"),
+                }
+            )
+        return out
+
+    # -- artifact retention (cleanup hook) -------------------------------------
+
+    def artifact_retention(
+        self,
+        conn,
+        *,
+        retain_finished_after: datetime,
+        retain_inactive_after: datetime,
+        job_offset: int,
+        evidence_offset: int,
+    ) -> tuple[set[int], list[dict[str, Any]]]:
+        """Workspace ids and member-scan cache specs that active or recently stopped assessments still need."""
+
+        workspace_rows = conn.execute(
+            """
+            SELECT (%s::bigint + j.id)::bigint AS workspace_id
+            FROM workflows.assessment_jobs j
+            WHERE j.kind <> 'plan' AND (j.status = 'running' OR j.updated_at >= %s)
+            UNION ALL
+            SELECT (%s::bigint + a.id)::bigint AS workspace_id
+            FROM public.security_assessments a
+            WHERE a.status IN ('pending', 'running') OR (a.status = 'stopped' AND a.updated_at >= %s)
+            """,
+            (job_offset, retain_finished_after, evidence_offset, retain_inactive_after),
+        ).fetchall()
+        scans = conn.execute(
+            """
+            SELECT DISTINCT s.id, s.repo_kind, s.repo_full, s.commit_sha, s.dependencies, s.dependencies_detail
+            FROM public.security_assessments a
+            JOIN public.scans s ON s.id = ANY(a.scan_ids)
+            WHERE a.status IN ('pending', 'running') OR (a.status = 'stopped' AND a.updated_at >= %s)
+            """,
+            (retain_inactive_after,),
+        ).fetchall()
+        return {int(row["workspace_id"]) for row in workspace_rows}, list(scans)
