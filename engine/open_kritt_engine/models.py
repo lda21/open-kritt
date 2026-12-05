@@ -1,5 +1,7 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
+
+from .codex_access import scan_access_program
 
 STEP_RESULTS_TABLE = "workflows.step_results"
 VULNERABILITIES_TABLE = "workflows.vulnerabilities"
@@ -11,6 +13,16 @@ class ModelSelection:
     model_provider: str
     harness: str
     thinking_effort: str
+    # Codex cyber access program (e.g. "daybreak_blue"); None means the provider default.
+    access_program: str | None = None
+
+
+def _with_access_program(scan: dict[str, Any], selection: ModelSelection) -> ModelSelection:
+    # The scan-level program applies to every Codex run of the scan (steps and
+    # post-processing). Other providers never receive it.
+    if selection.model_provider != "codex" or selection.harness not in {"", "codex", "codex-cli"}:
+        return selection
+    return replace(selection, access_program=scan_access_program(scan))
 
 
 def _selection_value(configuration: dict[str, Any], snake_key: str, camel_key: str, fallback: str) -> str:
@@ -22,6 +34,10 @@ def _selection_value(configuration: dict[str, Any], snake_key: str, camel_key: s
 
 
 def model_selection_for_depth(scan: dict[str, Any], depth: int | None = None) -> ModelSelection:
+    return _with_access_program(scan, _model_selection_for_depth(scan, depth))
+
+
+def _model_selection_for_depth(scan: dict[str, Any], depth: int | None = None) -> ModelSelection:
     default = ModelSelection(
         model=str(scan.get("model") or "").strip(),
         model_provider=_selection_value(scan, "model_provider", "modelProvider", "openrouter"),
@@ -57,10 +73,14 @@ def post_processing_thinking_effort(scan: dict[str, Any]) -> str:
 
 
 def post_processing_model_selection(scan: dict[str, Any]) -> ModelSelection:
+    return _with_access_program(scan, _post_processing_model_selection(scan))
+
+
+def _post_processing_model_selection(scan: dict[str, Any]) -> ModelSelection:
     configuration = scan.get("configuration")
     if not isinstance(configuration, dict):
         configuration = {}
-    default = model_selection_for_depth(scan)
+    default = _model_selection_for_depth(scan)
     return ModelSelection(
         model=_selection_value(
             configuration,

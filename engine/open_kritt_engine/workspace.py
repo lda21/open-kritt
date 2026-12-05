@@ -1579,6 +1579,12 @@ def _configured_provider_homes(provider: str, *, data_dir: str | None = None) ->
 
 def _configured_codex_homes(data_dir: str | None = None) -> list[str]:
     raw = runtime_value("ENGINE_CODEX_HOME", os.getenv("CODEX_HOME") or "/root/.codex", data_dir=data_dir)
+    return codex_homes_from_value(raw or "")
+
+
+def codex_homes_from_value(raw: str) -> list[str]:
+    """Expand an ENGINE_CODEX_HOME value into the Codex login homes jobs rotate across."""
+
     seen: set[str] = set()
     homes: list[str] = []
     for raw_path in _split_home_list(raw or ""):

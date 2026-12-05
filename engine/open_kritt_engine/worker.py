@@ -19,6 +19,7 @@ from .artifact_cleanup import (
     delete_quarantined_artifacts,
 )
 from .claude_auth import ClaudeCredentialRateLimited
+from .codex_access import allowed_programs_for_model
 from .codex_updater import CodexCliGate, CodexUpdater
 from .config import EngineConfig
 from .db import QUOTA_RETRY_MAX_SECONDS, Database, now_utc
@@ -528,7 +529,29 @@ class Worker:
             codex_max_subagents=self.runtime_codex_max_subagents(),
             runner_memory_mb=self.runtime_scan_runner_memory_mb(),
             runner_memory_reservation_mb=self.runtime_scan_runner_memory_reservation_mb(),
+            cyber_access_program=selection.access_program,
+            allowed_access_programs=self._allowed_access_programs(selection),
         )
+
+    def _allowed_access_programs(self, selection: ModelSelection) -> list[str] | None:
+        """Programs the latest Codex catalog lists for this model on every login.
+
+        Read for each new job, so an entitlement withdrawn by the provider stops
+        further jobs at the next catalog refresh instead of being assumed.
+        """
+
+        if selection.access_program is None:
+            return None
+        loader = getattr(self.db, "load_model_catalog_models", None)
+        if loader is None:
+            return []
+        try:
+            with self.db.connect() as conn:
+                models = loader(conn, provider="codex")
+        except Exception:
+            LOGGER.warning("could not read the Codex model catalog; refusing the cyber access program")
+            return []
+        return allowed_programs_for_model(models, selection.model)
 
     def recover_orphaned_metadata(self, engine_started_at):
         with self.db.connect() as conn:
