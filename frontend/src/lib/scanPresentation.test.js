@@ -16,6 +16,28 @@ describe('defaultWorkflowId', () => {
     expect(defaultWorkflowId(workflows)).toBe('2');
     expect(defaultWorkflowId([{ id: '99', name: 'test replay' }])).toBe('');
   });
+
+  it('keeps external-flow-analysis preselected when newer built-ins are listed first', () => {
+    const upgraded = [
+      { id: '120', name: 'security-coverage-cross-component', isDefault: true },
+      { id: '119', name: 'security-coverage-infrastructure', isDefault: true },
+      { id: '99', name: 'test replay' },
+      { id: '3', name: 'Cosmos ABCI Panic Halt Review', isDefault: true },
+      { id: '2', name: 'external-flow-analysis', isDefault: true },
+    ];
+    expect(defaultWorkflowId(upgraded)).toBe('2');
+    expect(defaultWorkflowId(upgraded, '119')).toBe('119');
+  });
+
+  it('falls back to the first built-in when external-flow-analysis is absent', () => {
+    expect(
+      defaultWorkflowId([
+        { id: '99', name: 'test replay' },
+        { id: '120', name: 'security-coverage-cross-component', isDefault: true },
+        { id: '3', name: 'Cosmos ABCI Panic Halt Review', isDefault: true },
+      ])
+    ).toBe('120');
+  });
 });
 
 describe('postOutputSummary', () => {

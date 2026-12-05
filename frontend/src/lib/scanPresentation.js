@@ -1,9 +1,15 @@
 import { DEFAULT_RANKER_MODE, rankerModeOf } from './severityRankerMode.js';
 
+// The built-in workflow preselected for a new scan. Other built-ins are installed
+// later on upgraded deployments and would otherwise win by list order.
+export const PREFERRED_DEFAULT_WORKFLOW_NAME = 'external-flow-analysis';
+
 export function defaultWorkflowId(workflows, requestedId = '') {
   const items = Array.isArray(workflows) ? workflows : [];
   if (requestedId && items.some((workflow) => workflow.id === requestedId)) return requestedId;
-  return items.find((workflow) => workflow.isDefault)?.id || '';
+  const defaults = items.filter((workflow) => workflow.isDefault);
+  const preferred = defaults.find((workflow) => workflow.name === PREFERRED_DEFAULT_WORKFLOW_NAME);
+  return (preferred || defaults[0])?.id || '';
 }
 
 // Preselect the bundled bug bounty rankers only: the bundled neutral ranker is
