@@ -182,7 +182,7 @@ services:
   # only reachable peer is this proxy. It publishes no ports.
   egress-proxy:
     profiles: ['egress-proxy']
-    image: ${ENGINE_IMAGE:-open-kritt-engine:local}
+    image: ${ENGINE_SCAN_RUNNER_IMAGE:-open-kritt-engine:local}
     container_name: open-kritt-egress-proxy
     command: ['python', '-m', 'open_kritt_engine.egress_proxy', '--listen', '0.0.0.0:3128']
     environment:
