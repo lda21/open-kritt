@@ -289,7 +289,7 @@ def test_next_batch_returns_anchors_in_rank_order_and_bounded_targets():
     assert [item["id"] for item in targets] == [1, 2, 3]
     assert ranking_batches_needed(records, batch_size=3) == 2
     assert ranking_batches_needed(records) == 1
-    assert RANKING_BATCH_SIZE == 50
+    assert RANKING_BATCH_SIZE == 20
 
 
 def test_ranking_item_prefers_validated_values():
