@@ -1671,6 +1671,22 @@ def _configured_codex_homes(data_dir: str | None = None) -> list[str]:
     return homes
 
 
+def configured_claude_homes(data_dir: str | None = None) -> list[str]:
+    """Active Claude login homes that jobs rotate across, in selection order.
+
+    Inactive accounts are skipped, as in ``provider_home_for_job``. Unreadable
+    account preferences block every assignment, so no login is returned then.
+    """
+
+    homes = _configured_claude_homes(data_dir=data_dir)
+    try:
+        entries = read_account_activity()
+    except AccountInactiveError:
+        LOGGER.warning("account preferences could not be read; skipping Claude login model discovery")
+        return []
+    return [home for home in homes if account_is_active("claude", home, entries)]
+
+
 def _configured_claude_homes(data_dir: str | None = None) -> list[str]:
     raw = runtime_value("ENGINE_CLAUDE_HOME", os.getenv("CLAUDE_HOME") or "/root/.claude", data_dir=data_dir)
     seen: set[str] = set()

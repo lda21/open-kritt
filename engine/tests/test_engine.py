@@ -1406,6 +1406,42 @@ def test_claude_harness_uses_dangerous_permissions_and_default_tools(monkeypatch
     assert claude_schema["properties"][EXTRACTOR_HELPER_FIELD] == {"type": "boolean", "const": True}
 
 
+def test_claude_harness_records_answering_model_usage(monkeypatch, tmp_path):
+    def fake_run_process(cmd, prompt, cwd, timeout, env=None):
+        return SimpleNamespace(
+            stdout=json.dumps(
+                {
+                    "result": {"structured_output": marked({"stub": True, "stub_explanation": "none", "results": []})},
+                    "usage": {"input_tokens": 1},
+                    "total_cost_usd": 0.01,
+                    "modelUsage": {"claude-mythos-5-2": {"inputTokens": 1, "outputTokens": 2}},
+                }
+            ),
+            stderr="",
+            returncode=0,
+        )
+
+    monkeypatch.setattr(harnesses, "_run_process", fake_run_process)
+    monkeypatch.setattr(harnesses, "claude_oauth_timeout_seconds", lambda *_args: 3)
+
+    result = ClaudeHarness(timeout_seconds=5).run(
+        prompt="prompt",
+        schema=output_schema('{"thing":"string"}', multi_output=False),
+        repo_dir="/tmp",
+        model="claude-mythos-5-2",
+        thinking_effort="low",
+        env={
+            "HOME": str(tmp_path / "home"),
+            "CLAUDE_HOME": str(tmp_path / "home" / ".claude"),
+            "CLAUDE_CONFIG_DIR": str(tmp_path / "home" / ".claude"),
+            "OPEN_KRITT_CLAUDE_OAUTH_EXPIRES_AT_MS": "9999999999999",
+        },
+    )
+
+    assert result.usage["modelUsage"] == {"claude-mythos-5-2": {"inputTokens": 1, "outputTokens": 2}}
+    assert result.usage["total_cost_usd"] == 0.01
+
+
 def test_claude_harness_can_route_glm_through_openrouter(monkeypatch, tmp_path):
     captured = {}
     source_schema = output_schema('{"thing":"string"}', multi_output=False)
