@@ -2098,6 +2098,8 @@ class ClaudeHarness:
             usage = {
                 "usage": wrapper.get("usage"),
                 "total_cost_usd": wrapper.get("total_cost_usd"),
+                # Keyed by the model that actually answered, as the stream-json path already records.
+                "modelUsage": wrapper.get("modelUsage"),
             }
         except json.JSONDecodeError:
             usage = None
