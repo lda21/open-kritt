@@ -207,6 +207,7 @@ test('scan cleanup deletes every owned record in dependency order', async () => 
     vulnerabilityEnrichment: deletion('vulnerabilityEnrichment'),
     stepMetadata: deletion('stepMetadata'),
     postProcessMetadata: deletion('postProcessMetadata'),
+    jobAuditEvent: deletion('jobAuditEvent'),
     stepResult: deletion('stepResult'),
     scan: { delete: async (args) => calls.push({ name: 'scan', args }) },
   };
@@ -215,7 +216,16 @@ test('scan cleanup deletes every owned record in dependency order', async () => 
 
   assert.deepEqual(
     calls.map((call) => call.name),
-    ['triage', 'vulnerabilityEnrichment', 'stepMetadata', 'postProcessMetadata', 'vulnerability', 'stepResult', 'scan']
+    [
+      'triage',
+      'vulnerabilityEnrichment',
+      'stepMetadata',
+      'postProcessMetadata',
+      'jobAuditEvent',
+      'vulnerability',
+      'stepResult',
+      'scan',
+    ]
   );
   assert.deepEqual(calls[0].args, { where: { vulnerabilityId: { in: [31n, 32n] } } });
   for (const call of calls.slice(1)) {
@@ -230,6 +240,7 @@ test('scan deletion requires a terminal status and no active engine metadata', a
     vulnerability: { findMany: async () => [], deleteMany: async () => mutations.push('vulnerability') },
     triage: { deleteMany: async () => mutations.push('triage') },
     vulnerabilityEnrichment: { deleteMany: async () => mutations.push('enrichment') },
+    jobAuditEvent: { deleteMany: async () => mutations.push('jobAuditEvent') },
     stepResult: { deleteMany: async () => mutations.push('stepResult') },
   };
   const nonTerminal = {
@@ -261,6 +272,7 @@ test('scan deletion requires a terminal status and no active engine metadata', a
   };
   assert.deepEqual(await deleteScanIfSafe(paused, 9n), { kind: 'deleted' });
   assert.ok(mutations.includes('scan'));
+  assert.ok(mutations.includes('jobAuditEvent'));
 });
 
 test('runtime scan updates validate the complete prospective model selection', async () => {
