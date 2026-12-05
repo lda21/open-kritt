@@ -18,6 +18,7 @@ from .artifact_cleanup import (
     collect_quarantined_artifacts,
     delete_quarantined_artifacts,
 )
+from .assessments.worker_hook import retain_assessment_artifacts, run_pool_iteration
 from .claude_auth import ClaudeCredentialRateLimited
 from .codex_updater import CodexCliGate, CodexUpdater
 from .config import EngineConfig
@@ -662,6 +663,16 @@ class Worker:
             )
             load_active_scans = getattr(self.db, "load_active_scan_cache_specs", None)
             active_scans = load_active_scans(conn) if callable(load_active_scans) else []
+            # Security assessments hook: keep workspaces and member-scan caches active assessments need.
+            active_scans = retain_assessment_artifacts(
+                self.db,
+                conn,
+                active_workspace_ids,
+                retained_scan_ids,
+                active_scans,
+                retain_finished_after=now_utc() - timedelta(seconds=max(0.0, minimum_age_seconds)),
+                retain_inactive_after=retain_after,
+            )
             retained_checkout_names = {name for scan in active_scans for name in scan_checkout_cache_entry_names(scan)}
             retained_checkout_prefixes = {
                 prefix for scan in active_scans for prefix in scan_checkout_cache_entry_prefixes(scan)
@@ -839,7 +850,8 @@ class Worker:
         LOGGER.info("worker %s started", worker_id)
         while not stop_event.is_set():
             try:
-                did_work = self.run_scan_once(worker_id=worker_id)
+                # Security assessments hook: alternates scan work with assessment jobs on this thread.
+                did_work = run_pool_iteration(self, worker_id)
             except Exception:
                 LOGGER.exception("worker %s loop failed", worker_id)
                 did_work = False
