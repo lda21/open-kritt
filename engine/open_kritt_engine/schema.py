@@ -84,7 +84,36 @@ def output_schema(raw_output_format: Any, multi_output: bool) -> dict[str, Any]:
     }
 
 
+def normalize_declared_keys(payload: Any, schema: dict[str, Any]) -> Any:
+    """Return ``payload`` with object keys that differ from a declared property only by
+    surrounding whitespace renamed to that property.
+
+    Models occasionally emit keys such as ``"summary "``. A key is renamed only when its
+    trimmed form is a declared property of the matching object schema and is not already
+    present, so the result is unambiguous; every other key is kept as is and still goes
+    through normal validation.
+    """
+
+    if not isinstance(schema, dict):
+        return payload
+    if isinstance(payload, dict):
+        properties = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+        normalized: dict[str, Any] = {}
+        for key, value in payload.items():
+            target = key
+            if isinstance(key, str) and key not in properties:
+                trimmed = key.strip()
+                if trimmed != key and trimmed in properties and trimmed not in payload and trimmed not in normalized:
+                    target = trimmed
+            normalized[target] = normalize_declared_keys(value, properties.get(target, {}))
+        return normalized
+    if isinstance(payload, list) and isinstance(schema.get("items"), dict):
+        return [normalize_declared_keys(item, schema["items"]) for item in payload]
+    return payload
+
+
 def validate_payload(payload: Any, schema: dict[str, Any], multi_output: bool) -> list[dict[str, Any]]:
+    payload = normalize_declared_keys(payload, schema)
     errors = sorted(Draft202012Validator(schema).iter_errors(payload), key=lambda e: list(e.path))
     if errors:
         first = errors[0]
