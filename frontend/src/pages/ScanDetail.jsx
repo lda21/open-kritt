@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Link, useParams, useNavigate } from 'react-router-dom';
 import { api, ApiError } from '../api/client.js';
 import { useFetch } from '../lib/useFetch.js';
+import { codexAccessProgramLabel } from '../lib/codexAccessPrograms.js';
 import { usePageChrome } from '../context/ui.jsx';
 import { CardLinkOverlay, Spinner, ErrorState, StatusBadge, Button } from '../components/ui.jsx';
 import LinkifiedText from '../components/LinkifiedText.jsx';
@@ -512,6 +513,7 @@ export default function ScanDetail() {
               {scan.workflowName} · {scan.modelProvider ? `${scan.modelProvider} · ` : ''}
               {scan.model} · {scan.harness}
               {scan.thinkingEffort ? ` · ${scan.thinkingEffort}` : ''}
+              {scan.codexAccessProgram ? ` · ${codexAccessProgramLabel(scan.codexAccessProgram)}` : ''}
               {Object.keys(scan.modelOverrides || {}).length
                 ? ` · ${Object.keys(scan.modelOverrides).length} depth overrides`
                 : ''}{' '}
