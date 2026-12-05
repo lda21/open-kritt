@@ -1,4 +1,5 @@
 import { modelOverridesDraft } from './modelOverrides.js';
+import { rankerModeOf } from './severityRankerMode.js';
 
 const CONFIGURATION_RELATION_KEYS = [
   'post_script_ids',
@@ -96,6 +97,8 @@ export function scanConfigurationDraft(scan) {
     // original ranker ids. Keep that exact ruleset as editable custom rules.
     rankerIds: [],
     rankerExtra: `${scan.severityRanker ?? ''}`,
+    // The combined rules keep the ranking mode they were created with.
+    rankerMode: rankerModeOf(scan.severityRankerMode),
     jobLimit: scan.jobLimit == null ? '' : `${scan.jobLimit}`,
   };
 }

@@ -6,6 +6,7 @@ import {
   AgentSkillSearchInput,
   LocalRepoFilePreflight,
   ScanLaunchDialog,
+  ScanRankerModeSection,
   scanLaunchChoiceRequired,
 } from './CreateScan.jsx';
 
@@ -142,5 +143,38 @@ describe('agent skill search', () => {
     );
 
     expect(html).not.toContain('Clear agent skill search');
+  });
+});
+
+describe('scan severity ranker mode', () => {
+  const render = (props) =>
+    renderToStaticMarkup(createElement(ScanRankerModeSection, { onChange: () => {}, ...props }));
+
+  it('follows the selected rankers and locks the selector', () => {
+    const html = render({ state: { mode: 'neutral', conflict: false, error: null }, selectedCount: 1 });
+
+    expect(html).toContain('Follows the selected rankers.');
+    const neutralRadio = html.match(/<input[^>]*value="neutral"[^>]*>/)[0];
+    expect(neutralRadio).toContain('checked');
+    expect(html).toMatch(/<fieldset[^>]*disabled/);
+    expect(html).not.toContain('role="alert"');
+  });
+
+  it('lets custom-rule-only scans choose the mode', () => {
+    const html = render({ state: { mode: 'bug_bounty', conflict: false, error: null }, selectedCount: 0 });
+
+    expect(html).toContain('No saved ranker selected');
+    expect(html).not.toMatch(/<fieldset[^>]*disabled/);
+  });
+
+  it('blocks rankers of different modes with an explanation', () => {
+    const html = render({
+      state: { mode: 'bug_bounty', conflict: true, error: 'Selected rankers use different modes.' },
+      selectedCount: 2,
+    });
+
+    expect(html).toContain('role="alert"');
+    expect(html).toContain('Selected rankers use different modes.');
+    expect(html).not.toContain('Follows the selected rankers.');
   });
 });

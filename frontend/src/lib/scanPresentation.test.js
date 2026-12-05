@@ -43,6 +43,16 @@ describe('defaultRankerIds', () => {
     expect(defaultRankerIds(rankers)).toEqual(['2']);
     expect(defaultRankerIds(rankers, ['1'])).toEqual(['1']);
   });
+
+  it('keeps the bundled neutral ranker opt-in so new scans default to bug bounty mode', () => {
+    const rankers = [
+      { id: '1', isDefault: true, mode: 'bug_bounty' },
+      { id: '2', isDefault: true, mode: 'neutral' },
+      { id: '3', isDefault: false, mode: 'bug_bounty' },
+    ];
+    expect(defaultRankerIds(rankers)).toEqual(['1']);
+    expect(defaultRankerIds(rankers, ['2'])).toEqual(['2']);
+  });
 });
 
 describe('isScanDeletable', () => {

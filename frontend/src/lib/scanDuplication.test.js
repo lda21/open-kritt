@@ -94,6 +94,7 @@ describe('scanConfigurationDraft', () => {
       extra: { threat_model: { actor: 'anonymous user' } },
       rankerIds: [],
       rankerExtra: '# Ranking rules',
+      rankerMode: 'bug_bounty',
       jobLimit: '250',
     });
     expect(draft).not.toHaveProperty('id');
@@ -136,6 +137,21 @@ describe('scanConfigurationDraft', () => {
     expect(draft.codex_access_program).toBe('daybreak_blue');
     expect(JSON.parse(draft.configuration)).toEqual({ max_files: 10 });
     expect(scanConfigurationDraft({ repoKind: 'remote' }).codex_access_program).toBe('');
+  });
+
+  it('keeps the severity ranker mode of the source scan', () => {
+    const base = {
+      workflowId: '1',
+      postScriptId: '2',
+      repoKind: 'remote',
+      repoFull: 'org/app',
+      severityRanker: 'rules',
+    };
+
+    expect(scanConfigurationDraft({ ...base, severityRankerMode: 'neutral' }).rankerMode).toBe('neutral');
+    expect(scanConfigurationDraft({ ...base, severityRankerMode: 'bug_bounty' }).rankerMode).toBe('bug_bounty');
+    expect(scanConfigurationDraft(base).rankerMode).toBe('bug_bounty');
+    expect(scanConfigurationDraft({ ...base, severityRankerMode: 'unknown' }).rankerMode).toBe('bug_bounty');
   });
 
   it('requires a source scan', () => {
