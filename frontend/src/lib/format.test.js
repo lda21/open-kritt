@@ -93,6 +93,20 @@ describe('findingSeverity', () => {
     expect(findingSeverity({ bountyRank: { impactLevel: 'informational' } })).toBe('informational');
   });
 
+  it('uses a neutral ranking whose reward fields are null', () => {
+    expect(
+      findingSeverity({
+        bountyRank: {
+          impactLevel: 'medium',
+          minimumReward: null,
+          maximumReward: null,
+          missingFromPrompt: null,
+          response: { ranker_mode: 'neutral', finding_class: 'missing_control' },
+        },
+      })
+    ).toBe('medium');
+  });
+
   it('keeps an explicit post-script severity ahead of the ranker fallback', () => {
     expect(
       findingSeverity({
