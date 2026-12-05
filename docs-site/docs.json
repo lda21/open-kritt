@@ -98,7 +98,8 @@
         "pages": [
           "scan-results/how-to-view",
           "scan-results/vulnerability-view",
-          "scan-results/errors-and-re-runs"
+          "scan-results/errors-and-re-runs",
+          "scan-results/job-audit-logs"
         ]
       }
     ]
