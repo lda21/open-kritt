@@ -49,6 +49,7 @@
         "group": "Workflows",
         "pages": [
           "workflows/built-in-workflows",
+          "workflows/security-coverage-workflows",
           "workflows/import-and-export",
           "workflows/steps",
           "workflows/prompt-editor",

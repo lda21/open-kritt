@@ -1,0 +1,271 @@
+---
+title: "Security coverage workflows"
+description: "Nine built-in workflows that review authentication, business logic, configuration, dependencies, cryptography, availability, security controls, infrastructure and cross-component risks unit by unit."
+---
+
+The `external-flow-analysis` workflow follows attacker input from an entrypoint to a sink.
+That finds many vulnerabilities, but some weaknesses have no entrypoint flow at all: module
+initialization, middleware and framework configuration, data-layer setup, dependency
+manifests and deployment files. Others are absences (no request-forgery defence, no rate
+limiting, no security-event logging) or depend on the deployment (insecure defaults, an
+attacker on the network path).
+
+The nine **security coverage workflows** close those gaps. Each one owns a single security
+concern, splits the repository into **analysis units** for that concern, checks that the
+unit list is complete, and reviews every unit with a structured finding contract that
+includes a CWE and OWASP ASVS 5.0 mapping.
+
+## The workflows
+
+| Workflow | Units | Analysis focus | Primary ASVS 5.0 chapters |
+| --- | --- | --- | --- |
+| `security-coverage-authn-authz` | One per externally reachable route or operation (a census built from registration code and middleware chains), plus one per authentication mechanism (login, registration, recovery, logout, session lifecycle, multi-factor, API keys and tokens) | Authentication required and enforced, function-, object- and property-level authorization, request-forgery defence for every state-changing operation, enumeration, brute force and lockout, credential and token design, session fixation, timeouts, password change and password policy | V6, V7, V8, V9, V10, V3 |
+| `security-coverage-business-logic` | One per entity lifecycle, state machine or consumable quantity (balance, quota, single-use allowance) | States, invariants, who may perform each transition, preconditions, idempotency and replay, ordering, duplicates and uniqueness, multi-request abuse sequences | V2, V8, V15 |
+| `security-coverage-config-secrets` | One per configuration source: bootstrap and middleware chain, framework defaults, environment fallbacks, configuration files, container environment, hard-coded literals | Insecure defaults, hard-coded secrets, cookie and session attributes, debug and development mode, error detail exposure, cross-origin policy, security headers, data-layer logging; every deployment assumption stated explicitly | V13, V3, V16, V14 |
+| `security-coverage-dependencies` | One per manifest, lockfile, vendored asset, base image and runtime, plus one per component that supplied advisory data reports | Version resolution, pinning, install-time scripts, integrity, end-of-life runtimes and images, and reachability of vulnerable code. Known-vulnerability claims come only from [supplied advisory data](#supplying-sca-and-sbom-data) | V15, V3, V13 |
+| `security-coverage-cryptography` | One per use of a cryptographic primitive or randomness source | Algorithm and construction, key and secret source, entropy and predictability, password storage, comparison timing, token lifetime and rotation, transport-security settings | V11, V12, V9, V6 |
+| `security-coverage-availability` | One per resource class: blocking work, request and upload limits, session, cache and queue growth, unhandled asynchronous errors, shared mutable state, check-then-act races, transactionality | Attacker cost versus server cost, missing bounds, race windows, cross-user effects | V15, V2, V4, V5, V16 |
+| `security-coverage-controls-logging` | One per control family and client-facing component: security headers, request-forgery defence, rate limiting, authentication-event logging, sensitive data in logs, error handling and production mode, cookie attributes, session timeout, input-size limits | Where the control should be enforced and whether it is present, with **evidence of absence** (searches run, middleware chain listed, security packages declared but never used), impact and compensating controls | V16, V3, V7, V2, V13 |
+| `security-coverage-infrastructure` | One per container build file, compose file, orchestration manifest or chart, infrastructure-as-code module, CI workflow and entrypoint script | Runtime user and privileges, end-of-life base images, port bindings, secrets in build context or image layers, debug flags, data-store exposure, CI permissions and untrusted inputs. Returns a stub, not a guess, when the repository has no such files | V13, V15, V12 |
+| `security-coverage-cross-component` | A data-store map (which operations write and which read or render each stored field), then one unit per write-to-read pair, per candidate chain and per trust-boundary assumption | Second-order injection and stored cross-site scripting, chains (request forgery to a sensitive action, open redirect to token theft, script injection to a privileged interface), middleware-order and trust-boundary assumptions between components | V1, V3, V8, V15, V4 |
+
+All nine are generic: the prompts name technologies only as examples and tell the agent to
+identify the languages, frameworks and deployment tooling actually used before searching.
+
+## Unit model
+
+Every security coverage workflow has the same three depths:
+
+<Steps>
+  <Step title="Depth 0: inventory (multi-output)">
+    One agent enumerates the units from the repository itself, citing the registration or
+    definition location of each one. Each unit **owns its slice**: its scope must let a
+    reviewer analyze everything it owns without deferring anything to another unit.
+  </Step>
+  <Step title="Depth 1: completeness verification (all at once, multi-output)">
+    A second agent receives the whole inventory as `{{multi_output_depth_0}}` and
+    re-enumerates independently with different evidence: repository-wide searches for
+    registration patterns, configuration keys, manifests and file globs. It returns the
+    complete, de-duplicated unit list. Units kept from the inventory get
+    `unit_origin: "inventory"` and `completeness_evidence: "confirmed"`; units it adds get
+    `unit_origin: "completeness_check"` and a note naming the search that revealed them. It
+    never drops a valid unit.
+  </Step>
+  <Step title="Depth 2: analysis (one run per unit, terminal)">
+    One agent per unit reviews that unit for the workflow's concern and writes findings to
+    the vulnerabilities table, or returns a stub that states what it checked.
+  </Step>
+</Steps>
+
+Output keys must be unique across a workflow, so the inventory and the verified list use
+different prefixes for the same fields:
+
+| Field | Inventory key (depth 0) | Verified key (depth 1) |
+| --- | --- | --- |
+| Unique identifier | `inventory_unit_id` | `unit_id` |
+| Unit kind | `inventory_unit_kind` | `unit_kind` |
+| Title | `inventory_unit_title` | `unit_title` |
+| Locations (`path:line`) | `inventory_unit_locations` | `unit_locations` |
+| What the unit owns | `inventory_unit_scope` | `unit_scope` |
+| Why it is a unit | `inventory_unit_rationale` | `unit_rationale` |
+| Origin | `inventory_unit_origin` (always `inventory`) | `unit_origin` (`inventory` or `completeness_check`) |
+| Completeness note | none | `completeness_evidence` |
+
+Each workflow adds its own unit fields with the same two prefixes:
+
+| Workflow | Workflow-specific unit fields |
+| --- | --- |
+| `security-coverage-authn-authz` | `operation`, `guard_chain`, `state_changing`, `expected_access` |
+| `security-coverage-business-logic` | `entity`, `states`, `transitions`, `invariants` |
+| `security-coverage-config-secrets` | `settings`, `environment_selection` |
+| `security-coverage-dependencies` | `ecosystem`, `components`, `deployment_role` |
+| `security-coverage-cryptography` | `primitive`, `purpose`, `key_source` |
+| `security-coverage-availability` | `hotspots`, `attacker_control` |
+| `security-coverage-controls-logging` | `component`, `enforcement_points`, `observed_controls` |
+| `security-coverage-infrastructure` | `deploys`, `exposure` |
+| `security-coverage-cross-component` | `data_store`, `writers`, `readers`, `trust_change` |
+
+<Note>
+  An all-at-once depth runs over the results of the depth above it. When the inventory
+  returns a stub (no units at all), the completeness check does not run and the workflow
+  ends without findings. For the infrastructure workflow this is the intended outcome when
+  the repository has no infrastructure or pipeline files.
+</Note>
+
+## Output contract
+
+The analysis step of every security coverage workflow emits the same structured finding.
+Every field is required.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `title` | string | One-line title |
+| `summary` | string | Two to four sentences describing the weakness and its impact |
+| `finding_class` | string | One of the [finding classes](#finding-classes) |
+| `vulnerability_type` | string | Short category label, kept for display and export |
+| `cwe` | string | Most specific applicable CWE as `CWE-<n>`; `CWE-unknown` only if none fits |
+| `asvs_requirements` | array | OWASP ASVS 5.0 requirement IDs such as `V6.3.1` (may be empty) |
+| `file_path` | string | Primary repository-relative location |
+| `line` | number | Primary line; `0` for a whole file or an absence |
+| `evidence_locations` | array | `path:line` or `path:start-end` entries, including the searches and middleware chains that show an absence |
+| `explanation` | string | Technical reasoning tied to the cited code |
+| `attack_scenario` | string | How an attacker benefits; for missing controls and configurations, the concrete preconditions |
+| `preconditions` | array | Attacker position, privileges and deployment conditions required |
+| `assumptions` | array | Deployment or runtime facts assumed but not provable from the code |
+| `malicious_actor` | string | Who can exploit it |
+| `malicious_input_example` | string | Example input, or `not applicable` for absences and configuration |
+| `trigger_flow` | array | Ordered hops from ingress to sink, or the configuration or absence path |
+| `confidence` | string | `high`, `medium` or `low` |
+| `verification_needed` | string | `none`, `runtime`, `human` or `tool`: what is needed to confirm it |
+| `recommendation` | string | Concise remediation |
+
+The contract keeps every key the finding views and exports already use (`explanation`,
+`file_path`, `line`, `malicious_input_example`, `summary`, `trigger_flow`,
+`vulnerability_type`, `malicious_actor`), so results appear in the existing UI unchanged.
+`trigger_flow` is an array of hops because the terminal step of every workflow must emit it
+as an array.
+
+## Finding classes
+
+| `finding_class` | Meaning |
+| --- | --- |
+| `vulnerability` | An exploitable flaw in code or logic reachable by an attacker |
+| `missing_control` | An expected security control is absent, for example no request-forgery defence, no rate limiting, no security-event logging or no security headers |
+| `insecure_configuration` | A control exists but is configured insecurely, for example insecure cookie flags, debug mode, a permissive cross-origin policy, a hard-coded secret or a privileged container |
+| `vulnerable_component` | A third-party component, base image or runtime with a known weakness or end-of-life status |
+
+Missing controls and insecure configurations are reported, not filtered out as
+hypothetical. The analysis prompt requires the agent to state the attacker position and
+deployment conditions in `preconditions`, and every deployment fact it could not prove in
+`assumptions`, and to let those lower `confidence` instead of dropping the finding.
+
+## CWE and ASVS mapping
+
+The agent maps each finding to the most specific CWE it can and to OWASP ASVS 5.0
+requirement IDs in the form `V<chapter>.<section>.<requirement>`. The prompts list the 17
+ASVS 5.0 chapters and the sections most relevant to each workflow, and tell the agent to
+return an empty list rather than guess. Treat both mappings as model output: they help
+triage and reporting, but verify them before relying on them for compliance evidence.
+
+## Cost guidance
+
+A security coverage workflow runs one inventory job, one completeness job and one analysis
+job per unit:
+
+```text
+jobs per workflow ≈ units + 2
+```
+
+With `repeat_runs` set to `r` in the scan configuration, expect about `r × (units + 2)` jobs,
+plus any post-script and ranking work per finding. Unit counts depend on the target:
+
+- `security-coverage-authn-authz` is usually the largest, with one unit per operation plus
+  one per authentication mechanism.
+- `security-coverage-controls-logging` produces nine units per client-facing component.
+- The other workflows typically produce from a handful to a few dozen units.
+
+Use the scan's repository scope to restrict large targets, run the workflows that matter for
+the target first, and start with `repeat_runs: 1`. Each prompt also renders the whole scan
+`configuration`, so keep large objects out of it unless a workflow needs them.
+
+## Supplying SCA and SBOM data
+
+The language model must not assert advisory identifiers from memory, and the scanning
+runner has no access to advisory feeds. The dependencies workflow therefore reads
+known-vulnerability data from the scan [configuration](/scans/configuration). Run a
+software-composition-analysis or SBOM scanner outside open·kritt, then add its results under
+`deterministic_tools.sca`:
+
+```json
+{
+  "deterministic_tools": {
+    "sca": [
+      {
+        "ecosystem": "npm",
+        "package": "example-package",
+        "version": "1.2.3",
+        "advisories": [
+          {
+            "id": "GHSA-xxxx-xxxx-xxxx",
+            "aliases": ["CVE-0000-00000"],
+            "severity": "high",
+            "summary": "Short advisory summary from the scanner",
+            "affected_ranges": ["<1.2.5"]
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+The workflow also recognizes an `sca` object at the top level of the configuration. With
+this data:
+
+- the inventory creates one `component` unit per component that has an advisory;
+- the analysis restates the supplied advisory exactly, confirms the resolved version from the
+  repository's lockfile or manifest, and checks whether application code reaches the vulnerable
+  functionality.
+
+Without supplied data, the workflow still reviews resolution, pinning, install scripts,
+integrity and end-of-life status, but any suspected known vulnerability is reported without
+advisory identifiers and with `verification_needed: "tool"`.
+
+<Tip>
+  Include only components that have advisories rather than a full SBOM. The configuration is
+  rendered into every prompt of the scan, so a large object raises the cost of every job.
+</Tip>
+
+## Prompt hygiene lint
+
+Built-in workflow prompts are sent to agents for every target, so they must stay generic.
+From `backend/`, run:
+
+```bash
+npm run lint:workflow-prompts
+```
+
+The lint checks every built-in workflow seed for:
+
+- the same validation the API applies to user workflows;
+- prompt variables that do not exist at the step's depth, and `{{extra.*}}` references,
+  which built-in workflows must not require;
+- absolute file-system paths, concrete URL route paths and URLs, and concrete file names
+  with extensions;
+- quoted secret-like literals (known credential formats, well-known default secrets and
+  high-entropy strings).
+
+Pass seed-format JSON files to lint other workflows:
+`npm run lint:workflow-prompts -- path/to/seeds.json`.
+
+### Operator denylist
+
+Benchmark operators and teams that evaluate open·kritt against known targets can check that
+no prompt contains target-specific tokens without committing those tokens. Put one token per
+line in a file outside the repository and point `WORKFLOW_PROMPT_DENYLIST_FILE` at it:
+
+```bash
+WORKFLOW_PROMPT_DENYLIST_FILE=/secure/location/denylist.txt npm run lint:workflow-prompts
+```
+
+- Matching is a case-insensitive substring match against workflow names, descriptions, step
+  names, prompts and output keys.
+- Blank lines and lines starting with `#` are ignored.
+- Violations name the denylist entry by line number, never by its text, so the output can be
+  shared.
+- The check fails closed: an unreadable file or a file without tokens is a configuration
+  error (exit code 2), not a skipped check.
+- `npm test` also runs the denylist check when the variable is set.
+
+## Maintaining the seeds
+
+The nine seeds are generated from one source of truth in `backend/scripts/security-workflows/`:
+shared prompt text and the output contract in `fragments.js`, and per-workflow unit kinds,
+fields, searches and checklists in `definitions.js`. After editing either file, run
+`npm run build:security-workflows` from `backend/` and commit the regenerated seed file. The
+backend tests fail when the committed seeds are out of sync with the generator, and they pin
+the content of the original built-in workflows so the generator can never change them.
+
+The backend installs missing built-in workflows by name when it starts. A deployment that
+already has the original built-in workflows receives the nine security coverage workflows on
+its next start; workflows that are already installed are left untouched.
