@@ -845,6 +845,7 @@ router.post('/', async (req, res, next) => {
           thinkingEffort: valid.thinkingEffort,
           modelOverrides: valid.modelOverrides,
           severityRanker: valid.severityRanker,
+          severityRankerMode: valid.severityRankerMode,
           status: launchDecision.status,
           jobLimit: valid.jobLimit,
           // Legacy JSON column retained for existing schema compatibility; scan columns are authoritative.

@@ -8,6 +8,7 @@ import {
 } from './constants.js';
 import { validateGeneratedPostScript, validateGeneratedWorkflow, ValidationError } from './validation.js';
 import { storedCodexAccessProgram } from './codexAccessProgram.js';
+import { storedSeverityRankerMode } from './severityRankerMode.js';
 
 // "2h ago" style relative time from a Date.
 export function timeAgo(date) {
@@ -215,6 +216,7 @@ export function serializeSeverityRanker(r, { isDefault = false } = {}) {
     name: r.name,
     description: r.description ?? '',
     content: r.content,
+    mode: storedSeverityRankerMode(r.mode),
     isDefault,
     insertedAt: r.insertedAt,
     updatedAt: r.updatedAt,
@@ -379,6 +381,7 @@ export function serializeScan(
     jobsStarted: scan.jobsStarted ?? 0,
     lastResumedAt: scan.lastResumedAt ?? null,
     severityRanker: scan.severityRanker ?? '',
+    severityRankerMode: storedSeverityRankerMode(scan.severityRankerMode),
     extra: scan.extra || {},
     insertedAt: scan.insertedAt,
     updatedAt: scan.updatedAt,

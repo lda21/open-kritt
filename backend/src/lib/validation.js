@@ -37,6 +37,7 @@ import {
   multiOutputDepthKey,
   isMultiOutputDepthKey,
 } from './constants.js';
+import { DEFAULT_SEVERITY_RANKER_MODE, parseSeverityRankerMode } from './severityRankerMode.js';
 
 class ValidationError extends Error {
   constructor(errors) {
@@ -810,12 +811,17 @@ export function validateSeverityRanker(body) {
   const content = typeof body?.content === 'string' ? body.content : '';
   if (!content.trim()) push('content', 'Content is required.');
 
+  // Optional: omitted on create means the bug_bounty default; omitted on
+  // update keeps the stored mode, so older clients never reset it.
+  const mode = parseSeverityRankerMode(body?.mode, 'mode', push);
+
   if (errors.length) throw new ValidationError(errors);
 
   return {
     name,
     description: typeof body?.description === 'string' ? body.description.trim() || null : null,
     content,
+    ...(mode ? { mode } : {}),
   };
 }
 
@@ -944,6 +950,10 @@ export function validateScan(body, { localNames = null } = {}) {
   // severity_ranker: required concatenated markdown ruleset for ranking findings.
   const severityRanker = (body?.severity_ranker ?? body?.severityRanker ?? '').toString();
   if (!severityRanker.trim()) push('severity_ranker', 'A severity ranker is required.');
+  // severity_ranker_mode: ranking frame of the selected rankers; bug_bounty when omitted.
+  const severityRankerMode =
+    parseSeverityRankerMode(body?.severity_ranker_mode ?? body?.severityRankerMode, 'severity_ranker_mode', push) ??
+    DEFAULT_SEVERITY_RANKER_MODE;
 
   // extra: optional object (or JSON string) of values required by the selected prompts.
   // Required-key presence is enforced in the route, where the workflow is known.
@@ -974,6 +984,7 @@ export function validateScan(body, { localNames = null } = {}) {
     postProcessingThinkingEffort: postProcessingSelection.thinkingEffort,
     modelOverrides,
     severityRanker,
+    severityRankerMode,
     extra,
     jobLimit,
   };
