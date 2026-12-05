@@ -5,8 +5,20 @@ import { DEFAULT_WORKFLOW_NAMES, DEFAULT_WORKFLOWS } from '../src/lib/defaultWor
 import { validateWorkflow } from '../src/lib/validation.js';
 
 test('ships valid default workflows', () => {
-  assert.deepEqual(DEFAULT_WORKFLOW_NAMES, ['external-flow-analysis', 'Cosmos ABCI Panic Halt Review']);
-  assert.equal(DEFAULT_WORKFLOWS.length, 2);
+  assert.deepEqual(DEFAULT_WORKFLOW_NAMES, [
+    'external-flow-analysis',
+    'Cosmos ABCI Panic Halt Review',
+    'security-coverage-authn-authz',
+    'security-coverage-business-logic',
+    'security-coverage-config-secrets',
+    'security-coverage-dependencies',
+    'security-coverage-cryptography',
+    'security-coverage-availability',
+    'security-coverage-controls-logging',
+    'security-coverage-infrastructure',
+    'security-coverage-cross-component',
+  ]);
+  assert.equal(DEFAULT_WORKFLOWS.length, 11);
 
   for (const workflow of DEFAULT_WORKFLOWS) {
     const validated = validateWorkflow({
