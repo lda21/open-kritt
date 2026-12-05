@@ -25,6 +25,10 @@ no Anthropic API key.
 - **Frontend:** unchanged. It is catalog-driven.
 - **Scan execution:** unchanged. The model ID and effort are passed to `claude --model …
   --effort …` as before.
+- **Usage record:** each Claude job's stored token usage (`step_metadata.raw_token_usage`) now
+  also keeps Claude Code's `modelUsage`, keyed by the model that actually answered. The
+  OpenRouter path already kept it. This lets operators confirm that no job silently fell
+  back to another model.
 - **Unaffected:** the API-key catalog path and Codex.
 - **Mythos effort levels:** low, medium, high, xhigh and max, as documented by Anthropic
   (the effort docs say the Fable 5.2 guidance applies to Mythos 5.2).
@@ -36,11 +40,13 @@ no Anthropic API key.
 | `engine/open_kritt_engine/model_catalog.py` | Refresher builds the subscription catalog when Claude logins exist and no API key is set |
 | `engine/open_kritt_engine/worker.py` | Passes the configured Claude login homes to the refresher |
 | `engine/open_kritt_engine/workspace.py` | Public `configured_claude_homes()` wrapper |
+| `engine/open_kritt_engine/harnesses.py` | Keeps `modelUsage` in the usage recorded for native Claude jobs |
 | `engine/Dockerfile`, `engine/Dockerfile.claude-runner`, `backend/Dockerfile` | Claude Code 2.1.215 → 2.1.332 (Mythos 5.2 needs ≥ 2.1.290); Codex 0.145.0 → 0.174.0 |
 | `docker-compose.yml`, `.env.example` | New engine settings (`ENGINE_CLAUDE_SUBSCRIPTION_DISCOVERY`, `ENGINE_CLAUDE_VERIFIED_ACCESS_MODELS`, TTLs) |
 | `docs-site/ai-provider-setup/claude-code.mdx` | Documentation |
 | `engine/tests/test_claude_catalog.py`, `backend/test/claudeSubscriptionCatalog.test.js` | New tests |
 | `engine/tests/test_security_hardening.py` | Pinned-version assertions updated |
+| `engine/tests/test_engine.py` | Test for the recorded `modelUsage` |
 
 ## Rollback
 - **Code:** `git checkout v1.4.1`, or check out the previously deployed commit.
