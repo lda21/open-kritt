@@ -61,6 +61,8 @@ def ranking_item(record: dict[str, Any]) -> dict[str, Any]:
         exploitable = (
             f"independent validation verdict: {verdict}; reachable: {validation.get('reachable') or 'unknown'}"
         )
+        if validation.get("component_affected") in ("yes", "no", "unknown"):
+            exploitable += f"; affected component version ships: {validation['component_affected']}"
     else:
         exploitable = "not independently validated"
     item: dict[str, Any] = {

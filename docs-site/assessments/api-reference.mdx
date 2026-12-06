@@ -111,7 +111,7 @@ snake_case (`scan_ids`, `asvs_level`, `model_provider`, ...).
 | `severityRankerId` | No | Id of the severity ranker whose level definitions the ranking stage applies. Defaults to the bundled neutral ranker. |
 | `jobLimit` | No | Cap on model jobs, 1 to 5,000 (default 300). See [job limit](/assessments/overview#job-limit). |
 | `stages` | No | Object with boolean `dedupe`, `validation`, `ranking`, `requirements` (all default `true`). See [stage switches](/assessments/overview#stage-switches). |
-| `deploymentContext` | No | Up to 20,000 characters describing the deployment (network exposure, proxies, identity provider). Models treat it as an untrusted description: it can explain an assumption, never prove a control. |
+| `deploymentContext` | No | Up to 20,000 characters describing the deployment (network exposure, proxies, identity provider) and intended behaviour (for example records that are shared by design). Validation, ranking, applicability and requirement jobs receive it. Models treat it as an untrusted description: it can explain an assumption, never prove a control. See [operator context](/assessments/overview#operator-context). |
 | `autoStart` | No | `true` (default) creates it `pending`; `false` creates it `stopped`. |
 
 ### List and read

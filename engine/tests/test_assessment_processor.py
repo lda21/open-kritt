@@ -89,6 +89,7 @@ def validation_payload(verdict="confirmed", evidence=None, **overrides):
         "verdict": verdict,
         "verdict_reasoning": "Traced from the request parameter to the query.",
         "reachable": "yes",
+        "component_affected": "not_applicable",
         "attacker_control": "the id query parameter",
         "evidence": evidence if evidence is not None else [location("src/app.py", 5, 'db.query("SELECT * FROM items')],
         "finding_class": "vulnerability",
@@ -361,6 +362,19 @@ def test_full_assessment_runs_every_stage_and_reports(repo, tmp_path):
     assert all(item >= processor_module.ASSESSMENT_WORKSPACE_ID_OFFSET for item in ids)
     evidence_calls = [call for call in prepare.calls if call["harness_name"] == "none"]
     assert evidence_calls and all(call["use_snapshot_image"] is False for call in evidence_calls)
+
+
+def test_operator_context_reaches_validation_and_ranking(repo, tmp_path):
+    store = make_store(configuration={"deployment_context": "OPERATOR-CONTEXT-MARKER: internal network only"})
+    processor, _ = make_processor(store, repo, tmp_path)
+    harness = default_harness()
+
+    run_until_idle(processor, store, harness)
+
+    assert store.assessments[1]["status"] == "completed", store.assessments[1]["error"]
+    for stage in ("validation", "ranking"):
+        calls = [call for call in harness.calls if call["stage"] == stage]
+        assert calls and all("OPERATOR-CONTEXT-MARKER" in call["prompt"] for call in calls), stage
 
 
 def test_completed_jobs_are_not_rerun_after_resume(repo, tmp_path):
