@@ -65,7 +65,7 @@ is never rerun and an interrupted engine resumes where it stopped.
 `jobLimit` (default 300, at most 5,000) caps the number of **model jobs** in the
 assessment. Retries of a job do not count again. When a stage is planned, the engine keeps
 back enough jobs for the later enabled stages (one for applicability, one per ASVS section
-for requirements, and the ranking batches). Work that does not fit is recorded as
+for requirements, and one ranking batch per 20 findings). Work that does not fit is recorded as
 skipped: findings stay `not_validated`, and requirements of skipped sections become
 `not_tested` with reason `not_assessed`. Validation takes the most promising findings
 first: higher confidence, then findings reported by more workflows or tools.
