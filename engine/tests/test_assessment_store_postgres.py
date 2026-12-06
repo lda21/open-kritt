@@ -107,6 +107,26 @@ def test_jobs_are_unique_claimed_serially_and_requeued(conn, store):
         store.update_job(conn, first["id"], assessment_id=999)
 
 
+def test_account_rate_limit_holds_pending_model_jobs_without_counting(conn, store):
+    assessment_id = create_assessment(conn)
+    store.insert_jobs(
+        conn,
+        assessment_id,
+        "validation",
+        [{"target_key": "a"}, {"target_key": "b"}, {"target_key": "c", "kind": "deterministic"}],
+    )
+    jobs = {job["target_key"]: job for job in store.load_jobs(conn, assessment_id, "validation")}
+    until = datetime.now(timezone.utc) + timedelta(minutes=30)
+    held = store.delay_pending_model_jobs(conn, assessment_id, until=until, exclude_job_id=int(jobs["a"]["id"]))
+    assert held == 1
+    jobs = {job["target_key"]: job for job in store.load_jobs(conn, assessment_id, "validation")}
+    assert jobs["b"]["available_at"] == until
+    assert jobs["b"]["rate_limit_deferrals"] == 0
+    assert jobs["a"]["available_at"] < until
+    assert jobs["c"]["available_at"] < until
+    assert store.delay_pending_model_jobs(conn, assessment_id, until=until) == 1
+
+
 def test_findings_round_trip_and_updates_are_whitelisted(conn, store):
     assessment_id = create_assessment(conn)
     ids = store.insert_findings(

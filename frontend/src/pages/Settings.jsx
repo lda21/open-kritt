@@ -31,6 +31,12 @@ const PRESENTATION = {
     description:
       'Maximum concurrent root model calls assigned to the same provider account across scans. Codex subagents inside each session use their separate cap.',
   },
+  assessmentWorkers: {
+    label: 'Assessment workers',
+    unit: 'workers',
+    description:
+      'Engine worker threads that may run security-assessment jobs at the same time. They share the engine worker count and memory admission with scans, so the effective limit is the lower of the two. Ranking always runs one job at a time; 0 pauses assessments.',
+  },
   autoscaleScanWorkersOnProviderCapacity: {
     label: 'Autoscale scan workers on capacity errors',
     description:

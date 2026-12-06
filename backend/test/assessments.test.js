@@ -682,6 +682,7 @@ test('serializers return string ids, camelCase fields and safe defaults', () => 
     jobLimit: 50,
     severityRankerId: '3',
     deploymentContext: 'ctx',
+    codexAccessProgram: null,
   });
   assert.deepEqual(assessment.counts, { findings: {} });
   assert.equal(serializeAssessment({ id: 1n, report: {} }).hasReport, true);
@@ -690,7 +691,9 @@ test('serializers return string ids, camelCase fields and safe defaults', () => 
     jobLimit: DEFAULT_ASSESSMENT_JOB_LIMIT,
     severityRankerId: null,
     deploymentContext: '',
+    codexAccessProgram: null,
   });
+  assert.equal(configurationView({ codex_access_program: 'daybreak_blue' }).codexAccessProgram, 'daybreak_blue');
 
   const run = serializeToolRun({ id: 2n, assessmentId: 4n, toolName: 'npm', rawSha256: 'f'.repeat(64), raw: { x: 1 } });
   assert.equal(run.id, '2');
@@ -848,6 +851,75 @@ test('createAssessment rejects a missing ranker and an unavailable model without
   );
 });
 
+const CODEX_CATALOG = Object.freeze({
+  provider: 'codex',
+  models: [
+    { id: 'gpt-6-sol', label: 'GPT-6-Sol', thinkingEfforts: ['high'], accessPrograms: ['standard', 'daybreak_blue'] },
+    { id: 'gpt-6.2-astra', label: 'GPT-6.2-Astra', thinkingEfforts: ['high'], accessPrograms: ['standard'] },
+  ],
+  defaultModel: 'gpt-6-sol',
+  fetchedAt: new Date(),
+  lastError: null,
+});
+
+function codexTx() {
+  const tx = fakeTx({ scans: [memberScan(1)] });
+  tx.modelCatalog.findUnique = async ({ where }) => (where.provider === 'codex' ? CODEX_CATALOG : null);
+  return tx;
+}
+
+test('assessments take a Codex access program with the same rules as scans', async () => {
+  const codex = { model: 'gpt-6-sol', modelProvider: 'codex', harness: 'codex', thinkingEffort: 'high' };
+  const input = validateAssessmentCreate({ name: 'A', scanIds: [1], codexAccessProgram: 'Daybreak_Blue', ...codex });
+  assert.equal(input.codexAccessProgram, 'daybreak_blue');
+  assert.equal(input.configuration.codex_access_program, 'daybreak_blue');
+  const snake = validateAssessmentCreate({ name: 'A', scanIds: [1], codex_access_program: 'default', ...codex });
+  assert.equal(snake.codexAccessProgram, null);
+  assert.ok(!('codex_access_program' in snake.configuration), 'the provider default stores nothing');
+  assert.deepEqual(
+    fieldsOf(() => validateAssessmentCreate({ name: 'A', scanIds: [1], codexAccessProgram: 'blue', ...codex })),
+    ['codexAccessProgram']
+  );
+  assert.deepEqual(
+    fieldsOf(() => validateAssessmentCreate({ name: 'A', scanIds: [1], codexAccessProgram: 7, ...codex })),
+    ['codexAccessProgram']
+  );
+
+  const created = await createAssessment(codexTx(), input, { assertAvailable: async () => {} });
+  assert.equal(created.configuration.codex_access_program, 'daybreak_blue');
+
+  const astra = validateAssessmentCreate({
+    name: 'A',
+    scanIds: [1],
+    codexAccessProgram: 'daybreak_blue',
+    ...codex,
+    model: 'gpt-6.2-astra',
+  });
+  const notListed = codexTx();
+  await assert.rejects(
+    createAssessment(notListed, astra, { assertAvailable: async () => {} }),
+    validationMatching(/not available for model "gpt-6.2-astra"/)
+  );
+  assert.equal(callsNamed(notListed, 'securityAssessment.create').length, 0);
+
+  const otherProvider = validateAssessmentCreate({
+    name: 'A',
+    scanIds: [1],
+    codexAccessProgram: 'daybreak_blue',
+    ...MODEL_FIELDS,
+  });
+  await assert.rejects(
+    createAssessment(codexTx(), otherProvider, { assertAvailable: async () => {} }),
+    validationMatching(/only be used with the Codex provider and harness/)
+  );
+
+  const noCatalog = fakeTx({ scans: [memberScan(1)] });
+  await assert.rejects(
+    createAssessment(noCatalog, input, { assertAvailable: async () => {} }),
+    validationMatching(/catalog is not available/)
+  );
+});
+
 test('changeAssessmentStatus locks the row, enforces transitions and requeues failed jobs on retry', async () => {
   const missing = fakeTx();
   assert.deepEqual(await changeAssessmentStatus(missing, 1n, 'stopped'), { kind: 'not-found' });
@@ -869,7 +941,13 @@ test('changeAssessmentStatus locks the row, enforces transitions and requeues fa
   assert.equal(retried.assessment.status, 'pending');
   assert.equal(retried.assessment.error, null);
   const [[, reset]] = callsNamed(failed, 'assessmentJob.updateMany');
-  assert.deepEqual(reset.where, { assessmentId: 1n, stage: 'validation', status: 'failed', kind: { not: 'plan' } });
+  assert.deepEqual(reset.where, {
+    assessmentId: 1n,
+    stage: 'validation',
+    status: 'failed',
+    kind: { not: 'plan' },
+    OR: [{ error: null }, { NOT: { error: { contains: 'Diagnostic: cyber_safety_blocked' } } }],
+  });
   assert.equal(reset.data.status, 'pending');
   assert.equal(reset.data.error, null);
 

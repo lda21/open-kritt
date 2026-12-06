@@ -10,9 +10,13 @@ from assessment_fakes import FakeHarness, InMemoryAssessmentStore, fake_prepare_
 from open_kritt_engine.assessments import processor as processor_module
 from open_kritt_engine.assessments.catalog import load_catalog
 from open_kritt_engine.assessments.processor import (
+    MAX_RATE_LIMIT_DEFERRALS,
     PLAN_KEY,
     AssessmentProcessor,
+    _JobRateLimited,
     assessment_configuration,
+    assessment_rate_limit_delay,
+    assessment_selection,
     primary_member_scan,
     stage_reserve,
     validation_job_row,
@@ -485,9 +489,25 @@ def test_provider_refusal_is_not_retried(repo, tmp_path):
     assert len(calls) == 1
     job = next(job for job in store.jobs if job["stage"] == "validation" and job["kind"] == "model")
     assert job["status"] == "failed"
+    assert "Diagnostic: cyber_safety_blocked" in job["error"]
     canonical = next(row for row in store.findings if row["is_canonical"])
     assert canonical["validation_verdict"] is None
     assert canonical["validation"]["status"] == "failed"
+    # The block stops the assessment for review, as it stops a scan.
+    assessment = store.assessments[1]
+    assert assessment["status"] == "failed"
+    assert "stopped for review" in assessment["error"]
+    assert assessment["stage"] == "validation"
+
+    # Resuming (the API resets failed jobs except blocked ones) continues
+    # without resending the blocked request.
+    for row in store.jobs:
+        if row["status"] == "failed" and "Diagnostic: cyber_safety_blocked" not in (row["error"] or ""):
+            row["status"] = "pending"
+    assessment.update(status="pending", error=None)
+    run_until_idle(processor, store, harness)
+    assert len([call for call in harness.calls if call["stage"] == "validation"]) == 1
+    assert job["status"] == "failed"
     assert store.assessments[1]["status"] == "completed"
 
 
@@ -499,6 +519,7 @@ def test_refusal_retries_follow_cyber_safety_setting(repo, tmp_path, monkeypatch
     harness.responders["validation"] = lambda **_: HarnessError("blocked", code="cyber_safety_blocked")
     run_until_idle(processor, store, harness)
     assert len([call for call in harness.calls if call["stage"] == "validation"]) == 2
+    assert store.assessments[1]["status"] == "failed"
 
 
 def test_systemic_harness_failure_fails_the_assessment(repo, tmp_path):
@@ -524,6 +545,103 @@ def test_rate_limit_defers_the_job(repo, tmp_path):
     assert job["rate_limit_deferrals"] == 1
     assert job["available_at"] > datetime.now(timezone.utc)
     assert store.assessments[1]["status"] == "running"
+
+
+def test_rate_limit_backoff_grows_and_caps_by_limit_kind():
+    assert assessment_rate_limit_delay(1, 5, "rate_limited") == 60
+    assert assessment_rate_limit_delay(3, 0, "rate_limited") == 240
+    assert assessment_rate_limit_delay(9, 0, "rate_limited") == 600
+    assert assessment_rate_limit_delay(9, 0, "account_quota_limited") == 1800
+    # A provider retry-after within the maximum is honoured, a longer one is probed at the cap.
+    assert assessment_rate_limit_delay(1, 900, "account_quota_limited") == 900
+    assert assessment_rate_limit_delay(1, 6 * 86400, "account_quota_limited") == 1800
+    # The deferral cap covers a weekly window at the quota backoff.
+    assert MAX_RATE_LIMIT_DEFERRALS * 1800 >= 7 * 86400
+
+
+def _pending_model_jobs(store, count):
+    with store.connect() as conn:
+        store.insert_jobs(conn, 1, "validation", [{"target_key": f"unit-{index}"} for index in range(count)])
+    return [job for job in store.jobs if job["stage"] == "validation"]
+
+
+def test_account_rate_limit_holds_every_pending_model_job(repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(processor_module, "mark_provider_account_rate_limited", lambda *_: None)
+    store = make_store()
+    processor, _ = make_processor(store, repo, tmp_path)
+    first, second, third = _pending_model_jobs(store, 3)
+    third["status"] = "completed"
+    limited = _JobRateLimited(
+        "quota", retry_after_seconds=0, provider="codex", account_home=None, limit_kind="account_quota_limited"
+    )
+    processor._defer_job(dict(first), limited)
+    assert first["rate_limit_deferrals"] == 1
+    assert first["available_at"] > datetime.now(timezone.utc)
+    assert second["available_at"] == first["available_at"], "other pending jobs wait for the same window"
+    assert second["rate_limit_deferrals"] == 0, "only the limited job counts a deferral"
+    assert third["available_at"] < first["available_at"], "finished jobs are untouched"
+
+
+def test_capacity_throttle_defers_only_the_job(repo, tmp_path):
+    store = make_store()
+    processor, _ = make_processor(store, repo, tmp_path)
+    first, second = _pending_model_jobs(store, 2)
+    throttled = _JobRateLimited(
+        "busy", retry_after_seconds=0, provider="codex", account_home=None, limit_kind="provider_throttled"
+    )
+    processor._defer_job(dict(first), throttled)
+    assert first["available_at"] > second["available_at"]
+
+
+def test_rate_limit_gives_up_after_the_deferral_cap(repo, tmp_path):
+    store = make_store()
+    processor, _ = make_processor(store, repo, tmp_path)
+    (job,) = _pending_model_jobs(store, 1)
+    job["rate_limit_deferrals"] = MAX_RATE_LIMIT_DEFERRALS
+    throttled = _JobRateLimited(
+        "busy", retry_after_seconds=0, provider="codex", account_home=None, limit_kind="provider_throttled"
+    )
+    processor._defer_job(dict(job), throttled)
+    assert job["status"] == "failed"
+    assert "giving up" in job["error"]
+
+
+def test_codex_assessment_runs_under_its_access_program(repo, tmp_path):
+    store = make_store(configuration={"codex_access_program": "daybreak_blue"})
+    store.assessments[1].update(model="gpt-6-sol", model_provider="codex", harness="codex")
+    processor, _ = make_processor(store, repo, tmp_path)
+    selections = []
+    harness = default_harness()
+
+    def harness_for(selection):
+        selections.append(selection)
+        return harness
+
+    steps = 0
+    while processor.process_once({"id": 1}, harness_for):
+        steps += 1
+        assert steps < 500
+    assert store.assessments[1]["status"] == "completed"
+    assert selections and {selection.access_program for selection in selections} == {"daybreak_blue"}
+
+    other = {**store.assessments[1], "model_provider": "claude", "harness": "claude-code"}
+    assert assessment_selection(other).access_program is None
+    standard = {**store.assessments[1], "configuration": {}}
+    assert assessment_selection(standard).access_program is None
+    unknown = {**store.assessments[1], "configuration": {"codex_access_program": "something_else"}}
+    assert assessment_selection(unknown).access_program == "something_else", "unknown values fail closed"
+
+
+@pytest.mark.parametrize("code", ["access_program_unavailable", "access_program_unverified"])
+def test_access_program_failure_fails_the_assessment(repo, tmp_path, code):
+    store = make_store()
+    processor, _ = make_processor(store, repo, tmp_path)
+    harness = default_harness()
+    harness.responders["dedupe"] = lambda **_: HarnessError("program", code=code)
+    run_until_idle(processor, store, harness)
+    assert store.assessments[1]["status"] == "failed"
+    assert code in store.assessments[1]["error"]
+    assert len([call for call in harness.calls if call["stage"] == "dedupe"]) == 1
 
 
 def test_missing_member_scan_fails_closed(repo, tmp_path):

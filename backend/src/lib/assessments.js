@@ -5,6 +5,11 @@
 
 import { createHash } from 'node:crypto';
 
+import {
+  CODEX_ACCESS_PROGRAM_KEY,
+  storedCodexAccessProgram,
+  validateCodexAccessProgram,
+} from './codexAccessProgram.js';
 import { validateModelSelection, ValidationError } from './validation.js';
 
 export const ASSESSMENT_STATUSES = Object.freeze(['pending', 'running', 'completed', 'failed', 'stopped']);
@@ -273,6 +278,16 @@ export function validateAssessmentCreate(rawBody) {
     errors.push(...error.errors);
   }
 
+  // Codex cyber access program: parsed with the same rules as a scan's. The
+  // route checks it against the model catalog before the assessment is stored.
+  let codexAccessProgram = null;
+  try {
+    codexAccessProgram = validateCodexAccessProgram(body);
+  } catch (error) {
+    if (!(error instanceof ValidationError)) throw error;
+    errors.push(...error.errors.map((entry) => ({ ...entry, field: 'codexAccessProgram' })));
+  }
+
   if (errors.length) throw new ValidationError(errors);
   return {
     name,
@@ -281,11 +296,13 @@ export function validateAssessmentCreate(rawBody) {
     severityRankerId,
     autoStart,
     selection,
+    codexAccessProgram,
     configuration: {
       stages,
       job_limit: jobLimit,
       severity_ranker_id: severityRankerId === null ? null : severityRankerId.toString(),
       deployment_context: deploymentContext,
+      ...(codexAccessProgram ? { [CODEX_ACCESS_PROGRAM_KEY]: codexAccessProgram } : {}),
     },
   };
 }
@@ -747,8 +764,13 @@ export function configurationView(configuration) {
     jobLimit: Number.isSafeInteger(value.job_limit) ? value.job_limit : DEFAULT_ASSESSMENT_JOB_LIMIT,
     severityRankerId: value.severity_ranker_id == null ? null : String(value.severity_ranker_id),
     deploymentContext: typeof value.deployment_context === 'string' ? value.deployment_context : '',
+    codexAccessProgram: storedCodexAccessProgram(value),
   };
 }
+
+// Part of a job error the engine writes when the provider blocked the job
+// under its cyber-safety policy; such jobs stay failed when the assessment is resumed.
+export const CYBER_SAFETY_BLOCK_MARKER = 'Diagnostic: cyber_safety_blocked';
 
 export function serializeAssessment(row, extras = {}) {
   return {

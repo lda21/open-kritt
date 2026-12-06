@@ -7,6 +7,7 @@
 import express, { Router } from 'express';
 
 import { prisma } from '../db.js';
+import { assertCodexAccessProgramAvailable } from '../lib/codexAccessProgram.js';
 import { assertModelSelectionAvailable } from '../lib/modelSelection.js';
 import { parseJobAuditQuery, serializeJobAuditEvent } from '../lib/jobAudit.js';
 import { ValidationError } from '../lib/validation.js';
@@ -14,6 +15,7 @@ import {
   assessmentCounts,
   assessmentTransitionAllowed,
   checkMemberScans,
+  CYBER_SAFETY_BLOCK_MARKER,
   DELETABLE_ASSESSMENT_STATUSES,
   filterAndSortRequirements,
   initialAssessmentStatus,
@@ -154,9 +156,16 @@ export async function createAssessment(tx, input, { assertAvailable = assertMode
       throw new ValidationError([{ field: 'severityRankerId', message: 'Severity ranker does not exist.' }]);
     }
   }
-  await assertAvailable(input.selection, {
-    getCatalog: (provider) => tx.modelCatalog.findUnique({ where: { provider } }),
-  });
+  const getCatalog = (provider) => tx.modelCatalog.findUnique({ where: { provider } });
+  await assertAvailable(input.selection, { getCatalog });
+  // Same check as scans: the program must be listed for this Codex model on every connected login.
+  await assertCodexAccessProgramAvailable(
+    input.codexAccessProgram ?? null,
+    [{ field: '', selection: input.selection }],
+    {
+      getCatalog,
+    }
+  );
   return tx.securityAssessment.create({
     data: {
       name: input.name,
@@ -183,9 +192,17 @@ export async function changeAssessmentStatus(tx, id, requested) {
   }
   if (existing.status === requested) return { kind: 'ok', assessment: existing };
   if (existing.status === 'failed' && requested === 'pending') {
-    // Retry: the failed jobs of the current stage run again.
+    // Retry: the failed jobs of the current stage run again, except jobs the
+    // provider blocked under its cyber-safety policy. Those stay failed (the
+    // assessment continues without them), so a blocked request is never resent.
     await tx.assessmentJob.updateMany({
-      where: { assessmentId: id, stage: existing.stage, status: 'failed', kind: { not: 'plan' } },
+      where: {
+        assessmentId: id,
+        stage: existing.stage,
+        status: 'failed',
+        kind: { not: 'plan' },
+        OR: [{ error: null }, { NOT: { error: { contains: CYBER_SAFETY_BLOCK_MARKER } } }],
+      },
       data: { status: 'pending', availableAt: new Date(), error: null },
     });
   }

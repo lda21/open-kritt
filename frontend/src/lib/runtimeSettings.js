@@ -3,6 +3,7 @@ export const RUNTIME_SETTING_KEYS = [
   'maxConcurrentScans',
   'maxWorkersPerScan',
   'workersPerAccount',
+  'assessmentWorkers',
   'autoscaleScanWorkersOnProviderCapacity',
   'codexMaxSubagentsPerSession',
   'minFreeStorageGb',

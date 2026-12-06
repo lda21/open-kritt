@@ -40,6 +40,7 @@ except ImportError:  # deploy backport: engines without per-account active switc
 
 
 from ..claude_auth import ClaudeCredentialRateLimited
+from ..db import QUOTA_RETRY_MAX_SECONDS, RATE_LIMIT_RETRY_MAX_SECONDS, rate_limit_retry_delay
 from ..harnesses import (
     CAPACITY_RATE_LIMIT_FAILURES,
     RETRYABLE_RATE_LIMIT_FAILURES,
@@ -49,7 +50,7 @@ from ..harnesses import (
 )
 from ..job_audit import JobAuditTrail
 from ..model_output_artifacts import record_model_error_output
-from ..models import ModelSelection
+from ..models import ModelSelection, with_access_program
 from ..prompting import append_schema_prompt
 from ..runtime_config import runtime_int
 from ..schema import OutputValidationError
@@ -146,12 +147,23 @@ EVIDENCE_WORKSPACE_ID_OFFSET = 1_900_000_000
 DEFAULT_JOB_LIMIT = 300
 MAX_JOB_LIMIT = 5000
 MAX_DEPLOYMENT_CONTEXT_CHARS = 20_000
-MAX_RATE_LIMIT_DEFERRALS = 50
+# Deferrals of one job before it fails. With the quota backoff capped at 30
+# minutes this covers a weekly subscription window (about 8 days).
+MAX_RATE_LIMIT_DEFERRALS = 400
 MIN_RATE_LIMIT_DELAY_SECONDS = 60.0
+# Limits on the whole provider account: every pending model job of the
+# assessment waits, instead of each job starting and being limited in turn.
+ACCOUNT_RATE_LIMIT_FAILURES = frozenset({"rate_limited", "account_quota_limited"})
+QUOTA_RATE_LIMIT_FAILURES = frozenset({"account_quota_limited", "subagent_limited"})
+# Stored in a blocked job's error. Resuming the stopped assessment keeps such a
+# job failed (the API does not reset it), so a blocked request is never resent.
+CYBER_SAFETY_BLOCK_MARKER = "Diagnostic: cyber_safety_blocked"
 MAX_ERROR_CHARS = 2000
 # Harness failures that no other job of this assessment could avoid: fail the assessment.
 SYSTEMIC_HARNESS_FAILURES = frozenset(
     {
+        "access_program_unavailable",
+        "access_program_unverified",
         "auth_failed",
         "configuration_error",
         "invalid_output_schema",
@@ -178,6 +190,10 @@ class _JobRateLimited(Exception):
 
 class _JobFailed(Exception):
     pass
+
+
+class _JobBlocked(_JobFailed):
+    """The provider blocked the job under its cyber-safety policy and no retry is allowed."""
 
 
 @dataclass
@@ -231,12 +247,35 @@ def assessment_configuration(assessment: dict[str, Any]) -> dict[str, Any]:
 
 
 def assessment_selection(assessment: dict[str, Any]) -> ModelSelection:
-    return ModelSelection(
+    """The assessment's model, including its Codex access program.
+
+    The program is read from the assessment configuration with the same rules
+    as a scan's, so a Codex assessment runs under the program it was created
+    with and an unknown stored value fails closed in the harness.
+    """
+
+    selection = ModelSelection(
         model=str(assessment.get("model") or ""),
         model_provider=str(assessment.get("model_provider") or ""),
         harness=str(assessment.get("harness") or ""),
         thinking_effort=str(assessment.get("thinking_effort") or ""),
     )
+    return with_access_program(assessment, selection)
+
+
+def assessment_rate_limit_delay(deferrals: int, retry_after_seconds: float | None, limit_kind: str) -> float:
+    """Backoff before a rate-limited assessment job is retried.
+
+    The same exponential schedule as rate-limited scans: from one minute,
+    doubling with each deferral of the job, up to 10 minutes for rate limits or
+    30 minutes for quota and subagent limits. A provider ``retry-after`` within
+    that maximum is honoured; a longer quota window is probed every 30 minutes,
+    because a window can be reset before its advertised deadline.
+    """
+
+    maximum = QUOTA_RETRY_MAX_SECONDS if limit_kind in QUOTA_RATE_LIMIT_FAILURES else RATE_LIMIT_RETRY_MAX_SECONDS
+    delay = rate_limit_retry_delay(max(1, int(deferrals)), float(retry_after_seconds or 0.0), maximum_seconds=maximum)
+    return max(MIN_RATE_LIMIT_DELAY_SECONDS, delay)
 
 
 def primary_member_scan(scans: list[dict[str, Any]]) -> dict[str, Any]:
@@ -472,7 +511,8 @@ class AssessmentProcessor:
         if exc.limit_kind not in CAPACITY_RATE_LIMIT_FAILURES:
             mark_provider_account_rate_limited(exc.provider, exc.account_home)
         deferrals = int(job.get("rate_limit_deferrals") or 0) + 1
-        delay = max(MIN_RATE_LIMIT_DELAY_SECONDS, float(exc.retry_after_seconds or 0.0))
+        delay = assessment_rate_limit_delay(deferrals, exc.retry_after_seconds, exc.limit_kind)
+        available_at = self.clock() + timedelta(seconds=delay)
         with self.store.connect() as conn:
             if deferrals > MAX_RATE_LIMIT_DEFERRALS:
                 self.store.update_job(
@@ -490,10 +530,24 @@ class AssessmentProcessor:
                     status="pending",
                     error=sanitize_error(f"rate limited; retry scheduled: {exc}"),
                     rate_limit_deferrals=deferrals,
-                    available_at=self.clock() + timedelta(seconds=delay),
+                    available_at=available_at,
+                )
+            paused = 0
+            if exc.limit_kind in ACCOUNT_RATE_LIMIT_FAILURES:
+                # The limit is on the account, so the other pending model jobs of
+                # this assessment would only be limited in turn. They wait too,
+                # without counting a deferral of their own.
+                paused = self.store.delay_pending_model_jobs(
+                    conn, int(job["assessment_id"]), until=available_at, exclude_job_id=int(job["id"])
                 )
             conn.commit()
-        LOGGER.warning("assessment job %s was rate limited (%s); deferred %.0fs", job["id"], exc.limit_kind, delay)
+        LOGGER.warning(
+            "assessment job %s was rate limited (%s); deferred %.0fs, %s other pending jobs wait as well",
+            job["id"],
+            exc.limit_kind,
+            delay,
+            paused,
+        )
 
     # -- planning ---------------------------------------------------------------
 
@@ -757,6 +811,16 @@ class AssessmentProcessor:
                     conn.commit()
                 return
             outcome = self._run_model_job(assessment, job, spec, harness_for_selection, primary_member_scan(scans))
+        except _JobBlocked as exc:
+            # Record the job as failed, exactly as an ordinary failure, then stop
+            # the assessment. A resume continues with this job left failed.
+            message = sanitize_error(exc)
+            with self.store.connect() as conn:
+                if spec is not None and spec.on_failure is not None:
+                    spec.on_failure(conn, message)
+                self.store.update_job(conn, int(job["id"]), status="failed", error=message, finished_at=self.clock())
+                conn.commit()
+            raise AssessmentFailure(message) from exc
         except _JobFailed as exc:
             message = sanitize_error(exc)
             with self.store.connect() as conn:
@@ -1309,6 +1373,7 @@ class AssessmentProcessor:
             model_provider=selection.model_provider,
             harness=harness_name,
             thinking_effort=selection.thinking_effort,
+            access_program=selection.access_program,
         )
         prepared = None
         finish_error: BaseException | None = None
@@ -1442,6 +1507,17 @@ class AssessmentProcessor:
                     )
                     failure_counts[kind] += 1
                     if failure_counts[kind] > allowed:
+                        if kind == "cyber_safety_blocked":
+                            # As in scans, a provider cyber-safety block stops the
+                            # run for review instead of letting the remaining jobs
+                            # send more requests of the same kind.
+                            blocked = _JobBlocked(
+                                f"{stage} job was blocked by the model provider's cybersecurity safety policy "
+                                f"and the assessment was stopped for review. {exc.public_message} "
+                                f"{CYBER_SAFETY_BLOCK_MARKER}."
+                            )
+                            finish_error = blocked
+                            raise blocked from exc
                         break
             failure = _JobFailed(" | ".join(attempt_errors) or "the model did not return a usable result")
             finish_error = failure

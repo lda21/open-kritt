@@ -108,6 +108,7 @@ snake_case (`scan_ids`, `asvs_level`, `model_provider`, ...).
 | `scanIds` | Yes | 1 to 50 distinct ids of completed scans of one repository and commit. |
 | `asvsLevel` | No | `1`, `2` (default) or `3`. |
 | `model`, `modelProvider`, `harness`, `thinkingEffort` | `model` and `harness` | The model tuple for every model job, validated like a scan's. The provider must be configured and the model available. |
+| `codexAccessProgram` | No | Codex cyber access program for every model job, for example `daybreak_blue`. Validated like a scan's: Codex provider and harness only, and the stored catalog must list it for the model. Empty, `default` or omitted keeps standard access. See [Codex access programs](/assessments/overview#codex-access-programs). |
 | `severityRankerId` | No | Id of the severity ranker whose level definitions the ranking stage applies. Defaults to the bundled neutral ranker. |
 | `jobLimit` | No | Cap on model jobs, 1 to 5,000 (default 300). See [job limit](/assessments/overview#job-limit). |
 | `stages` | No | Object with boolean `dedupe`, `validation`, `ranking`, `requirements` (all default `true`). See [stage switches](/assessments/overview#stage-switches). |

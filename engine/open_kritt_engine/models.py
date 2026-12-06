@@ -17,12 +17,19 @@ class ModelSelection:
     access_program: str | None = None
 
 
-def _with_access_program(scan: dict[str, Any], selection: ModelSelection) -> ModelSelection:
-    # The scan-level program applies to every Codex run of the scan (steps and
-    # post-processing). Other providers never receive it.
+def with_access_program(record: dict[str, Any], selection: ModelSelection) -> ModelSelection:
+    """Apply the access program stored on a scan or assessment configuration.
+
+    The program applies to every Codex run of the scan or assessment (steps,
+    post-processing and assessment jobs). Other providers never receive it.
+    """
+
     if selection.model_provider != "codex" or selection.harness not in {"", "codex", "codex-cli"}:
         return selection
-    return replace(selection, access_program=scan_access_program(scan))
+    return replace(selection, access_program=scan_access_program(record))
+
+
+_with_access_program = with_access_program
 
 
 def _selection_value(configuration: dict[str, Any], snake_key: str, camel_key: str, fallback: str) -> str:
