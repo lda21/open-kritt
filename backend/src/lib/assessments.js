@@ -839,6 +839,13 @@ export function serializeRequirement(row) {
     needsHuman: Boolean(row.needsHuman),
     needsHumanSources: Array.isArray(details.needs_human_sources) ? details.needs_human_sources : [],
     modelStatus: details.model_status ?? null,
+    mappingConflicts: Array.isArray(details.mapping_conflicts)
+      ? details.mapping_conflicts.filter(isObject).map((item) => ({
+          findingId: item.finding_id == null ? null : idString(item.finding_id),
+          verdict: item.verdict ?? null,
+          cwe: item.cwe ?? null,
+        }))
+      : [],
     evidence: Array.isArray(row.evidence) ? row.evidence : [],
     findingIds: (row.findingIds || []).map(idString),
     rationale: row.rationale ?? null,

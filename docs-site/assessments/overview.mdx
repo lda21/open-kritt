@@ -225,6 +225,13 @@ model related to the requirement in the `requirements` stage counts as well. A f
 **open** unless its verdict is `false_positive`; an open finding that is not `confirmed` is
 **unresolved** (`not_validated`, `needs_runtime`, `needs_human` or `inconclusive`).
 
+A CWE link is coarse. In a section that the applicability stage judged not applicable with
+verified `search` evidence, findings that reach a requirement **only through their CWE** do
+not override the section decision. The requirement stays `not_applicable`, the findings are
+listed in the requirement's `mappingConflicts`, its `needsHuman` flag is set with the source
+`mapping_conflict`, and the report lists it under **Mapping conflicts for review**. A finding
+that names the requirement's ASVS id still applies in full.
+
 The stored status is decided in this order; the first rule that applies wins:
 
 1. **`fail`** - a `confirmed` finding maps to the requirement, or the model said `fail` and at
@@ -233,7 +240,8 @@ The stored status is decided in this order; the first rule that applies wins:
 3. **`not_applicable`** - the applicability stage judged the section not applicable with at
    least one verified `search` item, or the model said `not_applicable` with a rationale and
    verified evidence. A requirement that an unresolved finding maps to is never
-   `not_applicable`; it falls through to `not_tested`.
+   `not_applicable`; it falls through to `not_tested`. Findings mapped only by CWE in a
+   not-applicable section are recorded as mapping conflicts instead (see above).
 4. **`not_tested`, reason `not_assessed`** - the section was not assessed (job limit,
    requirements stage disabled, or its job failed).
 5. **`pass`** - the model said `pass`, its verification method is `static` or `tool`, at least
@@ -248,18 +256,26 @@ The stored status is decided in this order; the first rule that applies wins:
 
 A model's statement on its own never produces `pass` or `not_applicable`. Every requirement
 also carries `needsRuntime` and `needsHuman` flags, the sources of the `needsHuman` flag,
-the model's own status, the mapped finding ids, the verified evidence and `decidedBy`
-(`deterministic`, `model` or `model+verified-evidence`).
+the model's own status, the mapped finding ids, any `mappingConflicts`, the verified evidence
+and `decidedBy` (`deterministic`, `model` or `model+verified-evidence`).
 
 ## Surface coverage
 
 The `surface` stage classifies every first-party file as source, configuration, manifest,
 infrastructure, CI, documentation, test or asset. A file is **covered** when any member-scan
-step result, finding, tool finding, or validation or requirement evidence mentions its path. The report lists
+step result, finding, tool finding, or validation or requirement evidence mentions its path,
+including `path:line` citations, names with a leading dot such as `.dockerignore`, and
+conventional names without an extension such as `Dockerfile` or `Makefile`. A bare file name
+counts only when no other file has the same name. The report lists
 uncovered source, configuration, manifest and infrastructure files, so you can see which
 parts of the code base nothing looked at. It also counts the analysis units each member scan
 recorded, by origin (`inventory` or `completeness_check`), when the scan's workflow records
 them.
+
+The stage also computes a SHA-256 digest over the path, size and content of every file in the
+evidence copy (up to 512 MiB). Local repositories are scanned as snapshots without a commit,
+so the report identifies them by this digest, for example "local snapshot (content SHA-256
+3f2a…)". Scans of a Git repository carry their commit.
 
 ## The assurance statement
 
@@ -276,6 +292,17 @@ Otherwise it states: "Comprehensive assurance is NOT established for OWASP ASVS 
 N on revision R." and lists every reason, such as the number of `not_tested` requirements
 per reason. Even when established, the statement is limited to static analysis of that
 revision.
+
+Full coverage is not conformance. An **outcome** line follows the statement in every report:
+
+| Case | Outcome |
+| --- | --- |
+| Any applicable requirement fails | "F applicable requirement(s) fail with verified evidence, so the application does not meet OWASP ASVS 5.0.0 level N." |
+| Coverage complete and nothing fails | The application meets the assessed requirements, within the limits of static analysis. |
+| Nothing fails, coverage incomplete | Conformance is not shown. |
+
+The JSON report carries the same information in `assurance.failing_requirements`,
+`assurance.meets_level` and `assurance.outcome`.
 
 ## Engine settings
 

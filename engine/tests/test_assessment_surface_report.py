@@ -10,6 +10,7 @@ from open_kritt_engine.assessments.report import (
     md_cell,
     not_tested_counts,
     render_markdown,
+    report_revision,
     status_counts,
 )
 from open_kritt_engine.assessments.surface import (
@@ -19,6 +20,7 @@ from open_kritt_engine.assessments.surface import (
     inventory_statistics,
     iter_strings,
     mentioned_paths,
+    workspace_digest,
 )
 
 CATALOG = load_catalog()
@@ -84,7 +86,23 @@ def test_mentioned_paths_strips_runner_prefixes_and_line_suffixes():
 def test_covered_files_match_full_paths_suffixes_and_unique_basenames():
     files = ["src/app.py", "src/util/helpers.py", "a/config.yaml", "b/config.yaml", "pkg/Makefile", "web/main.js"]
     mentions = {"src/app.py", "util/helpers.py", "config.yaml", "Makefile", "main.js"}
-    assert covered_files(files, mentions) == {"src/app.py", "src/util/helpers.py", "web/main.js"}
+    assert covered_files(files, mentions) == {"src/app.py", "src/util/helpers.py", "web/main.js", "pkg/Makefile"}
+    assert "a/config.yaml" not in covered_files(files, mentions)
+
+
+def test_files_cited_by_findings_without_an_extension_or_with_a_leading_dot_are_covered():
+    mentions = mentioned_paths(
+        [
+            "The image runs as root (Dockerfile:12).",
+            "Secrets are not excluded by .dockerignore.",
+            "See deploy/.env.example, then the Makefile.",
+            "profile data",
+        ]
+    )
+    assert {"Dockerfile", ".dockerignore", "deploy/.env.example", "Makefile"} <= mentions
+    assert "dockerignore" not in mentions
+    files = ["Dockerfile", ".dockerignore", "deploy/.env.example", "Makefile", "docs/profile"]
+    assert covered_files(files, mentions) == {"Dockerfile", ".dockerignore", "deploy/.env.example", "Makefile"}
 
 
 def test_inventory_statistics_count_units_by_depth_one_origin():
@@ -152,6 +170,31 @@ def test_build_surface_reports_coverage_and_uncovered_files(workspace):
     assert surface["inventory"] == [{"scan_id": 1}]
 
 
+def test_workspace_digest_identifies_the_snapshot_content(workspace):
+    first = workspace_digest(EvidenceRoot(workspace))
+    assert first["complete"] is True and first["files"] >= 5 and len(first["sha256"]) == 64
+    assert workspace_digest(EvidenceRoot(workspace)) == first
+    (workspace / "src" / "app.py").write_text("print(3)\n", encoding="utf-8")
+    assert workspace_digest(EvidenceRoot(workspace))["sha256"] != first["sha256"]
+    partial = workspace_digest(EvidenceRoot(workspace), max_bytes=12)
+    assert partial["complete"] is False and partial["bytes"] <= 12
+
+
+def test_surface_carries_the_snapshot_digest(workspace):
+    surface = build_surface(evidence_root=EvidenceRoot(workspace), corpus=[], inventory=[])
+    assert surface["snapshot"] == workspace_digest(EvidenceRoot(workspace))
+
+
+def test_report_revision_prefers_the_commit_then_the_snapshot_digest():
+    snapshot = {"surface": None, "snapshot": {"sha256": "ab" * 32, "complete": True}}
+    assert report_revision("abc123", snapshot) == "abc123"
+    assert report_revision("LOCAL_SNAPSHOT", snapshot) == "local snapshot (content SHA-256 abababababababab)"
+    partial = {"snapshot": {"sha256": "cd" * 32, "complete": False}}
+    assert report_revision(None, partial).endswith("cdcdcdcdcdcdcdcd, partial)")
+    assert report_revision("LOCAL_SNAPSHOT", None) == "LOCAL_SNAPSHOT"
+    assert report_revision(None, {"available": False}) == "HEAD"
+
+
 def test_build_surface_without_evidence_root():
     surface = build_surface(evidence_root=EvidenceRoot(None), corpus=[], inventory=[])
     assert surface == {"available": False, "reason": "evidence workspace is not available", "inventory": []}
@@ -184,6 +227,34 @@ def test_assurance_is_established_only_when_everything_is_decided_with_verified_
     assert statement["reasons"] == []
     assert statement["statement"].startswith("All 2 applicable OWASP ASVS 5.0.0 level 1 requirements")
     assert "abc123" in statement["statement"]
+    assert statement["meets_level"] is False and statement["failing_requirements"] == 1
+    assert statement["outcome"] == (
+        "1 applicable requirement(s) fail with verified evidence, so the application does not meet OWASP ASVS "
+        "5.0.0 level 1."
+    )
+
+
+def test_outcome_says_whether_the_level_is_met():
+    passing = assurance_statement(
+        [row("V1.1.1", "pass"), row("V1.2.1", "not_applicable")], level=1, evidence_available=True, revision="r"
+    )
+    assert passing["meets_level"] is True
+    assert passing["outcome"].startswith("No applicable requirement fails; within the limits of static analysis")
+    undecided = assurance_statement(
+        [row("V1.1.1", "pass"), row("V1.1.2", "not_tested", reason="needs_human")],
+        level=1,
+        evidence_available=True,
+        revision="r",
+    )
+    assert undecided["meets_level"] is False
+    assert "conformance with OWASP ASVS 5.0.0 level 1 is not shown" in undecided["outcome"]
+    failing = assurance_statement(
+        [row("V1.1.1", "fail"), row("V1.1.2", "not_tested", reason="needs_human")],
+        level=1,
+        evidence_available=True,
+        revision="r",
+    )
+    assert failing["established"] is False and failing["failing_requirements"] == 1
 
 
 @pytest.mark.parametrize(
@@ -341,6 +412,7 @@ def test_build_report_and_markdown_include_assurance_findings_and_attribution():
     assert "Quarterly &lt;review&gt;" in markdown
     assert "Finding 1 \\| pipe" in markdown
     assert "### Merged duplicates" in markdown
+    assert "Outcome: 1 applicable requirement(s) fail with verified evidence" in markdown
     assert "| #1 Finding 1 \\| pipe | Finding 2 \\| pipe | CWE-89 | Second look | src/app.py:5 |" in markdown
     assert "because \\| &lt;b&gt;" in markdown
     assert "CC BY-SA 4.0" in markdown

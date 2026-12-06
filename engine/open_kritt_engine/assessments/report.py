@@ -4,7 +4,12 @@ The assurance statement may say that the assessed requirements are fully
 covered only when every applicable requirement at the selected level is
 ``pass`` or ``fail`` with verified evidence and none is ``not_tested``.
 Otherwise it says that comprehensive assurance is NOT established and lists
-why. It never claims more than the consolidated statuses support.
+why. Separately, the outcome says how many applicable requirements fail: the
+application meets the level only when coverage is complete and none fails. It
+never claims more than the consolidated statuses support.
+
+The revision is the scanned commit. Local snapshots carry no commit, so the
+report identifies them by the content digest the surface stage computed.
 """
 
 from __future__ import annotations
@@ -12,6 +17,7 @@ from __future__ import annotations
 from collections import Counter
 from typing import Any
 
+from ..repository import LOCAL_SNAPSHOT_REVISION
 from .catalog import AsvsCatalog
 from .evidence import verified_count
 from .normalize import bounded_text
@@ -132,6 +138,23 @@ def assurance_statement(
         reasons.append("every requirement was judged not applicable; nothing was verified")
     established = not reasons
     scope = f"OWASP ASVS 5.0.0 level {level}"
+    failing = sum(1 for row in applicable if row.get("status") == "fail")
+    meets_level = established and failing == 0
+    if failing:
+        outcome = (
+            f"{failing} applicable requirement(s) fail with verified evidence, so the application does not meet "
+            f"{scope}."
+        )
+    elif meets_level:
+        outcome = (
+            f"No applicable requirement fails; within the limits of static analysis, the application meets the "
+            f"assessed {scope} requirements."
+        )
+    else:
+        outcome = (
+            f"No applicable requirement fails, but not every applicable requirement was decided, so conformance "
+            f"with {scope} is not shown."
+        )
     if established:
         statement = (
             f"All {len(applicable)} applicable {scope} requirements were decided as pass or fail with verified "
@@ -141,7 +164,28 @@ def assurance_statement(
         )
     else:
         statement = f"Comprehensive assurance is NOT established for {scope} on revision {revision}."
-    return {"established": established, "statement": statement, "reasons": reasons, "scope": scope}
+    return {
+        "established": established,
+        "statement": statement,
+        "reasons": reasons,
+        "scope": scope,
+        "failing_requirements": failing,
+        "meets_level": meets_level,
+        "outcome": outcome,
+    }
+
+
+def report_revision(commit_sha: Any, surface: dict[str, Any] | None) -> str:
+    """The scanned commit, or the content digest of a local snapshot when no commit is known."""
+
+    commit = str(commit_sha or "").strip()
+    if commit and commit != LOCAL_SNAPSHOT_REVISION:
+        return commit
+    snapshot = (surface or {}).get("snapshot") if isinstance(surface, dict) else None
+    if isinstance(snapshot, dict) and snapshot.get("sha256"):
+        partial = "" if snapshot.get("complete") else ", partial"
+        return f"local snapshot (content SHA-256 {str(snapshot['sha256'])[:16]}{partial})"
+    return commit or "HEAD"
 
 
 def _finding_location(finding: dict[str, Any]) -> str:
@@ -272,7 +316,7 @@ def build_report(
     generated_at: str,
 ) -> dict[str, Any]:
     level = int(assessment.get("asvs_level") or 2)
-    revision = str(assessment.get("commit_sha") or "HEAD")
+    revision = report_revision(assessment.get("commit_sha"), surface)
     requirement_text = {requirement.id: requirement for requirement in catalog.requirements(level)}
     requirement_rows = []
     for row in requirements:
@@ -297,7 +341,12 @@ def build_report(
             "created_at": str(assessment.get("created_at") or "") or None,
             "started_at": str(assessment.get("started_at") or "") or None,
         },
-        "target": {"repo_full": assessment.get("repo_full"), "commit_sha": assessment.get("commit_sha")},
+        "target": {
+            "repo_full": assessment.get("repo_full"),
+            "commit_sha": assessment.get("commit_sha"),
+            "revision": revision,
+            "snapshot": (surface or {}).get("snapshot") if isinstance(surface, dict) else None,
+        },
         "standard": {**catalog.attribution, "level": level},
         "model_selection": {
             "model_provider": assessment.get("model_provider"),
@@ -328,6 +377,7 @@ def build_report(
         ),
         "requirement_counts": {
             "total": len(requirement_rows),
+            "mapping_conflicts": sum(1 for row in requirement_rows if row.get("mapping_conflicts")),
             **status_counts(requirement_rows),
             "not_tested_by_reason": not_tested_counts(requirement_rows),
             "needs_runtime": sum(1 for row in requirement_rows if row.get("needs_runtime")),
@@ -394,7 +444,8 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines: list[str] = [
         f"# Security assessment: {md_cell(assessment.get('name'), 200)}",
         "",
-        f"- Target: `{md_cell(target.get('repo_full'), 200)}` at `{md_cell(target.get('commit_sha'), 80)}`",
+        f"- Target: `{md_cell(target.get('repo_full'), 200)}` at "
+        f"`{md_cell(target.get('revision') or target.get('commit_sha'), 120)}`",
         f"- Standard: OWASP ASVS {standard.get('version')} level {standard.get('level')}",
         f"- Model: {md_cell(selection.get('model_provider'))} / {md_cell(selection.get('model'))} via "
         f"{md_cell(selection.get('harness'))} (effort {md_cell(selection.get('thinking_effort'))})",
@@ -405,6 +456,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"**{assurance['statement']}**",
         "",
     ]
+    if assurance.get("outcome"):
+        lines.extend([f"Outcome: {assurance['outcome']}", ""])
     if assurance["reasons"]:
         lines.append("Reasons:")
         lines.append("")
@@ -489,6 +542,33 @@ def render_markdown(report: dict[str, Any]) -> str:
             ],
         )
     )
+    conflicts = [row for row in requirements if row.get("mapping_conflicts")]
+    if conflicts:
+        lines.extend(
+            [
+                f"### Mapping conflicts for review ({len(conflicts)})",
+                "",
+                "Findings that reach these requirements only through their CWE, in sections judged not applicable. "
+                "The section decision stands; check whether the finding belongs to the requirement.",
+                "",
+            ]
+        )
+        lines.extend(
+            _table(
+                ["Requirement", "Status", "Findings (verdict, CWE)"],
+                [
+                    [
+                        row["requirement_id"],
+                        row.get("status"),
+                        "; ".join(
+                            f"#{item.get('finding_id')} ({item.get('verdict')}, {item.get('cwe')})"
+                            for item in row["mapping_conflicts"]
+                        ),
+                    ]
+                    for row in conflicts
+                ],
+            )
+        )
     lines.extend(["## Not tested", ""])
     for reason in NOT_TESTED_REASONS:
         rows = [row for row in requirements if row.get("status") == "not_tested" and row.get("reason") == reason]

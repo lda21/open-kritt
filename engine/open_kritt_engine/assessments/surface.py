@@ -4,7 +4,8 @@ Every first-party workspace file is classified (source, configuration,
 manifest, infrastructure, ci, documentation, test, asset). A file counts as
 covered when its path is mentioned by any member-scan step result (inventory
 units, flows, any string value), member finding, validation evidence,
-requirement evidence or tool finding. The result shows which parts of the
+requirement evidence or tool finding. Mentions keep a leading dot (``.env``)
+and include conventional extension-less names such as ``Dockerfile``. The result shows which parts of the
 code base the member scans and the assessment never looked at.
 
 Per member scan the inventory statistics count analysis units by origin. The
@@ -15,6 +16,7 @@ with ``unit_origin`` ``inventory`` or ``completeness_check``.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import posixpath
 import re
@@ -148,6 +150,9 @@ _ASSET_EXTENSIONS = frozenset(
     }
 )  # fmt: skip
 _TOKEN_RE = re.compile(r"[\w@+~\-./\\]+")
+# Conventional file names without an extension (Dockerfile, Makefile, Jenkinsfile, Procfile, ...).
+# Capitalized, so prose words such as "profile" do not count.
+_EXTENSIONLESS_NAME_RE = re.compile(r"^(?:[A-Z][a-z]*file|makefile|justfile)$")
 
 
 def classify_path(path: str) -> str:
@@ -225,12 +230,11 @@ def mentioned_paths(strings: Iterable[str]) -> set[str]:
         count += 1
         if count > MAX_CORPUS_STRINGS:
             break
-        if "." not in text and "/" not in text:
-            continue
         for token in _TOKEN_RE.findall(text):
-            if "." not in token and "/" not in token:
+            if "." not in token and "/" not in token and not _EXTENSIONLESS_NAME_RE.match(token):
                 continue
-            path = display_relative_path(token.strip(".,;"))
+            # Trailing punctuation only: a leading dot belongs to names such as ``.env``.
+            path = display_relative_path(token.rstrip(".,;"))
             if path and path not in (".", ".."):
                 out.add(path)
     return out
@@ -253,7 +257,7 @@ def covered_files(files: list[str], mentions: set[str]) -> set[str]:
             covered.add(path)
             continue
         name = segments[-1]
-        if basename_counts[name] == 1 and name in mentions and "." in name:
+        if basename_counts[name] == 1 and name in mentions and ("." in name or _EXTENSIONLESS_NAME_RE.match(name)):
             covered.add(path)
     return covered
 
@@ -300,6 +304,46 @@ def inventory_statistics(scan_id: int, step_answers: Iterable[Any]) -> dict[str,
     }
 
 
+MAX_DIGEST_BYTES = 512 * 1024 * 1024
+
+
+def workspace_digest(evidence_root: EvidenceRoot, *, max_bytes: int = MAX_DIGEST_BYTES) -> dict[str, Any]:
+    """SHA-256 over every listed workspace file (path, size and content), to identify a snapshot.
+
+    Files are read without following symlinks. ``complete`` is false when the
+    byte budget ran out or a file could not be read; the digest then covers the
+    files read so far.
+    """
+
+    root = evidence_root.root or ""
+    digest = hashlib.sha256()
+    total = 0
+    files = 0
+    complete = True
+    for path in evidence_root.files():
+        try:
+            descriptor = os.open(os.path.join(root, path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except OSError:
+            complete = False
+            continue
+        content = hashlib.sha256()
+        size = 0
+        with os.fdopen(descriptor, "rb") as handle:
+            while chunk := handle.read(1024 * 1024):
+                size += len(chunk)
+                if total + size > max_bytes:
+                    complete = False
+                    break
+                content.update(chunk)
+        if not complete and total + size > max_bytes:
+            break
+        total += size
+        files += 1
+        digest.update(path.encode("utf-8", errors="surrogateescape") + b"\0")
+        digest.update(str(size).encode() + b"\0" + content.digest())
+    return {"algorithm": "sha256", "sha256": digest.hexdigest(), "files": files, "bytes": total, "complete": complete}
+
+
 def build_surface(
     *,
     evidence_root: EvidenceRoot,
@@ -342,4 +386,5 @@ def build_surface(
         "uncovered_counts": {category: uncovered_counts.get(category, 0) for category in UNCOVERED_REPORT_CATEGORIES},
         "uncovered_truncated": any(uncovered_counts[category] > max_uncovered for category in uncovered_counts),
         "inventory": inventory,
+        "snapshot": workspace_digest(evidence_root),
     }

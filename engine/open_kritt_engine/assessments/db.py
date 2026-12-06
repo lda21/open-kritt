@@ -466,6 +466,7 @@ class PostgresAssessmentStore:
                         {
                             "needs_human_sources": row.get("needs_human_sources") or [],
                             "model_status": row.get("model_status"),
+                            "mapping_conflicts": row.get("mapping_conflicts") or [],
                         }
                     ),
                 ),
@@ -490,6 +491,7 @@ class PostgresAssessmentStore:
                     "finding_ids": [int(value) for value in row.get("finding_ids") or []],
                     "needs_human_sources": details.get("needs_human_sources") or [],
                     "model_status": details.get("model_status"),
+                    "mapping_conflicts": details.get("mapping_conflicts") or [],
                 }
             )
         return out
