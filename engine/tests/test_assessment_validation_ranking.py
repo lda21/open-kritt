@@ -19,11 +19,15 @@ from open_kritt_engine.assessments.ranking import (
 )
 from open_kritt_engine.assessments.schemas import AssessmentOutputError, schema_errors
 from open_kritt_engine.assessments.validation import (
+    build_group_validation_prompt,
     build_validation_prompt,
+    check_group_validation_output,
     check_validation_output,
+    component_group_key,
     is_secret_finding,
     operator_context_text,
     validation_claim,
+    validation_group_schema,
     validation_schema,
 )
 
@@ -324,6 +328,89 @@ def test_validation_prompt_includes_operator_context_and_the_security_impact_tes
 def test_operator_context_is_bounded():
     text = operator_context_text("x" * 50_000)
     assert len(text) < 21_000
+
+
+def advisory(identifier, name="example-parser", path="package.json"):
+    value = record(identifier, finding_class="vulnerable_component", cwe="CWE-1395", source_kind="tool_finding")
+    value["finding"] = {
+        **value["finding"],
+        "title": f"Vulnerable dependency {name}: GHSA-{identifier}",
+        "file_path": path,
+        "finding_class": "vulnerable_component",
+        "original": {"component": name, "version": "<2.0.0", "ecosystem": "npm"},
+    }
+    return value
+
+
+def group_answer(*ids, **overrides):
+    fields = {key: value for key, value in component_payload(verdict="confirmed").items() if key != HELPER}
+    fields.update(overrides)
+    return {HELPER: True, "results": [{"id": identifier, **fields} for identifier in ids]}
+
+
+def check_group(value, records, *, root, final=False):
+    return check_group_validation_output(
+        value,
+        records=records,
+        catalog=CATALOG,
+        known_cwe_ids=KNOWN,
+        evidence_root=root,
+        final_attempt=final,
+        verify=fake_verify,
+    )
+
+
+def test_component_group_key_covers_tool_advisories_only():
+    assert component_group_key(advisory(1)) == ("npm", "example-parser", "package.json")
+    assert component_group_key(advisory(2, path="web/package.json"))[2] == "web/package.json"
+    assert component_group_key(component_record()) is None
+    assert component_group_key(record(source_kind="tool_finding")) is None
+
+
+def test_group_answer_matches_schema_and_returns_one_result_per_claim(root):
+    answer = group_answer(1, 2)
+    assert schema_errors(answer, validation_group_schema()) == []
+    results = check_group(answer, [advisory(1), advisory(2)], root=root)
+    assert sorted(results) == [1, 2]
+    assert {result["verdict"] for result in results.values()} == {"confirmed"}
+
+
+def test_group_answer_with_missing_unknown_or_repeated_ids_is_feedback(root):
+    records = [advisory(1), advisory(2)]
+    with pytest.raises(AssessmentOutputError) as raised:
+        check_group(group_answer(1, 1, 9), records, root=root)
+    errors = " ".join(raised.value.errors)
+    assert "id 9, which is not one of the claims" in errors
+    assert "id 1 has more than one result" in errors
+    assert "results are missing for ids [2]" in errors
+
+
+def test_group_answer_keeps_complete_results_after_the_last_attempt(root):
+    results = check_group(group_answer(1), [advisory(1), advisory(2)], root=root, final=True)
+    assert sorted(results) == [1]
+    with pytest.raises(AssessmentOutputError):
+        check_group(group_answer(9), [advisory(1)], root=root, final=True)
+
+
+def test_group_item_checks_are_prefixed_with_the_finding_id(root):
+    answer = group_answer(1, 2)
+    answer["results"][1].update(verdict="false_positive", component_affected="yes")
+    with pytest.raises(AssessmentOutputError) as raised:
+        check_group(answer, [advisory(1), advisory(2)], root=root)
+    assert raised.value.errors[0].startswith("id 2: verdict false_positive contradicts component_affected yes")
+    results = check_group(answer, [advisory(1), advisory(2)], root=root, final=True)
+    assert results[2]["verdict"] == "confirmed" and results[2]["model_verdict"] == "false_positive"
+
+
+def test_group_prompt_lists_each_claim_with_its_id():
+    prompt = build_group_validation_prompt(
+        target_context="t", records=[advisory(1), advisory(2)], catalog=CATALOG, asvs_level=2
+    )
+    claims = json.loads(prompt.split("Claims JSON:", 1)[1].strip().split("\n", 1)[0])
+    assert [claim["id"] for claim in claims] == [1, 2]
+    assert "exactly one entry in `results` per claim" in prompt
+    assert "`component_affected`" in prompt
+    assert "Claim JSON:" not in prompt
 
 
 # ---------------------------------------------------------------------------

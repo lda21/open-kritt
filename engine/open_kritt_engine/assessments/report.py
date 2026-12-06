@@ -171,6 +171,29 @@ def _provenance(record: dict[str, Any], members: list[dict[str, Any]], tool_name
     }
 
 
+def _merged_findings(members: list[dict[str, Any]], tool_names: dict[int, str]) -> list[dict[str, Any]]:
+    """Members merged into a canonical finding, so a reader can see every issue the cluster names."""
+
+    out = []
+    for member in sorted(members, key=lambda item: int(item["id"])):
+        finding = member.get("finding") if isinstance(member.get("finding"), dict) else {}
+        if member.get("source_kind") == "tool_finding":
+            tool_run_id = member.get("source_tool_run_id")
+            source = tool_names.get(int(tool_run_id), "tool") if tool_run_id is not None else "tool"
+        else:
+            source = member.get("source_workflow_name") or "scan"
+        out.append(
+            {
+                "id": int(member["id"]),
+                "title": finding.get("title"),
+                "cwe": member.get("cwe"),
+                "location": _finding_location(finding),
+                "source": source,
+            }
+        )
+    return out
+
+
 def canonical_findings_section(findings: list[dict[str, Any]], tool_runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     tool_names = {
         int(run["id"]): f"{run.get('tool_name') or 'tool'} {run.get('tool_version') or ''}".strip() for run in tool_runs
@@ -204,6 +227,7 @@ def canonical_findings_section(findings: list[dict[str, Any]], tool_runs: list[d
                 "evidence_locations": list(finding.get("evidence_locations") or [])[:10],
                 "dedupe_method": record.get("dedupe_method"),
                 "provenance": _provenance(record, members_by_canonical.get(int(record["id"]), []), tool_names),
+                "merged_findings": _merged_findings(members_by_canonical.get(int(record["id"]), []), tool_names),
                 "severity_reasoning": severity.get("reasoning"),
                 "recommendation": finding.get("recommendation"),
             }
@@ -505,6 +529,32 @@ def render_markdown(report: dict[str, Any]) -> str:
             ],
         )
     )
+    merged = [item for item in findings["items"] if item.get("merged_findings")]
+    if merged:
+        lines.extend(
+            [
+                "### Merged duplicates",
+                "",
+                "Findings merged into a canonical finding. Check them when a cluster may hold more than one issue.",
+                "",
+            ]
+        )
+        lines.extend(
+            _table(
+                ["Canonical", "Merged finding", "CWE", "Found by", "Location"],
+                [
+                    [
+                        f"#{item['id']} {item.get('title') or ''}",
+                        member.get("title"),
+                        member.get("cwe"),
+                        member.get("source"),
+                        member.get("location"),
+                    ]
+                    for item in merged
+                    for member in item["merged_findings"]
+                ],
+            )
+        )
 
     lines.extend(["## Deterministic tool runs", ""])
     lines.extend(
