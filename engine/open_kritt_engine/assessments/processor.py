@@ -270,21 +270,6 @@ def assessment_rate_limit_delay(deferrals: int, retry_after_seconds: float | Non
     return max(MIN_RATE_LIMIT_DELAY_SECONDS, delay)
 
 
-def assessment_rate_limit_delay(deferrals: int, retry_after_seconds: float | None, limit_kind: str) -> float:
-    """Backoff before a rate-limited assessment job is retried.
-
-    The same exponential schedule as rate-limited scans: from one minute,
-    doubling with each deferral of the job, up to 10 minutes for rate limits or
-    30 minutes for quota and subagent limits. A provider ``retry-after`` within
-    that maximum is honoured; a longer quota window is probed every 30 minutes,
-    because a window can be reset before its advertised deadline.
-    """
-
-    maximum = QUOTA_RETRY_MAX_SECONDS if limit_kind in QUOTA_RATE_LIMIT_FAILURES else RATE_LIMIT_RETRY_MAX_SECONDS
-    delay = rate_limit_retry_delay(max(1, int(deferrals)), float(retry_after_seconds or 0.0), maximum_seconds=maximum)
-    return max(MIN_RATE_LIMIT_DELAY_SECONDS, delay)
-
-
 def primary_member_scan(scans: list[dict[str, Any]]) -> dict[str, Any]:
     """The member scan whose workspace is used: most dependencies, then the lowest id."""
 
