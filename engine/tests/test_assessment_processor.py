@@ -16,6 +16,7 @@ from open_kritt_engine.assessments.processor import (
     _JobRateLimited,
     assessment_configuration,
     assessment_rate_limit_delay,
+    assessment_selection,
     primary_member_scan,
     stage_reserve,
     validation_job_row,
@@ -603,6 +604,44 @@ def test_rate_limit_gives_up_after_the_deferral_cap(repo, tmp_path):
     processor._defer_job(dict(job), throttled)
     assert job["status"] == "failed"
     assert "giving up" in job["error"]
+
+
+def test_codex_assessment_runs_under_its_access_program(repo, tmp_path):
+    store = make_store(configuration={"codex_access_program": "daybreak_blue"})
+    store.assessments[1].update(model="gpt-6-sol", model_provider="codex", harness="codex")
+    processor, _ = make_processor(store, repo, tmp_path)
+    selections = []
+    harness = default_harness()
+
+    def harness_for(selection):
+        selections.append(selection)
+        return harness
+
+    steps = 0
+    while processor.process_once({"id": 1}, harness_for):
+        steps += 1
+        assert steps < 500
+    assert store.assessments[1]["status"] == "completed"
+    assert selections and {selection.access_program for selection in selections} == {"daybreak_blue"}
+
+    other = {**store.assessments[1], "model_provider": "claude", "harness": "claude-code"}
+    assert assessment_selection(other).access_program is None
+    standard = {**store.assessments[1], "configuration": {}}
+    assert assessment_selection(standard).access_program is None
+    unknown = {**store.assessments[1], "configuration": {"codex_access_program": "something_else"}}
+    assert assessment_selection(unknown).access_program == "something_else", "unknown values fail closed"
+
+
+@pytest.mark.parametrize("code", ["access_program_unavailable", "access_program_unverified"])
+def test_access_program_failure_fails_the_assessment(repo, tmp_path, code):
+    store = make_store()
+    processor, _ = make_processor(store, repo, tmp_path)
+    harness = default_harness()
+    harness.responders["dedupe"] = lambda **_: HarnessError("program", code=code)
+    run_until_idle(processor, store, harness)
+    assert store.assessments[1]["status"] == "failed"
+    assert code in store.assessments[1]["error"]
+    assert len([call for call in harness.calls if call["stage"] == "dedupe"]) == 1
 
 
 def test_missing_member_scan_fails_closed(repo, tmp_path):

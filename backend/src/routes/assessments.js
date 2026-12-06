@@ -7,6 +7,7 @@
 import express, { Router } from 'express';
 
 import { prisma } from '../db.js';
+import { assertCodexAccessProgramAvailable } from '../lib/codexAccessProgram.js';
 import { assertModelSelectionAvailable } from '../lib/modelSelection.js';
 import { parseJobAuditQuery, serializeJobAuditEvent } from '../lib/jobAudit.js';
 import { ValidationError } from '../lib/validation.js';
@@ -155,9 +156,16 @@ export async function createAssessment(tx, input, { assertAvailable = assertMode
       throw new ValidationError([{ field: 'severityRankerId', message: 'Severity ranker does not exist.' }]);
     }
   }
-  await assertAvailable(input.selection, {
-    getCatalog: (provider) => tx.modelCatalog.findUnique({ where: { provider } }),
-  });
+  const getCatalog = (provider) => tx.modelCatalog.findUnique({ where: { provider } });
+  await assertAvailable(input.selection, { getCatalog });
+  // Same check as scans: the program must be listed for this Codex model on every connected login.
+  await assertCodexAccessProgramAvailable(
+    input.codexAccessProgram ?? null,
+    [{ field: '', selection: input.selection }],
+    {
+      getCatalog,
+    }
+  );
   return tx.securityAssessment.create({
     data: {
       name: input.name,

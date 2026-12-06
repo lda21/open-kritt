@@ -111,7 +111,8 @@ quota backoff covers a weekly subscription window. Capacity throttles (`provider
 
 Failures that no other job could avoid fail the whole assessment: missing or changed member
 scans, provider authentication, configuration, quota, model access or model availability
-errors, and errors in a deterministic stage. A model job that fails for another reason is
+errors, a [Codex access program](#codex-access-programs) that is unavailable or not
+confirmed, and errors in a deterministic stage. A model job that fails for another reason is
 marked `failed`; what it would have decided is treated as not assessed.
 
 A provider cyber-safety block, once its retries are used, stops the assessment as it stops
@@ -128,6 +129,18 @@ jobs are never rerun. Stopping and resuming, quota waits and retries after a fai
 continue from the stored jobs, and the job limit counts every model job created, so a resumed
 assessment does not plan more work than the limit allows. A new assessment over the same
 scans does not reuse another assessment's jobs.
+
+### Codex access programs
+
+A Codex assessment can request an OpenAI cyber access program such as Daybreak Blue with
+`codexAccessProgram`, under the same rules as a scan: the stored Codex model catalog must
+list the program for the assessment's model on every connected login, and only the Codex
+provider and harness accept one. Every model job then runs with that program, the engine
+re-checks the catalog before each job, and a job whose Codex session does not confirm the
+program is discarded and fails the assessment. The engine switch
+`ENGINE_CODEX_ACCESS_PROGRAMS=false` turns the feature off for assessments as well as scans.
+Use the same program for the member scans and the assessment, so findings are produced and
+reviewed under the same access level.
 
 Every model attempt is recorded in the [job audit trail](/scan-results/job-audit-logs) with
 the assessment id.

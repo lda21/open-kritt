@@ -42,7 +42,7 @@ from ..harnesses import (
 )
 from ..job_audit import JobAuditTrail
 from ..model_output_artifacts import record_model_error_output
-from ..models import ModelSelection
+from ..models import ModelSelection, with_access_program
 from ..prompting import append_schema_prompt
 from ..runtime_config import runtime_int
 from ..schema import OutputValidationError
@@ -154,6 +154,8 @@ MAX_ERROR_CHARS = 2000
 # Harness failures that no other job of this assessment could avoid: fail the assessment.
 SYSTEMIC_HARNESS_FAILURES = frozenset(
     {
+        "access_program_unavailable",
+        "access_program_unverified",
         "auth_failed",
         "configuration_error",
         "invalid_output_schema",
@@ -237,12 +239,35 @@ def assessment_configuration(assessment: dict[str, Any]) -> dict[str, Any]:
 
 
 def assessment_selection(assessment: dict[str, Any]) -> ModelSelection:
-    return ModelSelection(
+    """The assessment's model, including its Codex access program.
+
+    The program is read from the assessment configuration with the same rules
+    as a scan's, so a Codex assessment runs under the program it was created
+    with and an unknown stored value fails closed in the harness.
+    """
+
+    selection = ModelSelection(
         model=str(assessment.get("model") or ""),
         model_provider=str(assessment.get("model_provider") or ""),
         harness=str(assessment.get("harness") or ""),
         thinking_effort=str(assessment.get("thinking_effort") or ""),
     )
+    return with_access_program(assessment, selection)
+
+
+def assessment_rate_limit_delay(deferrals: int, retry_after_seconds: float | None, limit_kind: str) -> float:
+    """Backoff before a rate-limited assessment job is retried.
+
+    The same exponential schedule as rate-limited scans: from one minute,
+    doubling with each deferral of the job, up to 10 minutes for rate limits or
+    30 minutes for quota and subagent limits. A provider ``retry-after`` within
+    that maximum is honoured; a longer quota window is probed every 30 minutes,
+    because a window can be reset before its advertised deadline.
+    """
+
+    maximum = QUOTA_RETRY_MAX_SECONDS if limit_kind in QUOTA_RATE_LIMIT_FAILURES else RATE_LIMIT_RETRY_MAX_SECONDS
+    delay = rate_limit_retry_delay(max(1, int(deferrals)), float(retry_after_seconds or 0.0), maximum_seconds=maximum)
+    return max(MIN_RATE_LIMIT_DELAY_SECONDS, delay)
 
 
 def assessment_rate_limit_delay(deferrals: int, retry_after_seconds: float | None, limit_kind: str) -> float:
@@ -1347,6 +1372,7 @@ class AssessmentProcessor:
             model_provider=selection.model_provider,
             harness=harness_name,
             thinking_effort=selection.thinking_effort,
+            access_program=selection.access_program,
         )
         prepared = None
         finish_error: BaseException | None = None
