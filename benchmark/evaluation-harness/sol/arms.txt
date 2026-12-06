@@ -1,0 +1,10 @@
+# name workflow-id [sca-config]  (same arms and order as the GLM 5.3 run; EFA baseline is existing Sol scan 6)
+w1-authn-authz 3
+w2-business-logic 4
+w3-config-secrets 5
+w4-dependencies 6 /var/log/okbench/sc/sca-config.json
+w5-cryptography 7
+w6-availability 8
+w7-controls-logging 9
+w8-infrastructure 10
+w9-cross-component 11
