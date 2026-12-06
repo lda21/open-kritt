@@ -42,7 +42,16 @@ The neutral prompt asks the model to:
   own they never make a finding informational;
 - rate secrets and cryptographic weaknesses by what an attacker can actually achieve with them
   in this codebase, after verifying the claimed exploit path;
-- rate vulnerable components by whether the affected functionality is reachable;
+- rate vulnerable components by whether the affected functionality is reachable; a component
+  whose affected functionality is not reached is component hygiene (`low`, or
+  `informational` when the advisory cannot apply in any configuration);
+- calibrate the lower levels: a gap that is exploitable only together with another flaw is
+  `low` unless that flaw exists in the codebase; indirect disclosure (technical details,
+  whether an account exists) is `low` unless it directly enables a higher-impact attack; denial
+  of service is `medium` only when an unauthenticated attacker can make the application
+  unavailable to other users with modest effort;
+- when two levels fit, **choose the lower one** unless the code demonstrates the higher
+  impact, because over-rating pushes the issues that matter down the triage order;
 - put **likely false positives last**, as `informational`, and say so in the reasoning.
 
 ## The scale
@@ -54,13 +63,15 @@ to every finding class:
 | ----- | -------- |
 | Critical | Unauthenticated remote code execution; full compromise of the application's data or host. |
 | High | Authentication or authorization bypass, account takeover, privilege escalation, sensitive data exposed at scale, or a control gap that directly enables one of these. |
-| Medium | Meaningful impact with notable preconditions; important missing controls such as no CSRF defence on state-changing actions or no brute-force protection. |
-| Low | Limited impact or hardening gaps with a concrete but minor consequence, such as missing security headers, verbose errors, or insecure cookie attributes when TLS is otherwise enforced. |
+| Medium | Meaningful impact on other users' data or on integrity or availability, with notable preconditions; important missing controls that by themselves enable such an attack, such as no CSRF defence on actions that change credentials, data or privileges, or no brute-force protection. |
+| Low | Limited impact or hardening gaps with a concrete but minor consequence, such as missing security headers, verbose errors, insecure cookie attributes when TLS is otherwise enforced, CSRF on sign-in or sign-out, indirect disclosure such as whether an account exists, or a defence-in-depth gap that needs another flaw the codebase does not have. |
 | Informational | No demonstrated security impact, including likely false positives. |
 
 Edit it, or write your own neutral ranker, to adapt the definitions to your
 organization. The bundled ranker is opt-in: new scans still preselect the bundled bug bounty
-ranker.
+ranker. The bundled ranker is installed once, by name: an installation that already has it
+keeps its stored text when a release changes the bundled definitions. Edit the stored ranker,
+or delete it so the current text is installed again, to adopt a newer version.
 
 ## Fields
 

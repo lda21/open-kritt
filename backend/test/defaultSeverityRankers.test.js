@@ -64,6 +64,8 @@ test('ships a neutral application security ranker with generic level definitions
   assert.match(ranker.content, /brute-force/);
   assert.match(ranker.content, /security headers/);
   assert.match(ranker.content, /never make a finding Informational/);
+  assert.match(ranker.content, /When two levels fit, choose the lower one/);
+  assert.match(ranker.content, /defence-in-depth gap that needs another flaw/);
   assert.match(ranker.content, /false positives last/i);
   assert.doesNotMatch(ranker.content, /bounty|reward|payout|payable/i);
   const serialized = serializeSeverityRanker({ id: 2n, ...ranker }, { isDefault: true });
