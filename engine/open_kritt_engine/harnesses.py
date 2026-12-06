@@ -1054,8 +1054,38 @@ def _claude_json_schema(schema: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in schema.items() if key != "$schema"}
 
 
-def _looks_like_structured_output(value: Any) -> bool:
-    return isinstance(value, dict) and any(key in value for key in ("results", "clusters", "rankings"))
+LEGACY_STRUCTURED_OUTPUT_KEYS = ("results", "clusters", "rankings")
+
+
+def _schema_answer_keys(schema: dict[str, Any] | None) -> tuple[str, ...]:
+    """Top-level keys the job's schema requires, except the extractor marker."""
+
+    if not isinstance(schema, dict):
+        return ()
+    properties = schema.get("properties")
+    required = schema.get("required")
+    if not isinstance(properties, dict) or not isinstance(required, list):
+        return ()
+    return tuple(
+        key for key in required if isinstance(key, str) and key != EXTRACTOR_HELPER_FIELD and key in properties
+    )
+
+
+def _looks_like_structured_output(value: Any, schema: dict[str, Any] | None = None) -> bool:
+    """Whether a parsed object is the model's answer rather than prose or a wrapper.
+
+    Scan schemas answer under one of the legacy keys. Other schemas, such as the
+    flat assessment answers, are recognized by any top-level key their schema
+    requires. Only the shape is checked here: the caller validates the answer
+    against the full schema, so a partly wrong answer still gets specific retry
+    feedback instead of a generic "no JSON object" error.
+    """
+
+    if not isinstance(value, dict):
+        return False
+    if any(key in value for key in LEGACY_STRUCTURED_OUTPUT_KEYS):
+        return True
+    return any(key in value for key in _schema_answer_keys(schema))
 
 
 def _with_extractor_marker(value: dict[str, Any]) -> dict[str, Any]:
@@ -1123,7 +1153,7 @@ def _most_informative_json_error(current: BaseException | None, candidate: BaseE
     return current
 
 
-def _parse_json_text(text: str) -> dict[str, Any]:
+def _parse_json_text(text: str, schema: dict[str, Any] | None = None) -> dict[str, Any]:
     stripped = text.strip()
     if not stripped:
         raise json.JSONDecodeError("Expecting value", text, 0)
@@ -1142,7 +1172,7 @@ def _parse_json_text(text: str) -> dict[str, Any]:
         except json.JSONDecodeError as exc:
             last_error = _most_informative_json_error(last_error, exc)
             continue
-        if _looks_like_structured_output(parsed):
+        if _looks_like_structured_output(parsed, schema):
             parsed_structured.append(parsed)
     for parsed in parsed_structured:
         if parsed.get(EXTRACTOR_HELPER_FIELD) is True:
@@ -1157,45 +1187,45 @@ def _parse_json_text(text: str) -> dict[str, Any]:
     raise HarnessError("harness did not return the required JSON object")
 
 
-def _extract_json(value: Any) -> dict[str, Any]:
-    if _looks_like_structured_output(value):
+def _extract_json(value: Any, schema: dict[str, Any] | None = None) -> dict[str, Any]:
+    if _looks_like_structured_output(value, schema):
         return _with_extractor_marker(value)
     if isinstance(value, str):
-        return _parse_json_text(value)
+        return _parse_json_text(value, schema)
     if isinstance(value, dict):
         structured_output = value.get("structured_output")
         if isinstance(structured_output, dict):
             return _with_extractor_marker(structured_output)
         for key in ("output", "data"):
             nested = value.get(key)
-            if _looks_like_structured_output(nested):
+            if _looks_like_structured_output(nested, schema):
                 return _with_extractor_marker(nested)
         result = value.get("result")
         if isinstance(result, dict):
-            if _looks_like_structured_output(result.get("structured_output")):
+            if _looks_like_structured_output(result.get("structured_output"), schema):
                 return _with_extractor_marker(result["structured_output"])
             content = result.get("content")
             if isinstance(content, list):
                 text = "".join(part.get("text", "") for part in content if isinstance(part, dict))
                 if text:
-                    return _parse_json_text(text)
+                    return _parse_json_text(text, schema)
         if isinstance(result, str):
-            return _parse_json_text(result)
+            return _parse_json_text(result, schema)
     raise HarnessError("harness did not return the required JSON object")
 
 
-def _extract_json_from_output_file(path: str) -> dict[str, Any]:
+def _extract_json_from_output_file(path: str, schema: dict[str, Any] | None = None) -> dict[str, Any]:
     text = _read_output_file(path)
     if text is None:
         raise HarnessError("codex did not write the output file")
     try:
-        return _extract_json(json.loads(text))
+        return _extract_json(json.loads(text), schema)
     except json.JSONDecodeError:
-        return _parse_json_text(text)
+        return _parse_json_text(text, schema)
 
 
 def _extract_json_from_claude_stream(
-    stdout: str, *, provider: str | None = None
+    stdout: str, *, provider: str | None = None, schema: dict[str, Any] | None = None
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     candidates: list[str] = []
     usage = None
@@ -1230,7 +1260,7 @@ def _extract_json_from_claude_stream(
     last_error = None
     for candidate in reversed(candidates):
         try:
-            return _parse_json_text(candidate), usage
+            return _parse_json_text(candidate, schema), usage
         except json.JSONDecodeError as exc:
             last_error = _most_informative_json_error(last_error, exc)
     if stream_error:
@@ -1272,11 +1302,13 @@ def _collect_json_text_candidates(value: Any) -> list[str]:
     return candidates
 
 
-def _extract_json_from_cursor_json(stdout: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
+def _extract_json_from_cursor_json(
+    stdout: str, schema: dict[str, Any] | None = None
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
     try:
         wrapper = json.loads(stdout)
     except json.JSONDecodeError:
-        return _parse_json_text(stdout), None
+        return _parse_json_text(stdout, schema), None
     usage = None
     if isinstance(wrapper, dict):
         usage = {
@@ -1285,12 +1317,12 @@ def _extract_json_from_cursor_json(stdout: str) -> tuple[dict[str, Any], dict[st
             if wrapper.get(key) is not None
         } or None
     try:
-        return _extract_json(wrapper), usage
+        return _extract_json(wrapper, schema), usage
     except HarnessError as exc:
         last_error: Exception = exc
         for candidate in reversed(_collect_json_text_candidates(wrapper)):
             try:
-                return _parse_json_text(candidate), usage
+                return _parse_json_text(candidate, schema), usage
             except (HarnessError, json.JSONDecodeError) as parse_exc:
                 last_error = parse_exc
         if last_error is exc:
@@ -1353,7 +1385,7 @@ def _count_subagent_event(event: dict[str, Any], subagents: dict[str, int]):
         subagents["taskCompleteEvents"] += 1
 
 
-def _extract_json_from_codex_jsonl(stdout: str) -> dict[str, Any] | None:
+def _extract_json_from_codex_jsonl(stdout: str, schema: dict[str, Any] | None = None) -> dict[str, Any] | None:
     texts = []
     for line in stdout.splitlines():
         try:
@@ -1369,20 +1401,21 @@ def _extract_json_from_codex_jsonl(stdout: str) -> dict[str, Any] | None:
             texts.append(payload["last_agent_message"])
     for text in reversed(texts):
         try:
-            return _parse_json_text(text)
+            return _parse_json_text(text, schema)
         except (HarnessError, json.JSONDecodeError):
             continue
     return None
 
 
-def _jsonl_result(stdout: str) -> CodexJsonlResult:
+def _jsonl_result(stdout: str, schema: dict[str, Any] | None = None) -> CodexJsonlResult:
     usage, thread_id = _usage_from_codex_jsonl(stdout)
-    return CodexJsonlResult(payload=_extract_json_from_codex_jsonl(stdout), usage=usage, thread_id=thread_id)
+    return CodexJsonlResult(payload=_extract_json_from_codex_jsonl(stdout, schema), usage=usage, thread_id=thread_id)
 
 
 def _extract_json_from_codex_session_files(
     codex_home: str | None,
     started_at: float,
+    schema: dict[str, Any] | None = None,
 ) -> CodexJsonlResult | None:
     if not codex_home:
         return None
@@ -1406,7 +1439,7 @@ def _extract_json_from_codex_session_files(
             stdout = path.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
-        result = _jsonl_result(stdout)
+        result = _jsonl_result(stdout, schema)
         if result.payload is not None or result.thread_id:
             return CodexJsonlResult(
                 payload=result.payload,
@@ -1670,12 +1703,14 @@ class CodexHarness:
             try:
                 if not os.path.exists(output_path):
                     raise HarnessError("codex did not write the structured output file")
-                parsed_payload = _extract_json_from_output_file(output_path)
+                parsed_payload = _extract_json_from_output_file(output_path, schema)
             except (HarnessError, json.JSONDecodeError) as exc:
                 payload_error = _harness_error_with_output(exc, process_output)
-                parsed_payload = _extract_json_from_codex_jsonl(proc.stdout)
+                parsed_payload = _extract_json_from_codex_jsonl(proc.stdout, schema)
                 if parsed_payload is None and allow_tools:
-                    session_result = _extract_json_from_codex_session_files(actual_env.get("CODEX_HOME"), started_at)
+                    session_result = _extract_json_from_codex_session_files(
+                        actual_env.get("CODEX_HOME"), started_at, schema
+                    )
                     if session_result is not None:
                         parsed_payload = session_result.payload
                         usage = usage or session_result.usage
@@ -1797,14 +1832,14 @@ class CodexHarness:
         try:
             if not os.path.exists(output_path):
                 raise HarnessError("codex resume did not write the structured output file")
-            parsed_payload = _extract_json_from_output_file(output_path)
+            parsed_payload = _extract_json_from_output_file(output_path, schema)
         except (HarnessError, json.JSONDecodeError) as exc:
             payload_error = _harness_error_with_output(exc, process_output)
             parsed_payload = None
         if parsed_payload is None:
-            parsed_payload = _extract_json_from_codex_jsonl(proc.stdout)
+            parsed_payload = _extract_json_from_codex_jsonl(proc.stdout, schema)
         if parsed_payload is None:
-            session_result = _extract_json_from_codex_session_files(env.get("CODEX_HOME"), started_at)
+            session_result = _extract_json_from_codex_session_files(env.get("CODEX_HOME"), started_at, schema)
             if session_result is not None:
                 parsed_payload = session_result.payload
                 usage = usage or session_result.usage
@@ -1906,7 +1941,7 @@ class ClaudeHarness:
         process_output = _process_output(proc)
         if provider == "openrouter":
             try:
-                payload, usage = _extract_json_from_claude_stream(proc.stdout, provider=provider)
+                payload, usage = _extract_json_from_claude_stream(proc.stdout, provider=provider, schema=schema)
             except HarnessError as exc:
                 raise _harness_error_with_output(exc, process_output) from exc
             except json.JSONDecodeError as exc:
@@ -1928,7 +1963,7 @@ class ClaudeHarness:
                 output_artifact=process_output,
             )
         try:
-            payload = _extract_json(wrapper)
+            payload = _extract_json(wrapper, schema)
         except (HarnessError, json.JSONDecodeError) as exc:
             raise HarnessError(
                 "Claude did not return a usable structured response.",
@@ -2039,7 +2074,7 @@ class CursorHarness:
         proc = _run_process(cmd, prompt, repo_dir, self.timeout_seconds, env=actual_env)
         process_output = _process_output(proc)
         try:
-            payload, usage = _extract_json_from_cursor_json(proc.stdout)
+            payload, usage = _extract_json_from_cursor_json(proc.stdout, schema)
         except (HarnessError, json.JSONDecodeError) as exc:
             raise HarnessError(
                 "Cursor did not return a usable structured response.",
