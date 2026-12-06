@@ -15,6 +15,7 @@ from open_kritt_engine.assessments.processor import (
     primary_member_scan,
     stage_reserve,
 )
+from open_kritt_engine.assessments.ranking import ranking_batches_needed
 from open_kritt_engine.harnesses import HarnessError
 
 APP_SOURCE = """import db
@@ -645,11 +646,20 @@ def test_primary_member_scan_prefers_most_dependencies_then_lowest_id():
 def test_stage_reserve_keeps_budget_for_requirements():
     toggles = {"dedupe": True, "validation": True, "ranking": True, "requirements": True}
     assert stage_reserve("dedupe", toggles=toggles, section_count=10, canonical_count=120) == 12
-    assert stage_reserve("validation", toggles=toggles, section_count=10, canonical_count=120) == 14
+    assert stage_reserve("validation", toggles=toggles, section_count=10, canonical_count=120) == 17
     assert stage_reserve("ranking", toggles=toggles, section_count=10, canonical_count=120) == 11
     assert stage_reserve("requirements", toggles=toggles, section_count=10, canonical_count=120) == 0
     off = {**toggles, "requirements": False, "ranking": False}
     assert stage_reserve("validation", toggles=off, section_count=10, canonical_count=120) == 0
+
+
+@pytest.mark.parametrize("canonical_count", [1, 19, 20, 21, 120, 301])
+def test_validation_reserve_covers_every_ranking_batch(canonical_count):
+    toggles = {"dedupe": True, "validation": True, "ranking": True, "requirements": False}
+    records = [{"id": index, "is_canonical": True, "rank": None} for index in range(1, canonical_count + 1)]
+    needed = ranking_batches_needed(records)
+    assert needed >= 1
+    assert stage_reserve("validation", toggles=toggles, section_count=0, canonical_count=canonical_count) == needed
 
 
 def test_secret_like_prompt_content_is_not_logged_in_errors(repo, tmp_path):

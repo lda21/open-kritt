@@ -70,6 +70,7 @@ from .dedupe import (
 from .evidence import EvidenceRoot, mask_secret_like_tokens
 from .normalize import bounded_text, is_collectable, normalize_scan_finding
 from .ranking import (
+    RANKING_BATCH_SIZE,
     build_ranking_prompt,
     check_ranking_output,
     next_ranking_batch,
@@ -276,7 +277,9 @@ def stage_reserve(stage: str, *, toggles: dict[str, bool], section_count: int, c
         if "requirements" in later:
             reserve += section_count
     if toggles.get("ranking") and "ranking" in later:
-        reserve += 1 if stage == "dedupe" else max(1, (canonical_count + 49) // 50)
+        # One ranking job per RANKING_BATCH_SIZE findings, as ranking_batches_needed() plans them.
+        batches = (canonical_count + RANKING_BATCH_SIZE - 1) // RANKING_BATCH_SIZE
+        reserve += 1 if stage == "dedupe" else max(1, batches)
     return reserve
 
 
