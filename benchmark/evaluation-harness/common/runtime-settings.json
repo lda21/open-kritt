@@ -1,9 +1,0 @@
-{
-  "workerCount": 2,
-  "maxConcurrentScans": 1,
-  "maxWorkersPerScan": 2,
-  "retryCount": 1,
-  "cyberSafetyRetryCount": 0,
-  "harnessTimeoutSeconds": 1800,
-  "codexMaxSubagentsPerSession": 1
-}
