@@ -1,0 +1,184 @@
+---
+title: "Assessment API"
+description: "Create, run and read security assessments over HTTP."
+---
+
+Assessments are managed through the backend API under `/api/assessments`. Ids are returned
+as strings. Validation errors return `422` with a field list, malformed ids `400`, unknown
+assessments `404`, and requests that conflict with the assessment's state `409`.
+
+## Run an assessment
+
+<Steps>
+  <Step title="Pick the member scans">
+    List completed scans and note the ids of the scans of **one repository at one commit**:
+
+    ```bash
+    curl --fail "http://127.0.0.1:3002/api/scans?status=completed"
+    ```
+  </Step>
+  <Step title="Create the assessment, stopped">
+    Create it with `"autoStart": false` so you can import tool output first. Replace the scan
+    ids, and use a provider, model and harness that your installation has configured (see
+    [model and harness](/scans/model-and-harness) and `GET /api/model-catalog`):
+
+    ```bash
+    curl --fail-with-body \
+      -X POST http://127.0.0.1:3002/api/assessments \
+      -H 'Content-Type: application/json' \
+      --data-binary @- <<'JSON'
+    {
+      "name": "Release review",
+      "scanIds": [41, 42],
+      "asvsLevel": 2,
+      "modelProvider": "codex",
+      "model": "REPLACE_WITH_MODEL_ID",
+      "harness": "codex",
+      "thinkingEffort": "medium",
+      "jobLimit": 300,
+      "deploymentContext": "Internal service behind an authenticating reverse proxy; TLS terminates at the proxy.",
+      "autoStart": false
+    }
+    JSON
+    ```
+
+    The response is the assessment, with `"status": "stopped"` and `"stage": "collect"`.
+    Note its `id`.
+  </Step>
+  <Step title="Import tool output (optional)">
+    Run the [deterministic tools](/assessments/deterministic-tools) on a host with network
+    access and upload their outputs:
+
+    ```bash
+    scripts/security-tools/run-deterministic-tools.sh ./checkout ./tool-output
+    node scripts/security-tools/import-tool-results.mjs \
+      --assessment 7 --api http://127.0.0.1:3002 ./tool-output
+    ```
+
+    Or upload one file with curl, for example an npm audit report:
+
+    ```bash
+    npm audit --json > npm-audit.json
+    jq -n --rawfile content npm-audit.json \
+      '{toolName: "npm", toolVersion: "10.8.2", format: "npm-audit", target: "package-lock.json", content: $content}' |
+      curl --fail-with-body -X POST http://127.0.0.1:3002/api/assessments/7/tool-runs \
+        -H 'Content-Type: application/json' --data-binary @-
+    ```
+  </Step>
+  <Step title="Start it">
+    ```bash
+    curl --fail-with-body -X PATCH http://127.0.0.1:3002/api/assessments/7 \
+      -H 'Content-Type: application/json' -d '{"status": "pending"}'
+    ```
+
+    An engine worker picks it up and works through the [stages](/assessments/overview#stages).
+  </Step>
+  <Step title="Follow progress">
+    ```bash
+    curl --fail http://127.0.0.1:3002/api/assessments/7
+    curl --fail "http://127.0.0.1:3002/api/assessments/7/jobs?status=failed"
+    ```
+
+    `status`, `stage` and `counts` show where it is. When `status` is `completed`, the report
+    is ready.
+  </Step>
+  <Step title="Read the results">
+    ```bash
+    curl --fail "http://127.0.0.1:3002/api/assessments/7/report?format=markdown" -o assessment-7.md
+    curl --fail "http://127.0.0.1:3002/api/assessments/7/report" -o assessment-7.json
+    curl --fail "http://127.0.0.1:3002/api/assessments/7/findings?verdict=confirmed"
+    curl --fail "http://127.0.0.1:3002/api/assessments/7/requirements?status=not_tested&chapter=V6"
+    ```
+  </Step>
+</Steps>
+
+To skip tool imports, create the assessment without `autoStart` (it defaults to `true`) and
+it starts right away.
+
+## Endpoints
+
+### Create an assessment
+
+`POST /api/assessments` returns `201` with the assessment. Keys may also be written in
+snake_case (`scan_ids`, `asvs_level`, `model_provider`, ...).
+
+| Field | Required | Description |
+| --- | --- | --- |
+| `name` | Yes | Up to 200 characters. |
+| `scanIds` | Yes | 1 to 50 distinct ids of completed scans of one repository and commit. |
+| `asvsLevel` | No | `1`, `2` (default) or `3`. |
+| `model`, `modelProvider`, `harness`, `thinkingEffort` | `model` and `harness` | The model tuple for every model job, validated like a scan's. The provider must be configured and the model available. |
+| `codexAccessProgram` | No | Codex cyber access program for every model job, for example `daybreak_blue`. Validated like a scan's: Codex provider and harness only, and the stored catalog must list it for the model. Empty, `default` or omitted keeps standard access. See [Codex access programs](/assessments/overview#codex-access-programs). |
+| `severityRankerId` | No | Id of the severity ranker whose level definitions the ranking stage applies. Defaults to the bundled neutral ranker. |
+| `jobLimit` | No | Cap on model jobs, 1 to 5,000 (default 300). See [job limit](/assessments/overview#job-limit). |
+| `stages` | No | Object with boolean `dedupe`, `validation`, `ranking`, `requirements` (all default `true`). See [stage switches](/assessments/overview#stage-switches). |
+| `deploymentContext` | No | Up to 20,000 characters describing the deployment (network exposure, proxies, identity provider) and intended behaviour (for example records that are shared by design). Validation, ranking, applicability and requirement jobs receive it. Models treat it as an untrusted description: it can explain an assumption, never prove a control. See [operator context](/assessments/overview#operator-context). |
+| `autoStart` | No | `true` (default) creates it `pending`; `false` creates it `stopped`. |
+
+### List and read
+
+| Request | Returns |
+| --- | --- |
+| `GET /api/assessments?status=&page=&pageSize=` | A page of assessments, newest first (`pageSize` default 20, at most 200). |
+| `GET /api/assessments/:id` | The assessment with `counts` (findings by verdict, requirements by status, jobs per stage with attempts and run time) and its `toolRuns`. |
+| `GET /api/assessments/:id/findings?verdict=&sourceKind=&findingClass=&includeDuplicates=&page=&pageSize=` | Findings in rank order (unranked last). Only canonical findings unless `includeDuplicates=true`. `verdict` accepts `confirmed`, `false_positive`, `needs_runtime`, `needs_human`, `inconclusive` and `not_validated`. |
+| `GET /api/assessments/:id/requirements?status=&reason=&chapter=&page=&pageSize=` | Requirement decisions in ASVS order (`V1.2.10` after `V1.2.9`). `chapter` looks like `V6`. |
+| `GET /api/assessments/:id/jobs?stage=&status=&kind=&page=&pageSize=` | Jobs without prompts or outputs. `kind` is `plan`, `deterministic` or `model`. |
+| `GET /api/assessments/:id/jobs/:jobId` | One job, with the filled prompt and the checked output. |
+| `GET /api/assessments/:id/tool-runs` | Imported tool runs: tool, format, category, sha256 and size of the upload, normalization status and finding count. The stored output itself is not returned. |
+| `GET /api/assessments/:id/audit-events?jobId=&jobKind=&event=&cursor=&limit=&order=` | The [job audit trail](/scan-results/job-audit-logs) of the assessment's model jobs. |
+| `GET /api/assessments/:id/report?format=json\|markdown` | The report. `409` until the assessment has completed. Markdown is served as `text/markdown`. |
+
+Item lists (findings, requirements, jobs) default to 50 per page, at most 200, and return
+`{ items, page, pageSize, totalItems, totalPages }`.
+
+### Change the status
+
+`PATCH /api/assessments/:id` with `{ "status": "stopped" | "pending" }`. Allowed changes are
+`pending` or `running` to `stopped`, `stopped` to `pending`, and `failed` to `pending`
+(which retries the failed jobs of the current stage). Anything else returns `409`.
+
+### Import tool output
+
+`POST /api/assessments/:id/tool-runs` returns `201` with the tool run.
+
+| Field | Required | Description |
+| --- | --- | --- |
+| `toolName` | Yes | Up to 100 characters, for example `osv-scanner`. |
+| `toolVersion` | No | Up to 100 characters. |
+| `format` | Yes | `sarif`, `cyclonedx`, `osv-scanner`, `gitleaks`, `trivy` or `npm-audit`. |
+| `category` | No | `sca`, `secrets`, `iac`, `sast` or `other`. Defaults by format: `sca` for CycloneDX, OSV-Scanner and npm audit, `secrets` for gitleaks, `other` for SARIF and Trivy. |
+| `target` | No | Up to 1,000 characters describing what was scanned. |
+| `content` | Yes | The tool's JSON output, as a JSON value or as a string. At most 10 MiB; larger content returns `413`. |
+
+Tool output is accepted only while the assessment is `pending` or `stopped` **and** has no
+jobs yet, so the safest order is: create with `"autoStart": false`, import, then set
+`pending`. Otherwise the request returns `409`. `rawSha256` in the response is the SHA-256 of
+the content exactly as sent (for an object, of its JSON serialization); secret-bearing fields
+are removed before the output is stored (see
+[secret redaction](/assessments/deterministic-tools#secret-redaction)). Error messages never
+quote the uploaded content.
+
+### Delete
+
+`DELETE /api/assessments/:id` returns `204`. Only `completed`, `failed` or `stopped`
+assessments without a running job can be deleted; member scans are not touched.
+
+## The report
+
+The JSON report (`report_version` 1) contains the assessment, its target (repository, commit
+and the revision label; for local snapshots, the content digest), its member scans and tool
+runs, the technology profile, the
+[assurance statement](/assessments/overview#the-assurance-statement) with its outcome,
+requirement counts overall and per chapter (including mapping conflicts), every requirement
+decision, the canonical findings with their provenance (which workflows, scans and tools
+reported each one) and the findings merged into them, the surface coverage, job statistics
+(attempts, run time and token usage per stage), stage notes such as work skipped by the job
+limit, and the limitations of the analysis. The Markdown rendering presents the same content
+for reading.
+
+Requirement rows from `GET /api/assessments/:id/requirements` include `mappingConflicts`:
+findings that reach the requirement only through their CWE in a section judged not
+applicable, each with `findingId`, `verdict` and `cwe`.
+
+Next: [deterministic tools](/assessments/deterministic-tools).

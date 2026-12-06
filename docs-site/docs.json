@@ -72,7 +72,8 @@
         "group": "Severity ranker",
         "pages": [
           "severity-ranker/why",
-          "severity-ranker/how-to-create"
+          "severity-ranker/how-to-create",
+          "severity-ranker/neutral-mode"
         ]
       },
       {
@@ -98,7 +99,17 @@
         "pages": [
           "scan-results/how-to-view",
           "scan-results/vulnerability-view",
-          "scan-results/errors-and-re-runs"
+          "scan-results/errors-and-re-runs",
+          "scan-results/job-audit-logs"
+        ]
+      },
+      {
+        "group": "Security assessments",
+        "pages": [
+          "assessments/overview",
+          "assessments/api-reference",
+          "assessments/deterministic-tools",
+          "assessments/limitations"
         ]
       }
     ]

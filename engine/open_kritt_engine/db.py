@@ -442,6 +442,11 @@ class Database:
             (provider,),
         ).fetchone()
         models = (row or {}).get("models")
+        if isinstance(models, str):
+            try:
+                models = json.loads(models)
+            except json.JSONDecodeError:
+                return []
         return models if isinstance(models, list) else []
 
     def record_model_catalog_error(self, conn, *, provider: str, error: str) -> None:

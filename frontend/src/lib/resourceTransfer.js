@@ -37,6 +37,8 @@ const RESOURCE_TYPES = Object.freeze({
       name: Object.freeze({ required: true, trim: true }),
       description: Object.freeze({ defaultValue: '' }),
       content: Object.freeze({ required: true }),
+      // Files exported before ranker modes existed import as bug bounty rankers.
+      mode: Object.freeze({ defaultValue: 'bug_bounty', oneOf: Object.freeze(['bug_bounty', 'neutral']) }),
     }),
   }),
 });
@@ -85,6 +87,9 @@ function normalizedResource(resourceType, value) {
     }
     if (definition.required && !candidate.trim()) {
       throw invalidResource(config, `${config.field}.${property} is required.`);
+    }
+    if (definition.oneOf && !definition.oneOf.includes(candidate)) {
+      throw invalidResource(config, `${config.field}.${property} must be one of: ${definition.oneOf.join(', ')}.`);
     }
     result[property] = definition.trim ? candidate.trim() : candidate;
   }

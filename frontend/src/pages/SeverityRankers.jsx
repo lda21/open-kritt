@@ -8,6 +8,7 @@ import { useNewestFirst, usePagination } from '../lib/usePagination.js';
 import Pagination from '../components/Pagination.jsx';
 import { downloadResourceExport } from '../lib/resourceTransfer.js';
 import { useResourceImport } from '../lib/useResourceImport.js';
+import { SeverityRankerModeBadge } from '../components/SeverityRankerModeSelector.jsx';
 
 export default function SeverityRankers() {
   const navigate = useNavigate();
@@ -92,6 +93,7 @@ export default function SeverityRankers() {
                       {r.name}
                     </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 7, flex: 'none' }}>
+                      <SeverityRankerModeBadge mode={r.mode} />
                       <Button
                         variant="ghost"
                         aria-label={`Export ${r.name}`}

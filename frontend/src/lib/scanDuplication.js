@@ -1,4 +1,5 @@
 import { modelOverridesDraft } from './modelOverrides.js';
+import { rankerModeOf } from './severityRankerMode.js';
 
 const CONFIGURATION_RELATION_KEYS = [
   'post_script_ids',
@@ -13,6 +14,8 @@ const CONFIGURATION_RELATION_KEYS = [
   'postProcessingModelProvider',
   'post_processing_harness',
   'postProcessingHarness',
+  'codex_access_program',
+  'codexAccessProgram',
 ];
 
 function uniqueIds(values) {
@@ -87,11 +90,15 @@ export function scanConfigurationDraft(scan) {
     post_processing_harness: `${scan.postProcessingHarness ?? scan.harness ?? ''}`,
     post_processing_thinking_effort: `${scan.postProcessingThinkingEffort ?? scan.thinkingEffort ?? ''}`,
     model_overrides: modelOverridesDraft(scan.modelOverrides),
+    // Re-offered only if the catalog still lists it for the chosen models.
+    codex_access_program: `${scan.codexAccessProgram ?? scan.configuration?.codex_access_program ?? ''}`,
     extra: duplicateExtra(scan.extra),
     // Scan records store only the effective combined ranker text, not the
     // original ranker ids. Keep that exact ruleset as editable custom rules.
     rankerIds: [],
     rankerExtra: `${scan.severityRanker ?? ''}`,
+    // The combined rules keep the ranking mode they were created with.
+    rankerMode: rankerModeOf(scan.severityRankerMode),
     jobLimit: scan.jobLimit == null ? '' : `${scan.jobLimit}`,
   };
 }

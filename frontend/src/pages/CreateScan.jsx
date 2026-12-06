@@ -9,6 +9,8 @@ import WorkflowModelConfiguration, {
   workflowModelConfigurationForCatalog,
   workflowModelConfigurationIsValid,
 } from '../components/WorkflowModelConfiguration.jsx';
+import CodexAccessProgramSelect from '../components/CodexAccessProgramSelect.jsx';
+import { reconcileCodexAccessProgram, selectableCodexAccessPrograms } from '../lib/codexAccessPrograms.js';
 import { configuredModelCatalog, configuredModelProviders, modelCatalogIsReady } from '../lib/modelProviders.js';
 import { modelOverridesEqual, reconcileModelOverrides, workflowDepths } from '../lib/modelOverrides.js';
 import { combineSeverityRanker } from '../lib/severityRanker.js';
@@ -21,6 +23,8 @@ import { useUnsavedChangesPrompt } from '../lib/useUnsavedChangesPrompt.js';
 import { useModalDialog } from '../lib/useModalDialog.js';
 import { useNewestFirst, usePagination } from '../lib/usePagination.js';
 import Pagination from '../components/Pagination.jsx';
+import SeverityRankerModeSelector, { SeverityRankerModeBadge } from '../components/SeverityRankerModeSelector.jsx';
+import { DEFAULT_RANKER_MODE, scanRankerModeState, selectedRankerModes } from '../lib/severityRankerMode.js';
 
 const MODEL_CATALOG_RETRY_LIMIT = 25;
 const MODEL_CATALOG_RETRY_DELAY_MS = 1_000;
@@ -105,9 +109,11 @@ export default function CreateScan() {
     post_processing_harness: '',
     post_processing_thinking_effort: 'medium',
     model_overrides: {},
+    codex_access_program: '',
     extra: {},
     rankerIds: [],
     rankerExtra: '', // severity ranker: ordered ranker ids + per-scan custom rules
+    rankerMode: DEFAULT_RANKER_MODE, // used when only custom rules are selected
     jobLimit: '',
   });
   const [saving, setSaving] = useState(false);
@@ -407,18 +413,24 @@ export default function CreateScan() {
     modelProviders,
     refData.modelCatalog
   );
+  const selectableAccessPrograms = selectableCodexAccessPrograms(refData.modelCatalog, form);
+  const codexAccessProgram = reconcileCodexAccessProgram(form.codex_access_program, selectableAccessPrograms);
   const missingExtra = expectedExtra.filter((k) => !hasExtraValue(form.extra[k]));
 
   // Severity ranker: concatenate selected rankers' content (in selection order)
   // followed by the per-scan custom rules → the final severity_ranker string.
   const rankerContentById = (rid) => refData.severityRankers.find((r) => r.id === rid)?.content || '';
   const combinedRanker = combineSeverityRanker(form.rankerIds.map(rankerContentById), form.rankerExtra);
+  // The ranking mode follows the selected rankers; it is chosen explicitly only
+  // when the scan uses custom rules alone.
+  const rankerModeState = scanRankerModeState(refData.severityRankers, form.rankerIds, form.rankerMode);
   const toggleScanRanker = (rid) => {
     setDirty(true);
-    setForm((f) => ({
-      ...f,
-      rankerIds: f.rankerIds.includes(rid) ? f.rankerIds.filter((x) => x !== rid) : [...f.rankerIds, rid],
-    }));
+    setForm((f) => {
+      const rankerIds = f.rankerIds.includes(rid) ? f.rankerIds.filter((x) => x !== rid) : [...f.rankerIds, rid];
+      const [selectedMode] = selectedRankerModes(refData.severityRankers, rankerIds);
+      return { ...f, rankerIds, rankerMode: selectedMode ?? f.rankerMode };
+    });
   };
 
   const repoUrlValid = isValidRemoteRepo(form.repoUrl.trim());
@@ -459,6 +471,7 @@ export default function CreateScan() {
     jobLimitValid &&
     missingExtra.length === 0 &&
     !!combinedRanker.trim() &&
+    !rankerModeState.conflict &&
     !saving;
 
   const addDep = () => {
@@ -538,7 +551,11 @@ export default function CreateScan() {
         : {}),
       post_processing_thinking_effort: form.post_processing_thinking_effort,
       model_overrides: form.model_overrides,
+      // Standard access is sent as null; the API re-validates any program
+      // against the stored Codex catalog and the engine fails closed.
+      codex_access_program: codexAccessProgram || null,
       severity_ranker: combinedRanker,
+      severity_ranker_mode: rankerModeState.mode,
       extra: form.extra,
       jobLimit: form.jobLimit.trim() ? Number(form.jobLimit) : null,
     };
@@ -572,7 +589,9 @@ export default function CreateScan() {
                   ? `Fill ${missingExtra.length} required extra`
                   : !combinedRanker.trim()
                     ? 'Add severity ranking rules'
-                    : 'Create scan';
+                    : rankerModeState.conflict
+                      ? 'Use rankers of one mode'
+                      : 'Create scan';
 
   const togglePostScript = (id) => {
     setDirty(true);
@@ -1043,6 +1062,14 @@ export default function CreateScan() {
               depths={selectedWorkflowDepths}
               depthChips={selectedWorkflow?.depthChips || []}
             />
+            <CodexAccessProgramSelect
+              value={codexAccessProgram}
+              selectable={selectableAccessPrograms}
+              onChange={(program) => {
+                setDirty(true);
+                setForm((current) => ({ ...current, codex_access_program: program }));
+              }}
+            />
           </div>
 
           {/* ===================== AGENT SKILLS ===================== */}
@@ -1329,6 +1356,7 @@ export default function CreateScan() {
                       {r.isDefault ? (
                         <span style={{ color: 'var(--accent)', fontSize: 10.5, marginLeft: 7 }}>default</span>
                       ) : null}
+                      <SeverityRankerModeBadge mode={r.mode} style={{ marginLeft: 7, fontWeight: 400 }} />
                     </div>
                     <div style={{ fontSize: 11.5, color: 'var(--text-2)', marginTop: 3, lineHeight: 1.45 }}>
                       {r.description}
@@ -1344,6 +1372,12 @@ export default function CreateScan() {
             )}
           </div>
           <Pagination {...rankerPages} itemLabel="rankers" compact style={{ marginBottom: 16 }} />
+
+          <ScanRankerModeSection
+            state={rankerModeState}
+            selectedCount={form.rankerIds.length}
+            onChange={(rankerMode) => set({ rankerMode })}
+          />
 
           <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-2)', marginBottom: 5 }}>
             scan-specific rules <span style={{ color: 'var(--text-3)' }}>· optional · markdown</span>
@@ -1688,6 +1722,32 @@ export function ScanLaunchDialog({ saving = false, onClose, onChoose }) {
           </Button>
         </div>
       </div>
+    </div>
+  );
+}
+
+export function ScanRankerModeSection({ state, selectedCount, onChange }) {
+  const followsRankers = selectedCount > 0 && !state.conflict;
+  return (
+    <div style={{ marginBottom: 16 }}>
+      <SeverityRankerModeSelector
+        name="scan-severity-ranker-mode"
+        value={state.mode}
+        onChange={onChange}
+        disabled={selectedCount > 0}
+        hint={
+          followsRankers
+            ? 'Follows the selected rankers.'
+            : selectedCount > 0
+              ? null
+              : 'No saved ranker selected: choose how your scan-specific rules are applied.'
+        }
+      />
+      {state.conflict && (
+        <div role="alert" style={{ color: 'var(--fail)', fontSize: 12.5, marginTop: 8 }}>
+          {state.error}
+        </div>
+      )}
     </div>
   );
 }

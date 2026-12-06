@@ -17,6 +17,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from .codex_access import access_programs_enabled, catalog_access_programs, intersect_access_programs
 from .codex_auth import isolated_codex_home
 from .provider_credentials import provider_environment
 
@@ -209,6 +210,9 @@ def normalize_catalog_models(entries: Any) -> tuple[list[dict[str, Any]], str]:
             model["note"] = note
         if note_url:
             model["noteUrl"] = note_url
+        access_programs = catalog_access_programs(entry)
+        if access_programs:
+            model["accessPrograms"] = access_programs
         models.append(model)
         if preferred_default is None and _truthy(entry.get("isDefault") or entry.get("is_default")):
             preferred_default = len(models) - 1
@@ -336,7 +340,56 @@ def fetch_codex_models(
 
 def _fetch_codex_models(env: Mapping[str, str], timeout_seconds: float) -> tuple[list[dict[str, Any]], str]:
     with isolated_codex_home(_codex_env(env)) as app_server_env:
-        return _fetch_codex_models_from_env(app_server_env, timeout_seconds)
+        models, default_model = _fetch_codex_models_from_env(app_server_env, timeout_seconds)
+    return _apply_codex_access_programs(models, env, timeout_seconds), default_model
+
+
+def _strip_access_programs(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{key: value for key, value in model.items() if key != "accessPrograms"} for model in models]
+
+
+def _apply_codex_access_programs(
+    models: list[dict[str, Any]],
+    env: Mapping[str, str],
+    timeout_seconds: float,
+) -> list[dict[str, Any]]:
+    """Keep only cyber access programs that every configured Codex login may use.
+
+    Jobs rotate across Codex logins, so a program is offered only when each login's
+    own ``model/list`` reports it for the model. Any lookup failure withdraws all
+    non-default programs (fail closed) while keeping the model list itself.
+    """
+
+    if not access_programs_enabled(env):
+        return _strip_access_programs(models)
+    if _clean_text(env.get("CODEX_API_KEY")) or _clean_text(env.get("OPENAI_API_KEY")):
+        return models
+    from .workspace import codex_homes_from_value
+
+    homes = codex_homes_from_value(env.get("ENGINE_CODEX_HOME") or "")
+    if len(homes) <= 1:
+        return models
+    per_model: dict[str, list[list[str]]] = {model["id"]: [] for model in models}
+    for home in homes:
+        login_env = dict(env)
+        login_env["ENGINE_CODEX_HOME"] = home
+        try:
+            with isolated_codex_home(_codex_env(login_env)) as app_server_env:
+                login_models, _ = _fetch_codex_models_from_env(app_server_env, timeout_seconds)
+        except Exception:
+            LOGGER.warning("could not read Codex access programs for every login; offering standard access only")
+            return _strip_access_programs(models)
+        by_id = {model["id"]: model.get("accessPrograms") or [] for model in login_models}
+        for model_id, lists in per_model.items():
+            lists.append(by_id.get(model_id, []))
+    result = []
+    for model in models:
+        programs = intersect_access_programs(per_model.get(model["id"], []))
+        updated = {key: value for key, value in model.items() if key != "accessPrograms"}
+        if programs:
+            updated["accessPrograms"] = programs
+        result.append(updated)
+    return result
 
 
 def _fetch_codex_models_from_env(env: Mapping[str, str], timeout_seconds: float) -> tuple[list[dict[str, Any]], str]:

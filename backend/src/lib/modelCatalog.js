@@ -84,6 +84,15 @@ function normalizedThinkingEfforts(efforts) {
   ];
 }
 
+// Codex cyber access programs, in the Codex CLI spelling (`--cyber-access-program`).
+export const CODEX_ACCESS_PROGRAMS = Object.freeze(['standard', 'daybreak_blue', 'daybreak_red']);
+
+export function normalizedAccessPrograms(values) {
+  if (!Array.isArray(values)) return [];
+  const requested = new Set(values.map((value) => (typeof value === 'string' ? value.trim().toLowerCase() : '')));
+  return CODEX_ACCESS_PROGRAMS.filter((program) => requested.has(program));
+}
+
 export function modelCatalogModels(catalog) {
   const models = catalogValue(catalog, 'models', 'models');
   const defaultModel = normalizedModel(catalogValue(catalog, 'defaultModel', 'default_model'));
@@ -98,12 +107,14 @@ export function modelCatalogModels(catalog) {
     const note = normalizedModel(isObject ? model.note : '');
     const requestedNoteUrl = normalizedModel(isObject ? (model.noteUrl ?? model.note_url) : '');
     const noteUrl = note && SAFE_MODEL_NOTE_URLS.has(requestedNoteUrl) ? requestedNoteUrl : '';
+    const accessPrograms = normalizedAccessPrograms(isObject ? (model.accessPrograms ?? model.access_programs) : []);
     result.push({
       id,
       label: normalizedModel(isObject ? model.label : '') || id,
       ...(note ? { note } : {}),
       ...(noteUrl ? { noteUrl } : {}),
       thinkingEfforts: normalizedThinkingEfforts(isObject ? (model.thinkingEfforts ?? model.thinking_efforts) : []),
+      ...(accessPrograms.length ? { accessPrograms } : {}),
       isDefault: id === defaultModel,
     });
   };

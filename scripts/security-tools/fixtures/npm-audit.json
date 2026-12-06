@@ -1,0 +1,115 @@
+{
+  "auditReportVersion": 2,
+  "vulnerabilities": {
+    "example-cli": {
+      "name": "example-cli",
+      "severity": "high",
+      "isDirect": true,
+      "via": ["example-parser"],
+      "effects": [],
+      "range": "1.0.0 - 2.1.0",
+      "nodes": ["node_modules/example-cli"],
+      "fixAvailable": {
+        "name": "example-cli",
+        "version": "2.2.0",
+        "isSemVerMajor": true
+      }
+    },
+    "example-parser": {
+      "name": "example-parser",
+      "severity": "high",
+      "isDirect": false,
+      "via": [
+        {
+          "source": 1001,
+          "name": "example-parser",
+          "dependency": "example-parser",
+          "title": "Prototype pollution in example-parser",
+          "url": "https://github.com/advisories/GHSA-2c3x-4f5g-6h7j",
+          "severity": "high",
+          "cwe": ["CWE-1321"],
+          "cvss": {
+            "score": 7.5,
+            "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:H/A:N"
+          },
+          "range": "<1.2.6"
+        }
+      ],
+      "effects": ["example-cli"],
+      "range": "<1.2.6",
+      "nodes": ["node_modules/example-cli/node_modules/example-parser", "node_modules/example-parser"],
+      "fixAvailable": true
+    },
+    "example-template": {
+      "name": "example-template",
+      "severity": "critical",
+      "isDirect": true,
+      "via": [
+        {
+          "source": 1002,
+          "name": "example-template",
+          "dependency": "example-template",
+          "title": "Template injection in example-template",
+          "url": "https://github.com/advisories/GHSA-9wpq-8vmr-cfgh",
+          "severity": "critical",
+          "cwe": ["CWE-94", "CWE-1336"],
+          "cvss": {
+            "score": 9.8,
+            "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+          },
+          "range": ">=2.0.0 <3.0.1"
+        },
+        {
+          "source": 1003,
+          "name": "example-template",
+          "dependency": "example-template",
+          "title": "Denial of service through crafted templates",
+          "url": "",
+          "severity": "moderate",
+          "cwe": [],
+          "cvss": {
+            "score": 0,
+            "vectorString": null
+          },
+          "range": "<3.0.1"
+        },
+        {
+          "source": 1002,
+          "name": "example-template",
+          "dependency": "example-template",
+          "title": "Template injection in example-template",
+          "url": "https://github.com/advisories/GHSA-9wpq-8vmr-cfgh",
+          "severity": "critical",
+          "cwe": ["CWE-94"],
+          "range": ">=2.0.0 <3.0.1"
+        }
+      ],
+      "effects": [],
+      "range": ">=2.0.0 <3.0.1",
+      "nodes": ["node_modules/example-template"],
+      "fixAvailable": {
+        "name": "example-template",
+        "version": "3.0.1",
+        "isSemVerMajor": false
+      }
+    }
+  },
+  "metadata": {
+    "vulnerabilities": {
+      "info": 0,
+      "low": 0,
+      "moderate": 0,
+      "high": 2,
+      "critical": 1,
+      "total": 3
+    },
+    "dependencies": {
+      "prod": 12,
+      "dev": 4,
+      "optional": 0,
+      "peer": 0,
+      "peerOptional": 0,
+      "total": 16
+    }
+  }
+}
