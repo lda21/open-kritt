@@ -1,0 +1,127 @@
+{
+  "results": [
+    {
+      "source": {
+        "path": "/work/checkout/web/package-lock.json",
+        "type": "lockfile"
+      },
+      "packages": [
+        {
+          "package": {
+            "name": "example-parser",
+            "version": "1.2.0",
+            "ecosystem": "npm"
+          },
+          "vulnerabilities": [
+            {
+              "id": "GHSA-2c3x-4f5g-6h7j",
+              "aliases": ["CVE-2099-0001"],
+              "summary": "Prototype pollution",
+              "details": "Crafted keys modify the object prototype.",
+              "database_specific": {
+                "severity": "HIGH",
+                "cwe_ids": ["CWE-1321"]
+              },
+              "affected": [
+                {
+                  "package": {
+                    "name": "example-parser",
+                    "ecosystem": "npm"
+                  },
+                  "ranges": [
+                    {
+                      "type": "SEMVER",
+                      "events": [
+                        {
+                          "introduced": "0"
+                        },
+                        {
+                          "fixed": "1.2.6"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "CVE-2099-0001",
+              "aliases": ["GHSA-2c3x-4f5g-6h7j"],
+              "database_specific": {
+                "severity": "low"
+              }
+            }
+          ],
+          "groups": [
+            {
+              "ids": ["CVE-2099-0001", "GHSA-2c3x-4f5g-6h7j"],
+              "max_severity": "7.5"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "path": "/work/checkout/api/requirements.txt",
+        "type": "lockfile"
+      },
+      "packages": [
+        {
+          "package": {
+            "name": "example-yaml",
+            "version": "5.3",
+            "ecosystem": "PyPI"
+          },
+          "vulnerabilities": [
+            {
+              "id": "PYSEC-2099-11",
+              "aliases": ["CVE-2099-0002"],
+              "details": "Unsafe loading of untrusted documents.\nMore text.",
+              "affected": [
+                {
+                  "package": {
+                    "name": "example-yaml",
+                    "ecosystem": "PyPI"
+                  },
+                  "ranges": [
+                    {
+                      "type": "ECOSYSTEM",
+                      "events": [
+                        {
+                          "introduced": "0"
+                        },
+                        {
+                          "last_affected": "5.3"
+                        }
+                      ]
+                    }
+                  ],
+                  "database_specific": {
+                    "cwe_ids": ["CWE-502"]
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "path": "/work/checkout/web/package-lock.json",
+        "type": "lockfile"
+      },
+      "packages": [
+        {
+          "package": {
+            "name": "example-clean",
+            "version": "1.0.0",
+            "ecosystem": "npm"
+          },
+          "vulnerabilities": []
+        }
+      ]
+    }
+  ]
+}

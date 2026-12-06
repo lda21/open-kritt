@@ -1,0 +1,151 @@
+---
+title: "Job audit logs"
+description: "Trace every model attempt of a scan and see how invalid output is retried."
+---
+
+Every model job in a scan - a workflow step, de-duplication, the severity ranker, or a
+post-script - can take more than one attempt. open·kritt records an append-only **audit
+trail** for each job so you can see which model and harness ran, how long each attempt
+took, why an attempt was rejected, and how the job finally ended.
+
+## What is recorded
+
+Each job writes a short sequence of events. Every event carries the scan id, the job kind
+(`step`, `dedupe`, `ranker`, or `post_script`), the job id, the attempt number, and a small
+JSON payload.
+
+| Event | When | Payload highlights |
+| --- | --- | --- |
+| `attempt_started` | Before each model call | Model, provider, harness, thinking effort, SHA-256 and length of the prompt, runner image, isolation profile |
+| `retry_feedback_applied` | Before an attempt that carries validation feedback | The bounded list of errors sent back to the model |
+| `attempt_finished` | After each model call | Outcome, duration, error code and message, validation errors, token and web-tool usage, tool-use summary |
+| `job_finished` | Once per job | Final status (`completed`, `failed`, or `interrupted`) and the number of attempts |
+
+Attempt outcomes are `succeeded`, `rejected` (output failed JSON parsing or schema
+validation), `blocked` (a provider safety block), `rate_limited`, or `failed`. A job is
+`interrupted` when it stops because of a rate limit or is set aside for a later retry.
+
+### Tool-use summary
+
+`attempt_finished` includes a `tool_use` object derived from the harness output:
+
+- `tool_use_counts` - how many times each tool was called, by tool name.
+- `web_tool_calls` - web search and fetch calls, by tool name.
+- `urls` - fetched or searched addresses reduced to host and path. Credentials, ports,
+  query strings, and fragments are dropped, and token-like path segments are replaced.
+- `turns`, `network_command_count`, `permission_denials`, and `refusal_detected`.
+- `parse_status` - `ok`, `summary_only` when the harness reports only a final result
+  without individual tool calls, or `unavailable` when the output format is not recognized.
+
+## Validation feedback on retries
+
+When an attempt returns output that is not valid JSON or does not match the job's output
+schema, the next attempt receives the same prompt followed by a short **Previous attempt
+rejected** section. It lists up to 10 de-duplicated validation errors, at most 2,000
+characters in total, and asks the model to return only a corrected JSON object that matches
+the schema already given.
+
+The feedback is built only from the validator's messages. The rejected output is never
+echoed back, quoted fragments are shortened, and control characters are removed.
+
+Feedback is **not** added after a refusal, a provider safety block, a rate limit, or any
+other harness failure. Those attempts retry with the original prompt, and the number of
+retries is unchanged: `ENGINE_RETRY_COUNT` and `ENGINE_CYBER_SAFETY_RETRY_COUNT` still
+apply exactly as before. The prompt stored with the job's results remains the original
+prompt; the feedback appears in the audit trail as `retry_feedback_applied`.
+
+## Privacy
+
+- **Prompts are hashed, not stored.** `attempt_started` records a SHA-256 digest and the
+  character count. Compare `base_prompt_sha256` across attempts to confirm the same task
+  was retried.
+- **No raw model output.** Events hold counts, codes, and bounded messages. Strings are
+  length-limited and known credential formats and configured provider keys are redacted.
+- **Recording is best-effort.** If the audit table cannot be written, the job continues
+  and the engine logs a warning.
+
+### Optional transcripts
+
+For debugging, the engine can also keep the raw harness output of each attempt. This is
+**off by default** because transcripts can contain repository content.
+
+```bash .env
+ENGINE_PERSIST_JOB_TRANSCRIPTS=true
+# Per-attempt size cap; longer output is cut with a marker (default 20 MiB).
+ENGINE_JOB_TRANSCRIPT_MAX_BYTES=20971520
+ENGINE_JOB_TRANSCRIPT_RETENTION_DAYS=7
+```
+
+Transcripts are written to `job-transcripts/scan-<id>/<kind>-<job>-attempt-<n>.log` under
+the engine data directory with file mode `0600`. Secrets are redacted before writing, and
+the `attempt_finished` event records the transcript's relative path. Redaction is
+pattern-based, so treat transcripts as sensitive files.
+
+## Query the audit trail
+
+Use the scan's audit-events endpoint. Results are ordered by event id, oldest first.
+
+```bash
+curl --fail http://127.0.0.1:3002/api/scans/42/audit-events
+```
+
+Optional query parameters:
+
+| Parameter | Description |
+| --- | --- |
+| `jobKind` | `step`, `dedupe`, `ranker`, or `post_script` |
+| `jobId` | One job's id, such as the `metadataId` of an active job or recent error on the scan |
+| `event` | One event name, such as `attempt_finished` |
+| `limit` | Page size, 1 to 500 (default 100) |
+| `order` | `asc` (default) or `desc` |
+| `cursor` | The `nextCursor` value from the previous page |
+
+```bash
+curl --fail \
+  "http://127.0.0.1:3002/api/scans/42/audit-events?jobKind=step&jobId=318&event=attempt_finished&limit=20"
+```
+
+```json
+{
+  "items": [
+    {
+      "id": "1207",
+      "createdAt": "2026-01-15T10:24:03.120Z",
+      "scanId": "42",
+      "assessmentId": null,
+      "jobKind": "step",
+      "jobId": "318",
+      "attempt": 1,
+      "event": "attempt_finished",
+      "payload": {
+        "outcome": "rejected",
+        "duration_ms": 81234,
+        "error_code": "output_validation_error",
+        "feedback_eligible": true
+      }
+    }
+  ],
+  "nextCursor": "1207",
+  "limit": 20,
+  "order": "asc"
+}
+```
+
+`nextCursor` is `null` on the last page. Invalid parameters return `422` with a
+per-field `errors` list, and an unknown scan returns `404`.
+
+## Retention
+
+Audit events are kept for the life of the scan and are deleted with it. The table is
+append-only: existing events cannot be updated.
+
+Transcripts are kept while their scan is queued or running, and while a paused, failed, or
+stopped scan keeps its resumable cache (`ENGINE_SCAN_CACHE_RETENTION_DAYS`). After that, the
+engine's regular artifact cleanup removes them once they are older than
+`ENGINE_JOB_TRANSCRIPT_RETENTION_DAYS`.
+
+<Note>
+  For de-duplication, ranker, and post-script jobs, `job_finished` with `completed` means
+  the job produced validated output. Check the scan's results for whether that output was
+  then stored.
+</Note>

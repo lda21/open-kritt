@@ -1,0 +1,175 @@
+---
+title: "Deterministic tools"
+description: "Import dependency, secret, infrastructure and static-analysis tool output into assessments and scans."
+---
+
+Deterministic security tools - dependency auditors, secret scanners, infrastructure checkers
+and static analyzers - complement the model-driven workflows. Their findings join the
+assessment's findings, go through the same de-duplication, validation and ranking, and count
+toward the ASVS requirements they map to.
+
+## Why tools run outside the scan runner
+
+These tools need current advisory feeds and rule registries. The scan runner that executes
+the AI agents has no network egress by design, so open·kritt does **not** run the tools
+inside it. You run them on a host with network access - a CI job or a workstation - against
+the same revision you scanned, and import the outputs. Nothing in the assessment executes
+them.
+
+## Supported formats
+
+| `format` | Produced by | Default category | Becomes |
+| --- | --- | --- | --- |
+| `osv-scanner` | `osv-scanner --format json` (OSV-Scanner JSON) | `sca` | One `vulnerable_component` finding per package and advisory group. |
+| `npm-audit` | `npm audit --json` (`auditReportVersion` 2, npm 7 or later) | `sca` | One `vulnerable_component` finding per package and advisory, with CWE ids from the advisory and the `package.json` beside the audited lockfile as evidence. |
+| `cyclonedx` | CycloneDX JSON (spec 1.4 to 1.6) with a `vulnerabilities` array | `sca` | One `vulnerable_component` finding per affected component and vulnerability; vulnerabilities analyzed as not affected are skipped. |
+| `gitleaks` | `gitleaks ... --report-format json --redact` | `secrets` | One `insecure_configuration` finding per secret location. |
+| `trivy` | `trivy fs` / `trivy config` with `--format json` | `other` (the runner script sets `sca` for `trivy fs` and `iac` for `trivy config`) | Vulnerabilities become `vulnerable_component` findings; failed misconfiguration checks and secrets become `insecure_configuration` findings. |
+| `sarif` | Any SARIF 2.1.0 producer, for example semgrep `--sarif` | `other` | One finding per result: a `vulnerability` with the CWE from the rule's tags; with category `secrets` or `iac` an `insecure_configuration`, with `sca` a `vulnerable_component`. |
+
+**npm audit is a first-class input, not a fallback.** On hosts where only the package
+manager's own audit is available, `npm audit --json` alone gives the assessment its
+dependency findings, with advisory ids, affected ranges, CWE ids and fix versions.
+
+Upload limits: 10 MiB per output, accepted only before the assessment starts collecting.
+See [import tool output](/assessments/api-reference#import-tool-output).
+
+## The runner script
+
+`scripts/security-tools/run-deterministic-tools.sh` runs whichever supported tools are
+installed against a checkout and writes their outputs plus a `manifest.json`:
+
+```bash
+scripts/security-tools/run-deterministic-tools.sh ./checkout ./tool-output
+```
+
+| Tool | Output | Notes |
+| --- | --- | --- |
+| osv-scanner | `osv-scanner.json` | Recursive source scan. |
+| gitleaks | `gitleaks.json` | Always `--redact`, files only (no history). |
+| trivy | `trivy-fs.json`, `trivy-config.json` | `trivy fs` with the vulnerability scanner only; `trivy config` for infrastructure as code. |
+| semgrep | `semgrep.sarif` | Rule set from `OPENKRITT_SEMGREP_CONFIG` (default `p/default`), metrics off. |
+| npm audit | `npm-audit.json` | Only when the checkout has `package-lock.json` or `npm-shrinkwrap.json`; `--package-lock-only`, so no install is needed. |
+
+- `OPENKRITT_SECURITY_TOOLS=osv-scanner,npm-audit` limits the run to a subset.
+- `OPENKRITT_NPM_REGISTRY` sets the registry npm audit uses instead of one configured by the
+  checkout's `.npmrc`.
+- The output directory must be outside the scanned tree, and files are created readable by
+  the current user only.
+- `manifest.json` records, per tool, its version, the exact command, the exit code, the
+  status (`ok`, `failed`, `skipped`, `not_installed`), the SHA-256 of the output and notes,
+  for example when the checkout ships its own `.gitleaks.toml`, `.semgrepignore` or `.npmrc`
+  that the tool applies.
+- The script never uploads anything.
+
+### Importing the outputs
+
+`scripts/security-tools/import-tool-results.mjs` uploads every successful output listed in a
+manifest to an assessment. It checks each file's SHA-256 against the manifest before sending
+it and compares the SHA-256 the API reports afterwards; it refuses files that are not regular
+files inside the output directory and never prints file contents.
+
+```bash
+node scripts/security-tools/import-tool-results.mjs --assessment 7 --api http://127.0.0.1:3002 ./tool-output
+node scripts/security-tools/import-tool-results.mjs --assessment 7 --dry-run ./tool-output
+
+# a single file
+node scripts/security-tools/import-tool-results.mjs --assessment 7 \
+  --file npm-audit.json --format npm-audit --tool npm --tool-version 10.8.2
+```
+
+`--api` defaults to `$OPENKRITT_API_URL`, then `http://localhost:3002`. The scripts need
+Node.js 20 or later and nothing else.
+
+## Secret redaction
+
+Secret scanners report secrets; open·kritt keeps the values out of everything it stores:
+
+- **At the source.** The runner always runs gitleaks with `--redact` and deletes the report
+  if any finding still carries a secret value. trivy runs without its secret scanner.
+- **At upload.** Before a tool run is stored, the API removes the secret-bearing fields:
+  gitleaks `Secret`, `Match`, `Line`, `Message`, `Author` and `Email`; trivy `Match` and
+  `Code`; SARIF `snippet` and `contextRegion` (always) and, for the `secrets` category, also
+  fingerprints, fixes and result messages. Any removed value that also appears elsewhere in
+  the output, for example quoted in a description, is replaced with `[REDACTED]`. The tool
+  run's summary records whether anything was removed.
+- **At normalization.** The engine applies the same removal again before it creates findings,
+  so data stored by other means gets the same treatment.
+- **Never echoed.** Validation errors, logs and audit records never quote uploaded content.
+
+Secret findings point at the file and line, which is all the validator needs; it then checks
+the code itself. Model prompts instruct the models never to paste secret values into
+evidence snippets.
+
+## Dependency data for scans
+
+Dependency-focused workflows can read advisory data from the scan
+[configuration](/scans/configuration) instead of asserting advisory ids, affected ranges or
+fixed versions from memory. They look for `configuration.deterministic_tools.sca` (or a
+top-level `sca` object).
+
+`scripts/security-tools/sca-to-scan-config.mjs` converts OSV-Scanner JSON or npm audit JSON
+into that block:
+
+```bash
+osv-scanner --format json --recursive ./checkout > osv.json
+node scripts/security-tools/sca-to-scan-config.mjs osv.json --root ./checkout > sca-config.json
+
+npm audit --json > npm-audit.json
+node scripts/security-tools/sca-to-scan-config.mjs npm-audit.json \
+  --lockfile package-lock.json --tool-version "$(npm --version)" > sca-config.json
+```
+
+Merge the result into the `configuration` object when you [create the scan](/scans/create):
+
+```json
+{
+  "deterministic_tools": {
+    "sca": [
+      {
+        "ecosystem": "npm",
+        "package": "example-parser",
+        "version": "1.2.0",
+        "version_kind": "installed",
+        "direct": false,
+        "advisories": [
+          {
+            "id": "GHSA-2c3x-4f5g-6h7j",
+            "aliases": ["npm-advisory-1001"],
+            "severity": "high",
+            "summary": "Prototype pollution in example-parser",
+            "affected_ranges": ["<1.2.6"],
+            "cwe": ["CWE-1321"],
+            "fixed_versions": [],
+            "references": ["https://github.com/advisories/GHSA-2c3x-4f5g-6h7j"]
+          }
+        ]
+      }
+    ],
+    "source": {
+      "tool": "npm audit",
+      "input_format": "npm-audit",
+      "tool_version": "10.8.2",
+      "generated_at": "2026-01-02T03:04:05.000Z",
+      "input_sha256": "...",
+      "lockfile_sha256": "..."
+    }
+  }
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `ecosystem`, `package` | As reported by the tool (`npm`, `PyPI`, `Go`, ...). |
+| `version`, `version_kind` | The installed version (`installed`) when known. npm audit reports only affected ranges; with `--lockfile` each installed copy becomes its own entry, otherwise `version` is the affected range (`affected_range`). |
+| `advisories[].id`, `aliases` | The advisory id (GHSA ids first) and its other ids. |
+| `advisories[].severity`, `summary` | The tool's severity label and a one-line summary. |
+| `advisories[].affected_ranges`, `fixed_versions` | Affected version ranges, and fix versions as the tool reports them (OSV fixed events; the version `npm audit fix` would install). |
+| `advisories[].cwe` | CWE ids of the advisory. |
+| `manifests` (OSV) and `direct` (npm audit) | The manifest or lockfile the package came from (relative to `--root`; absolute paths are reduced to file names), and whether it is a direct dependency. |
+| `source` | The tool, its version (`--tool-version`), when the input was generated (`--generated-at`, otherwise the input file's modification time), and the SHA-256 of the input and of the lockfile. |
+
+The conversion is deterministic: the same input and flags always give the same output, with
+entries sorted by ecosystem, package and version and advisories by id.
+
+Next: [limitations](/assessments/limitations).
