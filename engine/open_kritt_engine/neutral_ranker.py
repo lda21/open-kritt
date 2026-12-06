@@ -116,8 +116,11 @@ _FINDING_FIELDS = (
 DEFAULT_NEUTRAL_LEVEL_DEFINITIONS = """No operator level definitions were configured. Use these generic definitions:
 - Critical: unauthenticated or trivially reachable compromise of the application, its data or its host.
 - High: authentication or authorization bypass, account takeover, or exposure or tampering of sensitive data.
-- Medium: meaningful impact that needs notable preconditions, or an important missing or misconfigured control.
-- Low: limited impact or a hardening gap with a concrete but minor consequence.
+- Medium: meaningful impact on other users' data or on the application's integrity or availability under realistic \
+preconditions, or a missing or misconfigured control that by itself enables such an attack in this codebase.
+- Low: limited impact: information that helps an attacker only indirectly (for example account existence, versions \
+or stack traces), a defence-in-depth gap that needs another flaw, an effect limited to the attacker's own data or a \
+single request, or a component whose affected functionality is not reached.
 - Informational: no demonstrated security impact, including likely false positives."""
 
 
@@ -289,7 +292,16 @@ def build_neutral_ranker_prompt(
         "the secret or primitive is used and verify the claimed exploit path against the code, because the claim "
         "can be wrong: a key that signs session tokens is not the same as one that is only read by a test.\n"
         "- Rate vulnerable components by whether the affected functionality is reachable from this codebase and "
-        "what it enables, not by a generic advisory score.\n"
+        "what it enables, not by a generic advisory score. A component whose affected functionality is not reached "
+        "is component hygiene: `low`, or `informational` when the advisory cannot apply in any configuration.\n"
+        "- Calibrate the lower levels. A missing control or insecure configuration that becomes exploitable only "
+        "together with another flaw is `low` unless that other flaw exists in this codebase; when it does, rate the "
+        "chain at the finding that completes it. Disclosure of technical details or of whether an account exists is "
+        "`low` unless it directly enables a higher-impact attack that the code shows. Denial of service is `medium` "
+        "when an unauthenticated attacker can make the application unavailable to other users with modest effort, "
+        "and `low` when the effect stays within one request or the attacker's own session.\n"
+        "- When two levels fit, choose the lower one unless the cited code demonstrates the higher impact. "
+        "Over-rating is as harmful as under-rating: it pushes the issues that matter down the triage order.\n"
         "- Put likely false positives last: rate them `informational` with `exploitability` set to "
         "`theoretical`, and say in `reasoning` that the finding is a likely false positive and why.\n\n"
         "Field guide for each target:\n"

@@ -313,6 +313,9 @@ def test_neutral_prompt_states_the_rating_policy():
     assert "by what an attacker can actually achieve with them in this codebase" in prompt
     assert "verify the claimed exploit path against the code, because the claim can be wrong" in prompt
     assert "Put likely false positives last: rate them `informational`" in prompt
+    assert "When two levels fit, choose the lower one unless the cited code demonstrates the higher impact" in prompt
+    assert "affected functionality is not reached is component hygiene" in prompt
+    assert "becomes exploitable only together with another flaw is `low`" in prompt
     assert "say in `reasoning` that the finding is a likely false positive" in prompt
     for field in ("finding_class", "exploitability", "attack_vector", "preconditions", "root_bug"):
         assert f"`{field}`" in prompt
