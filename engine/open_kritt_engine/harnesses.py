@@ -380,8 +380,10 @@ def _prepare_docker_sandbox(cmd: list[str]):
     create = _docker_control_run(
         [cmd[0], "network", "create", *egress_args, "--label", "open-kritt.scan-sandbox=1", network],
     )
+    # Only the proxy for the runner's model provider joins its network.
+    policy = scan_isolation.runner_egress_policy(cmd)
     if create.returncode == 0:
-        return scan_isolation.attach_egress_proxy(cmd[0], network, run=_docker_control_run)
+        return scan_isolation.attach_egress_proxy(cmd[0], network, run=_docker_control_run, policy=policy)
 
     create_error = f"{create.stdout}\n{create.stderr}".lower()
     address_pool_exhausted = (
@@ -404,7 +406,7 @@ def _prepare_docker_sandbox(cmd: list[str]):
                 ],
             )
             if fallback.returncode == 0:
-                return scan_isolation.attach_egress_proxy(cmd[0], network, run=_docker_control_run)
+                return scan_isolation.attach_egress_proxy(cmd[0], network, run=_docker_control_run, policy=policy)
 
     raise HarnessError("Could not create the scan network.", code="start_failed")
 
@@ -946,8 +948,13 @@ def _scan_docker_command(
     runner_image: str | None = None,
     memory_limit_mb: int = 0,
     memory_reservation_mb: int = 0,
+    egress_policy: str | None = None,
 ) -> list[str]:
-    """Run a tool-enabled harness in a per-job network and mount namespace."""
+    """Run a tool-enabled harness in a per-job network and mount namespace.
+
+    ``egress_policy`` is the model provider the runner calls; in proxy egress
+    mode it selects that provider's allowlisting proxy.
+    """
 
     docker = shutil.which(os.getenv("ENGINE_DOCKER_BIN", "docker"))
     if not docker:
@@ -1074,7 +1081,7 @@ def _scan_docker_command(
         if key in env:
             docker_cmd.extend(["--env", key])
     # scan-isolation hook: proxy egress mode routes the runner through the proxy (empty in open mode).
-    docker_cmd.extend(scan_isolation.scan_runner_egress_docker_args())
+    docker_cmd.extend(scan_isolation.scan_runner_egress_docker_args(egress_policy))
     container_cmd = [_container_path(str(part), repo_dir=repo_dir, home=home) for part in cmd]
     docker_cmd.extend([image, *container_cmd])
     return docker_cmd
@@ -1083,6 +1090,20 @@ def _scan_docker_command(
 def normalize_model_provider(value: Any) -> str | None:
     provider = str(value or "").strip().lower()
     return provider or None
+
+
+def codex_egress_policy(model_provider: str | None, codex_model_provider: str | None = None) -> str:
+    """The egress policy (product provider) of a Codex runner: ``codex`` for Codex/OpenAI logins."""
+
+    return normalize_model_provider(model_provider) or normalize_model_provider(codex_model_provider) or "codex"
+
+
+def claude_egress_policy(provider: str | None, model_provider: str | None) -> str:
+    """The egress policy of a Claude Code runner: ``openrouter`` or the Claude provider."""
+
+    if provider == "openrouter":
+        return "openrouter"
+    return normalize_model_provider(model_provider) or "claude"
 
 
 def codex_cli_model_provider(
@@ -1817,6 +1838,7 @@ class CodexHarness:
                     runner_image=runner_image,
                     memory_limit_mb=self.runner_memory_mb,
                     memory_reservation_mb=self.runner_memory_reservation_mb,
+                    egress_policy=codex_egress_policy(self.model_provider, self.codex_model_provider),
                 )
             started_at = time.time()
             proc = _run_process(cmd, prompt, repo_dir, self.timeout_seconds, env=actual_env)
@@ -1948,6 +1970,7 @@ class CodexHarness:
             runner_image=runner_image,
             memory_limit_mb=self.runner_memory_mb,
             memory_reservation_mb=self.runner_memory_reservation_mb,
+            egress_policy=codex_egress_policy(self.model_provider, self.codex_model_provider),
         )
         started_at = time.time()
         proc = _run_process(cmd, _resume_json_prompt(schema), repo_dir, self.timeout_seconds, env=env)
@@ -2074,6 +2097,7 @@ class ClaudeHarness:
                 runner_image=runner_image,
                 memory_limit_mb=self.runner_memory_mb,
                 memory_reservation_mb=self.runner_memory_reservation_mb,
+                egress_policy=claude_egress_policy(provider, self.model_provider),
             )
             if allow_tools
             else cmd
@@ -2215,6 +2239,7 @@ class CursorHarness:
             runner_image=runner_image,
             memory_limit_mb=self.runner_memory_mb,
             memory_reservation_mb=self.runner_memory_reservation_mb,
+            egress_policy="cursor",
         )
         proc = _run_process(cmd, prompt, repo_dir, self.timeout_seconds, env=actual_env)
         process_output = _process_output(proc)

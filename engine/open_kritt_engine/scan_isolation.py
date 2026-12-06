@@ -13,6 +13,14 @@ Two independent controls are implemented here so that the hooks in
   the only reachable peer is the allowlisting CONNECT proxy
   (:mod:`open_kritt_engine.egress_proxy`), which the engine attaches to the
   job network for the lifetime of the runner.
+* **Per-provider egress policies** (environment
+  ``ENGINE_SCAN_EGRESS_PROVIDER_PROXIES``, for example
+  ``codex=open-kritt-egress-proxy-codex,claude=open-kritt-egress-proxy-claude``).
+  Each runner is labelled with the model provider it calls, and only that
+  provider's proxy container, with its own allowlist, is attached to the job
+  network. A provider without an entry uses the default proxy container. The
+  proxy is always reached under the same alias, so runner commands do not
+  change.
 
 Defaults (``ENGINE_DISABLE_SCAN_WEB_TOOLS=false``, ``ENGINE_SCAN_EGRESS_MODE=open``)
 keep the historical behaviour: runner commands and Docker calls are unchanged.
@@ -38,6 +46,9 @@ DISABLE_SCAN_WEB_TOOLS_ENV = "ENGINE_DISABLE_SCAN_WEB_TOOLS"
 SCAN_EGRESS_MODE_ENV = "ENGINE_SCAN_EGRESS_MODE"
 SCAN_EGRESS_PROXY_CONTAINER_ENV = "ENGINE_SCAN_EGRESS_PROXY_CONTAINER"
 SCAN_EGRESS_PROXY_URL_ENV = "ENGINE_SCAN_EGRESS_PROXY_URL"
+SCAN_EGRESS_PROVIDER_PROXIES_ENV = "ENGINE_SCAN_EGRESS_PROVIDER_PROXIES"
+EGRESS_POLICY_LABEL_KEY = "open-kritt.egress-policy"
+DEFAULT_EGRESS_POLICY = "default"
 
 EGRESS_MODE_OPEN = "open"
 EGRESS_MODE_PROXY = "proxy"
@@ -48,6 +59,7 @@ SCAN_EGRESS_LABEL = "open-kritt.scan-egress=proxy"
 
 _CONTAINER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_POLICY_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 
 # Claude Code: ``--disallowedTools`` removes the named built-in tools from the
 # model's tool list, and the removal holds together with
@@ -77,6 +89,44 @@ class EgressSettings:
     url: str
     proxy_host: str
     error: str | None = None
+    # Model provider -> proxy container with that provider's allowlist.
+    provider_proxies: tuple[tuple[str, str], ...] = ()
+
+    def container_for(self, policy: str | None) -> str:
+        """The proxy container for a runner's egress policy (the default container when unmapped)."""
+
+        return dict(self.provider_proxies).get(normalize_egress_policy(policy), self.container)
+
+    def proxy_containers(self) -> list[str]:
+        """Every configured proxy container, default first, without duplicates."""
+
+        containers = [self.container, *(container for _policy, container in self.provider_proxies)]
+        return [name for index, name in enumerate(containers) if name and name not in containers[:index]]
+
+
+def normalize_egress_policy(value: str | None) -> str:
+    policy = str(value or "").strip().lower()
+    return policy if _POLICY_NAME_RE.match(policy) else DEFAULT_EGRESS_POLICY
+
+
+def _parse_provider_proxies(raw: str) -> tuple[tuple[tuple[str, str], ...], str | None]:
+    """Parse ``provider=container`` pairs separated by commas or whitespace."""
+
+    pairs: dict[str, str] = {}
+    for entry in re.split(r"[\s,]+", raw.strip()):
+        if not entry:
+            continue
+        provider, separator, container = entry.partition("=")
+        provider = provider.strip().lower()
+        container = container.strip()
+        if not separator or not _POLICY_NAME_RE.match(provider) or provider == DEFAULT_EGRESS_POLICY:
+            return (), f"{SCAN_EGRESS_PROVIDER_PROXIES_ENV} entries must look like provider=container."
+        if not _CONTAINER_NAME_RE.match(container):
+            return (), f"{SCAN_EGRESS_PROVIDER_PROXIES_ENV} names an invalid Docker container for '{provider}'."
+        if provider in pairs and pairs[provider] != container:
+            return (), f"{SCAN_EGRESS_PROVIDER_PROXIES_ENV} maps '{provider}' to more than one container."
+        pairs[provider] = container
+    return tuple(sorted(pairs.items())), None
 
 
 def _configuration_error(message: str, *, harness: str | None = None):
@@ -295,7 +345,10 @@ def read_scan_egress_settings() -> EgressSettings:
         return EgressSettings(
             mode=mode, container=container, url=_redacted_url(raw_url) or "", proxy_host="", error=str(exc)
         )
-    return EgressSettings(mode=mode, container=container, url=url, proxy_host=host)
+    provider_proxies, error = _parse_provider_proxies(os.getenv(SCAN_EGRESS_PROVIDER_PROXIES_ENV) or "")
+    if error:
+        return EgressSettings(mode=mode, container=container, url=url, proxy_host=host, error=error)
+    return EgressSettings(mode=mode, container=container, url=url, proxy_host=host, provider_proxies=provider_proxies)
 
 
 def scan_egress_settings() -> EgressSettings:
@@ -309,13 +362,17 @@ def scan_egress_settings() -> EgressSettings:
     return settings
 
 
-def scan_runner_egress_docker_args() -> list[str]:
-    """``docker run`` arguments that route a runner through the egress proxy."""
+def scan_runner_egress_docker_args(policy: str | None = None) -> list[str]:
+    """``docker run`` arguments that route a runner through the egress proxy.
+
+    ``policy`` is the model provider the runner calls. It is recorded as a
+    label, from which the sandbox setup picks that provider's proxy container.
+    """
 
     settings = scan_egress_settings()
     if settings.mode != EGRESS_MODE_PROXY:
         return []
-    args = ["--label", SCAN_EGRESS_LABEL]
+    args = ["--label", SCAN_EGRESS_LABEL, "--label", f"{EGRESS_POLICY_LABEL_KEY}={normalize_egress_policy(policy)}"]
     for key in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"):
         args.extend(["--env", f"{key}={settings.url}"])
     for key in ("NO_PROXY", "no_proxy"):
@@ -335,19 +392,38 @@ def scan_network_create_args() -> list[str]:
 ControlRunner = Callable[[list[str]], Any]
 
 
-def attach_egress_proxy(docker: str, network: str, *, run: ControlRunner) -> None:
-    """Connect the egress proxy to a freshly created internal job network.
+def runner_egress_policy(cmd: list[str]) -> str | None:
+    """The egress policy label of a ``docker run`` command, if it has one."""
 
-    On failure the network is removed and the job fails closed.
+    prefix = f"{EGRESS_POLICY_LABEL_KEY}="
+    for index, part in enumerate(cmd[:-1]):
+        if part == "--label" and str(cmd[index + 1]).startswith(prefix):
+            return str(cmd[index + 1])[len(prefix) :]
+    return None
+
+
+def attach_egress_proxy(docker: str, network: str, *, run: ControlRunner, policy: str | None = None) -> None:
+    """Connect the runner's egress proxy to a freshly created internal job network.
+
+    Only the proxy for the runner's ``policy`` (its model provider) is
+    attached, always under the proxy URL's host name. On failure the network is
+    removed and the job fails closed.
     """
 
     settings = scan_egress_settings()
     if settings.mode != EGRESS_MODE_PROXY:
         return
-    connected = run([docker, "network", "connect", "--alias", settings.proxy_host, network, settings.container])
+    container = settings.container_for(policy)
+    connected = run([docker, "network", "connect", "--alias", settings.proxy_host, network, container])
     if getattr(connected, "returncode", 1) == 0:
         return
     run([docker, "network", "rm", network])
+    if container != settings.container:
+        raise _configuration_error(
+            f"Scan egress proxy mode is enabled, but the egress proxy container '{container}' for "
+            f"'{normalize_egress_policy(policy)}' runners could not be attached to the scan network, so no runner "
+            f"was started. Start that proxy and confirm {SCAN_EGRESS_PROVIDER_PROXIES_ENV} matches its container name."
+        )
     raise _configuration_error(
         f"Scan egress proxy mode is enabled, but the egress proxy container '{settings.container}' could not be "
         "attached to the scan network, so no runner was started. Start it with "
@@ -357,20 +433,23 @@ def attach_egress_proxy(docker: str, network: str, *, run: ControlRunner) -> Non
 
 
 def remove_scan_network(docker: str, network: str, *, run: ControlRunner, recover_stale_proxy: bool = False):
-    """Remove a per-job network, detaching the egress proxy first in proxy mode.
+    """Remove a per-job network, detaching the egress proxies first in proxy mode.
 
-    ``recover_stale_proxy`` retries a failed removal after detaching the
-    configured proxy, for networks left behind by an earlier proxy-mode engine.
+    Every configured proxy container is detached, whichever one the runner
+    used. ``recover_stale_proxy`` retries a failed removal after detaching the
+    configured proxies, for networks left behind by an earlier proxy-mode engine.
     """
 
     settings = read_scan_egress_settings()
-    proxy_container = settings.container if _CONTAINER_NAME_RE.match(settings.container or "") else ""
-    if settings.mode == EGRESS_MODE_PROXY and proxy_container:
-        run([docker, "network", "disconnect", "-f", network, proxy_container])
+    proxy_containers = [name for name in settings.proxy_containers() if _CONTAINER_NAME_RE.match(name)]
+    if settings.mode == EGRESS_MODE_PROXY and proxy_containers:
+        for container in proxy_containers:
+            run([docker, "network", "disconnect", "-f", network, container])
         return run([docker, "network", "rm", network])
     removed = run([docker, "network", "rm", network])
-    if recover_stale_proxy and proxy_container and getattr(removed, "returncode", 0) != 0:
-        run([docker, "network", "disconnect", "-f", network, proxy_container])
+    if recover_stale_proxy and proxy_containers and getattr(removed, "returncode", 0) != 0:
+        for container in proxy_containers:
+            run([docker, "network", "disconnect", "-f", network, container])
         removed = run([docker, "network", "rm", network])
     return removed
 
@@ -392,6 +471,8 @@ def scan_isolation_profile(data_dir: str | None = None) -> dict[str, Any]:
     egress_proxy = None
     if egress_mode != EGRESS_MODE_OPEN:
         egress_proxy = {"container": settings.container or None, "url": settings.url or None}
+        if settings.provider_proxies:
+            egress_proxy["provider_containers"] = dict(settings.provider_proxies)
     return {
         "web_tools": "disabled" if scan_web_tools_disabled(data_dir) else "enabled",
         "egress_mode": egress_mode,

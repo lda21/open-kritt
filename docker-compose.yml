@@ -132,6 +132,7 @@ services:
       ENGINE_SCAN_EGRESS_MODE: ${ENGINE_SCAN_EGRESS_MODE:-open}
       ENGINE_SCAN_EGRESS_PROXY_CONTAINER: ${ENGINE_SCAN_EGRESS_PROXY_CONTAINER:-open-kritt-egress-proxy}
       ENGINE_SCAN_EGRESS_PROXY_URL: ${ENGINE_SCAN_EGRESS_PROXY_URL:-http://open-kritt-egress-proxy:3128}
+      ENGINE_SCAN_EGRESS_PROVIDER_PROXIES: ${ENGINE_SCAN_EGRESS_PROVIDER_PROXIES:-}
       ENGINE_MODEL_CATALOG_REFRESH_SECONDS: ${ENGINE_MODEL_CATALOG_REFRESH_SECONDS:-300}
       ENGINE_MODEL_CATALOG_TIMEOUT_SECONDS: ${ENGINE_MODEL_CATALOG_TIMEOUT_SECONDS:-10}
       ENGINE_CODEX_AUTO_UPDATE: ${ENGINE_CODEX_AUTO_UPDATE:-false}
@@ -210,6 +211,53 @@ services:
     restart: unless-stopped
     volumes:
       # Same source as the engine so the proxy always matches the engine code.
+      - ./engine:/app:ro
+
+  # Optional per-provider proxies. Each has its own allowlist and is attached
+  # only to runners of that model provider when ENGINE_SCAN_EGRESS_PROVIDER_PROXIES
+  # maps the provider to it, for example
+  # codex=open-kritt-egress-proxy-codex,claude=open-kritt-egress-proxy-claude.
+  # Runners of other providers keep using egress-proxy above.
+  egress-proxy-codex:
+    profiles: ['egress-proxy-codex']
+    image: ${ENGINE_SCAN_RUNNER_IMAGE:-open-kritt-engine:local}
+    container_name: open-kritt-egress-proxy-codex
+    command: ['python', '-m', 'open_kritt_engine.egress_proxy', '--listen', '0.0.0.0:3128']
+    environment:
+      EGRESS_PROXY_ALLOW: ${ENGINE_SCAN_EGRESS_ALLOW_CODEX:-chatgpt.com:443}
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUNBUFFERED: '1'
+    user: '65534:65534'
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    pids_limit: 128
+    restart: unless-stopped
+    volumes:
+      - ./engine:/app:ro
+
+  egress-proxy-claude:
+    profiles: ['egress-proxy-claude']
+    image: ${ENGINE_SCAN_RUNNER_IMAGE:-open-kritt-engine:local}
+    container_name: open-kritt-egress-proxy-claude
+    command: ['python', '-m', 'open_kritt_engine.egress_proxy', '--listen', '0.0.0.0:3128']
+    environment:
+      EGRESS_PROXY_ALLOW: ${ENGINE_SCAN_EGRESS_ALLOW_CLAUDE:-api.anthropic.com:443}
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUNBUFFERED: '1'
+    user: '65534:65534'
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    pids_limit: 128
+    restart: unless-stopped
+    volumes:
       - ./engine:/app:ro
 
   executor-view:
