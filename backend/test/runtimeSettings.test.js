@@ -37,6 +37,7 @@ test('settings API exposes the whitelisted runtime settings', async () => {
       'maxConcurrentScans',
       'maxWorkersPerScan',
       'workersPerAccount',
+      'assessmentWorkers',
       'autoscaleScanWorkersOnProviderCapacity',
       'codexMaxSubagentsPerSession',
       'codexFastMode',

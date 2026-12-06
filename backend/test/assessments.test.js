@@ -869,7 +869,13 @@ test('changeAssessmentStatus locks the row, enforces transitions and requeues fa
   assert.equal(retried.assessment.status, 'pending');
   assert.equal(retried.assessment.error, null);
   const [[, reset]] = callsNamed(failed, 'assessmentJob.updateMany');
-  assert.deepEqual(reset.where, { assessmentId: 1n, stage: 'validation', status: 'failed', kind: { not: 'plan' } });
+  assert.deepEqual(reset.where, {
+    assessmentId: 1n,
+    stage: 'validation',
+    status: 'failed',
+    kind: { not: 'plan' },
+    OR: [{ error: null }, { NOT: { error: { contains: 'Diagnostic: cyber_safety_blocked' } } }],
+  });
   assert.equal(reset.data.status, 'pending');
   assert.equal(reset.data.error, null);
 

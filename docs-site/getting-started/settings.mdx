@@ -14,6 +14,7 @@ and whether that value is live or needs an engine container recreation.
 | Engine worker slots | Live | Aggregate capacity shared by scan workflow and post-processing jobs. Set it to `0` to pause pickup of new work. |
 | Concurrent scan pool | Live | Maximum number of immediately started scans admitted at once. Queued scans wait until the active pool is empty. |
 | Workers per scan | Live | Hard cap on worker slots used by one scan. Set it to `0` for automatic fair sharing. |
+| Assessment workers | Live | Worker slots that may run [security assessment](/assessments/overview) jobs at the same time (default `1`, `0` pauses assessments). They share the engine worker slots and memory admission with scans. |
 | Autoscale on provider capacity | Live | Reduces a scan's future worker cap after the provider reports server-capacity throttling. It does not change account quota limits. |
 | Codex Fast mode | Live | Requests faster responses at higher usage cost for native Codex models that advertise Fast support. Disabled by default. |
 | Minimum free storage | Live | Pauses new scan containers below the configured host free-space floor. |

@@ -86,7 +86,7 @@ You can change the status with `PATCH`:
 | --- | --- | --- |
 | `pending`, `running` | `stopped` | The engine stops before the next job. A job that is already running finishes. |
 | `stopped` | `pending` | Resumes from the current stage. |
-| `failed` | `pending` | Retries: the failed jobs of the current stage run again. |
+| `failed` | `pending` | Retries: the failed jobs of the current stage run again, except jobs the provider blocked under its cyber-safety policy (see below). |
 
 A `completed` assessment cannot change status. Completed, failed and stopped assessments can
 be deleted when none of their jobs is running.
@@ -97,13 +97,37 @@ Model jobs follow the same retry policy as scan post-processing. Output that is 
 JSON or does not match the job's schema is retried with bounded
 [validation feedback](/scan-results/job-audit-logs#validation-feedback-on-retries)
 (`ENGINE_RETRY_COUNT`, default 2). Provider safety blocks are retried only up to
-`ENGINE_CYBER_SAFETY_RETRY_COUNT` (default 0). A rate-limited job waits at least 60 seconds
-and is deferred at most 50 times.
+`ENGINE_CYBER_SAFETY_RETRY_COUNT` (default 0).
+
+Rate limits use the same backoff as scans: a limited job waits one minute, doubling with each
+deferral of that job, up to 10 minutes for rate limits and 30 minutes for quota and subagent
+limits. A provider `retry-after` within that cap is honoured; a longer quota window is
+probed every 30 minutes, because providers can reset a window early. When the limit is on
+the provider account (`rate_limited`, `account_quota_limited`), every other pending model
+job of the assessment waits for the same window, without counting a deferral of its own, so
+jobs do not start only to be limited in turn. A job fails after 400 deferrals, which at the
+quota backoff covers a weekly subscription window. Capacity throttles (`provider_throttled`,
+`subagent_limited`) defer only the job that hit them.
 
 Failures that no other job could avoid fail the whole assessment: missing or changed member
 scans, provider authentication, configuration, quota, model access or model availability
 errors, and errors in a deterministic stage. A model job that fails for another reason is
 marked `failed`; what it would have decided is treated as not assessed.
+
+A provider cyber-safety block, once its retries are used, stops the assessment as it stops
+a scan: the job is recorded as failed, and the assessment fails with the provider's message
+so an operator can review it. Resuming the assessment (`failed` to `pending`) does not
+resend the blocked job; it stays failed and its decision is treated as not assessed, and the
+other jobs continue.
+
+### Checkpoints and resuming
+
+Each job's outcome is stored when the job finishes, so the job is the unit of work that is
+kept. After an engine restart, jobs that were running are requeued and run again; completed
+jobs are never rerun. Stopping and resuming, quota waits and retries after a failure all
+continue from the stored jobs, and the job limit counts every model job created, so a resumed
+assessment does not plan more work than the limit allows. A new assessment over the same
+scans does not reuse another assessment's jobs.
 
 Every model attempt is recorded in the [job audit trail](/scan-results/job-audit-logs) with
 the assessment id.
@@ -308,7 +332,7 @@ The JSON report carries the same information in `assurance.failing_requirements`
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `ENGINE_ASSESSMENT_WORKERS` | `1` | How many engine worker threads may run assessment work at the same time (0 disables assessments). Assessment jobs run on the scan worker pool, alternating with scan work, so they share its capacity and admission checks. |
+| `ENGINE_ASSESSMENT_WORKERS` | `1` | How many engine worker threads may run assessment work at the same time (0 disables assessments). Also the **Assessment workers** setting, applied live. Assessment jobs run on the scan worker pool, alternating with scan work, so they share its capacity and admission checks: the effective concurrency is at most the engine worker count and what memory admission allows. Ranking always runs one job at a time. More workers shorten an assessment without changing the total work or quota it uses; they raise the rate at which a subscription is used. |
 | `ENGINE_RETRY_COUNT` | `2` | Retries of a model job after invalid output. |
 | `ENGINE_CYBER_SAFETY_RETRY_COUNT` | `0` | Retries after a provider safety block. |
 | `ENGINE_CWE_CATALOG_PATH` | unset | Optional MITRE CWE XML or CSV export; CWE ids found in it are reported as known instead of unverified. |

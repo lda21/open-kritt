@@ -750,6 +750,10 @@ export function configurationView(configuration) {
   };
 }
 
+// Part of a job error the engine writes when the provider blocked the job
+// under its cyber-safety policy; such jobs stay failed when the assessment is resumed.
+export const CYBER_SAFETY_BLOCK_MARKER = 'Diagnostic: cyber_safety_blocked';
+
 export function serializeAssessment(row, extras = {}) {
   return {
     id: idString(row.id),

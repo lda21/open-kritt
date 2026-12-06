@@ -14,6 +14,7 @@ import {
   assessmentCounts,
   assessmentTransitionAllowed,
   checkMemberScans,
+  CYBER_SAFETY_BLOCK_MARKER,
   DELETABLE_ASSESSMENT_STATUSES,
   filterAndSortRequirements,
   initialAssessmentStatus,
@@ -183,9 +184,17 @@ export async function changeAssessmentStatus(tx, id, requested) {
   }
   if (existing.status === requested) return { kind: 'ok', assessment: existing };
   if (existing.status === 'failed' && requested === 'pending') {
-    // Retry: the failed jobs of the current stage run again.
+    // Retry: the failed jobs of the current stage run again, except jobs the
+    // provider blocked under its cyber-safety policy. Those stay failed (the
+    // assessment continues without them), so a blocked request is never resent.
     await tx.assessmentJob.updateMany({
-      where: { assessmentId: id, stage: existing.stage, status: 'failed', kind: { not: 'plan' } },
+      where: {
+        assessmentId: id,
+        stage: existing.stage,
+        status: 'failed',
+        kind: { not: 'plan' },
+        OR: [{ error: null }, { NOT: { error: { contains: CYBER_SAFETY_BLOCK_MARKER } } }],
+      },
       data: { status: 'pending', availableAt: new Date(), error: null },
     });
   }

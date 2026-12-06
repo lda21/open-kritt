@@ -349,6 +349,23 @@ class PostgresAssessmentStore:
         ).fetchall()
         return len(rows)
 
+    def delay_pending_model_jobs(
+        self, conn, assessment_id: int, *, until: datetime, exclude_job_id: int | None = None
+    ) -> int:
+        """Hold every pending model job of the assessment until ``until``; deferral counters are unchanged."""
+
+        rows = conn.execute(
+            """
+            UPDATE workflows.assessment_jobs
+            SET available_at = %s, updated_at = now()
+            WHERE assessment_id = %s AND status = 'pending' AND kind = 'model' AND available_at < %s
+              AND id <> %s
+            RETURNING id
+            """,
+            (until, assessment_id, until, exclude_job_id if exclude_job_id is not None else -1),
+        ).fetchall()
+        return len(rows)
+
     def claim_job(self, conn, assessment_id: int, stage: str, *, now: datetime, serial: bool) -> dict[str, Any] | None:
         if serial:
             running = conn.execute(

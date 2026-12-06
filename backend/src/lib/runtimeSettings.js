@@ -41,6 +41,14 @@ export const RUNTIME_SETTING_DEFINITIONS = Object.freeze({
     recommendedMax: 15,
     apply: 'live',
   }),
+  assessmentWorkers: Object.freeze({
+    envKey: 'ENGINE_ASSESSMENT_WORKERS',
+    defaultValue: 1,
+    min: 0,
+    max: 64,
+    recommendedMax: 4,
+    apply: 'live',
+  }),
   autoscaleScanWorkersOnProviderCapacity: Object.freeze({
     envKey: 'ENGINE_AUTOSCALE_SCAN_WORKERS_ON_PROVIDER_CAPACITY',
     defaultValue: true,

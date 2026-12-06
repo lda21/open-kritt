@@ -237,6 +237,20 @@ class InMemoryAssessmentStore:
                     count += 1
         return count
 
+    def delay_pending_model_jobs(self, conn, assessment_id, *, until, exclude_job_id=None):
+        count = 0
+        for job in self.jobs:
+            if (
+                job["assessment_id"] == assessment_id
+                and job["status"] == "pending"
+                and job["kind"] == "model"
+                and job["available_at"] < until
+                and job["id"] != exclude_job_id
+            ):
+                job["available_at"] = until
+                count += 1
+        return count
+
     def claim_job(self, conn, assessment_id, stage, *, now, serial):
         stage_jobs = [
             job
