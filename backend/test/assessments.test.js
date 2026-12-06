@@ -719,7 +719,11 @@ test('serializers return string ids, camelCase fields and safe defaults', () => 
     status: 'not_tested',
     needsHuman: 1,
     findingIds: [5n],
-    details: { needs_human_sources: ['verification_method'], model_status: 'pass' },
+    details: {
+      needs_human_sources: ['verification_method'],
+      model_status: 'pass',
+      mapping_conflicts: [{ finding_id: 5, verdict: 'confirmed', cwe: 'CWE-94' }, 'bad'],
+    },
     decidedBy: 'deterministic',
   });
   assert.equal(requirement.needsHuman, true);
@@ -727,6 +731,8 @@ test('serializers return string ids, camelCase fields and safe defaults', () => 
   assert.deepEqual(requirement.findingIds, ['5']);
   assert.deepEqual(requirement.needsHumanSources, ['verification_method']);
   assert.equal(requirement.modelStatus, 'pass');
+  assert.deepEqual(requirement.mappingConflicts, [{ findingId: '5', verdict: 'confirmed', cwe: 'CWE-94' }]);
+  assert.deepEqual(serializeRequirement({ requirementId: 'V1.1.1', status: 'pass' }).mappingConflicts, []);
 
   const jobRow = { id: 3n, assessmentId: 4n, runTimeMs: 1200n, promptFilled: 'p', outputJson: { a: 1 } };
   const job = serializeJob(jobRow);

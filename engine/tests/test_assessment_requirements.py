@@ -94,6 +94,7 @@ def consolidate(
     related=(),
     reason=None,
     available=True,
+    cwe_only=(),
 ):
     return consolidate_requirement(
         requirement,
@@ -103,6 +104,7 @@ def consolidate(
         related_findings=list(related),
         not_assessed_reason=reason,
         evidence_available=available,
+        cwe_mapped_ids=frozenset(cwe_only),
     )
 
 
@@ -131,8 +133,29 @@ CASES = [
         None,
     ),
     (
-        "confirmed finding beats a not-applicable section",
+        "confirmed finding named by ASVS id beats a not-applicable section",
         {"mapped": [finding(1, "confirmed")], "section": NA_SECTION},
+        "fail",
+        "deterministic",
+        None,
+    ),
+    (
+        "confirmed finding mapped only by CWE keeps a not-applicable section",
+        {"mapped": [finding(1, "confirmed")], "section": NA_SECTION, "cwe_only": [1]},
+        "not_applicable",
+        "model+verified-evidence",
+        None,
+    ),
+    (
+        "unresolved finding mapped only by CWE keeps a not-applicable section",
+        {"mapped": [finding(1, "needs_runtime")], "section": NA_SECTION, "cwe_only": [1]},
+        "not_applicable",
+        "model+verified-evidence",
+        None,
+    ),
+    (
+        "CWE-only mapping still fails a requirement in an applicable section",
+        {"mapped": [finding(1, "confirmed")], "cwe_only": [1]},
         "fail",
         "deterministic",
         None,
@@ -424,8 +447,26 @@ def test_consolidate_requirements_covers_every_requirement_at_the_level():
     assert list(by_id) == ["V1.1.1", "V1.2.1", "V2.1.1"]
     assert by_id["V1.1.1"]["status"] == "pass"
     assert by_id["V1.1.1"]["finding_ids"] == [7, 99]
-    assert by_id["V1.2.1"]["status"] == "fail"
+    # Finding 8 reaches V1.2.1 only through CWE-79; the section was judged not applicable.
+    conflict = by_id["V1.2.1"]
+    assert conflict["status"] == "not_applicable"
+    assert conflict["mapping_conflicts"] == [{"finding_id": 8, "verdict": "confirmed", "cwe": "CWE-79"}]
+    assert conflict["finding_ids"] == [8]
+    assert conflict["needs_human"] is True and "mapping_conflict" in conflict["needs_human_sources"]
+    assert "findings mapped only by CWE conflict with this decision and need review: 8" in conflict["rationale"]
     assert by_id["V2.1.1"]["rationale"] == "not assessed: stage disabled"
+
+    explicit = consolidate_requirements(
+        CATALOG,
+        level=1,
+        section_decisions={"V1.2": NA_SECTION},
+        model_results={},
+        findings=[finding(9, "confirmed", cwe="CWE-79", asvs=("V1.2.1",))],
+        not_assessed_reasons={},
+        evidence_available=True,
+    )
+    named = next(row for row in explicit if row["requirement_id"] == "V1.2.1")
+    assert (named["status"], named["mapping_conflicts"]) == ("fail", [])
 
 
 # ---------------------------------------------------------------------------
