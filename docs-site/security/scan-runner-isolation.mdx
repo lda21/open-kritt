@@ -155,6 +155,12 @@ removing the network. The job audit's isolation profile lists the provider conta
 and each proxy writes its own connection log, so the hosts each provider's runners
 contacted can be reviewed separately.
 
+Start with the inference endpoint only and widen an allowlist only for a host a job
+needs. The Codex CLI, for example, also tries to reach `ab.chatgpt.com` and
+`*.oaiusercontent.com` hosts; in our tests Codex scan and assessment jobs completed with
+those connections denied, so the default Codex allowlist leaves them out. Each attempt
+appears in the proxy log as `decision: deny` with reason `not_allowlisted`.
+
 ## Enable both controls
 
 <Steps>
