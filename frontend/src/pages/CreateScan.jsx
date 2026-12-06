@@ -9,6 +9,8 @@ import WorkflowModelConfiguration, {
   workflowModelConfigurationForCatalog,
   workflowModelConfigurationIsValid,
 } from '../components/WorkflowModelConfiguration.jsx';
+import CodexAccessProgramSelect from '../components/CodexAccessProgramSelect.jsx';
+import { reconcileCodexAccessProgram, selectableCodexAccessPrograms } from '../lib/codexAccessPrograms.js';
 import { configuredModelCatalog, configuredModelProviders, modelCatalogIsReady } from '../lib/modelProviders.js';
 import { modelOverridesEqual, reconcileModelOverrides, workflowDepths } from '../lib/modelOverrides.js';
 import { combineSeverityRanker } from '../lib/severityRanker.js';
@@ -107,6 +109,7 @@ export default function CreateScan() {
     post_processing_harness: '',
     post_processing_thinking_effort: 'medium',
     model_overrides: {},
+    codex_access_program: '',
     extra: {},
     rankerIds: [],
     rankerExtra: '', // severity ranker: ordered ranker ids + per-scan custom rules
@@ -410,6 +413,8 @@ export default function CreateScan() {
     modelProviders,
     refData.modelCatalog
   );
+  const selectableAccessPrograms = selectableCodexAccessPrograms(refData.modelCatalog, form);
+  const codexAccessProgram = reconcileCodexAccessProgram(form.codex_access_program, selectableAccessPrograms);
   const missingExtra = expectedExtra.filter((k) => !hasExtraValue(form.extra[k]));
 
   // Severity ranker: concatenate selected rankers' content (in selection order)
@@ -546,6 +551,9 @@ export default function CreateScan() {
         : {}),
       post_processing_thinking_effort: form.post_processing_thinking_effort,
       model_overrides: form.model_overrides,
+      // Standard access is sent as null; the API re-validates any program
+      // against the stored Codex catalog and the engine fails closed.
+      codex_access_program: codexAccessProgram || null,
       severity_ranker: combinedRanker,
       severity_ranker_mode: rankerModeState.mode,
       extra: form.extra,
@@ -1053,6 +1061,14 @@ export default function CreateScan() {
               catalogError={modelCatalogError}
               depths={selectedWorkflowDepths}
               depthChips={selectedWorkflow?.depthChips || []}
+            />
+            <CodexAccessProgramSelect
+              value={codexAccessProgram}
+              selectable={selectableAccessPrograms}
+              onChange={(program) => {
+                setDirty(true);
+                setForm((current) => ({ ...current, codex_access_program: program }));
+              }}
             />
           </div>
 

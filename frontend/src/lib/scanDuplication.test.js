@@ -90,6 +90,7 @@ describe('scanConfigurationDraft', () => {
           thinking_effort: 'medium',
         },
       },
+      codex_access_program: '',
       extra: { threat_model: { actor: 'anonymous user' } },
       rankerIds: [],
       rankerExtra: '# Ranking rules',
@@ -140,6 +141,17 @@ describe('scanConfigurationDraft', () => {
     expect(scanConfigurationDraft({ ...base, severityRankerMode: 'bug_bounty' }).rankerMode).toBe('bug_bounty');
     expect(scanConfigurationDraft(base).rankerMode).toBe('bug_bounty');
     expect(scanConfigurationDraft({ ...base, severityRankerMode: 'unknown' }).rankerMode).toBe('bug_bounty');
+  });
+
+  it('copies the Codex access program out of the configuration JSON', () => {
+    const draft = scanConfigurationDraft({
+      repoKind: 'remote',
+      configuration: { codex_access_program: 'daybreak_blue', max_files: 10 },
+      codexAccessProgram: 'daybreak_blue',
+    });
+    expect(draft.codex_access_program).toBe('daybreak_blue');
+    expect(JSON.parse(draft.configuration)).toEqual({ max_files: 10 });
+    expect(scanConfigurationDraft({ repoKind: 'remote' }).codex_access_program).toBe('');
   });
 
   it('requires a source scan', () => {

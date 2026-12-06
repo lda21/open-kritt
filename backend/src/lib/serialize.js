@@ -7,6 +7,7 @@ import {
   GENERATION_REQUEST_MAX_LENGTH,
 } from './constants.js';
 import { validateGeneratedPostScript, validateGeneratedWorkflow, ValidationError } from './validation.js';
+import { storedCodexAccessProgram } from './codexAccessProgram.js';
 import { storedSeverityRankerMode } from './severityRankerMode.js';
 
 // "2h ago" style relative time from a Date.
@@ -340,6 +341,7 @@ export function serializeScan(
       configuration.postProcessingThinkingEffort ??
       scan.thinkingEffort ??
       null,
+    codexAccessProgram: storedCodexAccessProgram(configuration),
     modelOverrides: serializeModelOverrides(scan.modelOverrides),
     status: scan.status,
     workflowId: scan.workflowId.toString(),

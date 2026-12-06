@@ -1,5 +1,7 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
+
+from .codex_access import scan_access_program
 
 STEP_RESULTS_TABLE = "workflows.step_results"
 VULNERABILITIES_TABLE = "workflows.vulnerabilities"
@@ -11,6 +13,17 @@ class ModelSelection:
     model_provider: str
     harness: str
     thinking_effort: str
+    # Codex cyber access program (e.g. "daybreak_blue"); None means the provider default.
+    access_program: str | None = None
+
+
+def _with_access_program(scan: dict[str, Any], selection: ModelSelection) -> ModelSelection:
+    # The scan-level program applies to every Codex run of the scan (steps,
+    # post-processing and supplemental post-scripts). Other providers never
+    # receive it.
+    if selection.model_provider != "codex" or selection.harness not in {"", "codex", "codex-cli"}:
+        return selection
+    return replace(selection, access_program=scan_access_program(scan))
 
 
 def _selection_value(configuration: dict[str, Any], snake_key: str, camel_key: str, fallback: str) -> str:
@@ -22,6 +35,10 @@ def _selection_value(configuration: dict[str, Any], snake_key: str, camel_key: s
 
 
 def model_selection_for_depth(scan: dict[str, Any], depth: int | None = None) -> ModelSelection:
+    return _with_access_program(scan, _model_selection_for_depth(scan, depth))
+
+
+def _model_selection_for_depth(scan: dict[str, Any], depth: int | None = None) -> ModelSelection:
     default = ModelSelection(
         model=str(scan.get("model") or "").strip(),
         model_provider=_selection_value(scan, "model_provider", "modelProvider", "openrouter"),
@@ -57,10 +74,14 @@ def post_processing_thinking_effort(scan: dict[str, Any]) -> str:
 
 
 def post_processing_model_selection(scan: dict[str, Any]) -> ModelSelection:
+    return _with_access_program(scan, _post_processing_model_selection(scan))
+
+
+def _post_processing_model_selection(scan: dict[str, Any]) -> ModelSelection:
     configuration = scan.get("configuration")
     if not isinstance(configuration, dict):
         configuration = {}
-    default = model_selection_for_depth(scan)
+    default = _model_selection_for_depth(scan)
     return ModelSelection(
         model=_selection_value(
             configuration,
@@ -90,15 +111,21 @@ def post_processing_model_selection(scan: dict[str, Any]) -> ModelSelection:
 
 
 def supplemental_post_script_model_selection(scan: dict[str, Any], run: dict[str, Any]) -> ModelSelection:
-    """Resolve a run's snapshotted model settings with legacy scan fallbacks."""
+    """Resolve a run's snapshotted model settings with legacy scan fallbacks.
+
+    Supplemental post-scripts run against the same scan, so a Codex
+    supplemental run uses the scan's access program too. Other providers never
+    receive it.
+    """
 
     default = post_processing_model_selection(scan)
-    return ModelSelection(
+    selection = ModelSelection(
         model=_selection_value(run, "model", "model", default.model),
         model_provider=_selection_value(run, "model_provider", "modelProvider", default.model_provider),
         harness=_selection_value(run, "harness", "harness", default.harness),
         thinking_effort=_selection_value(run, "thinking_effort", "thinkingEffort", default.thinking_effort),
     )
+    return _with_access_program(scan, selection)
 
 
 @dataclass(frozen=True)
