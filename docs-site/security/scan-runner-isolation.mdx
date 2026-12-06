@@ -109,6 +109,51 @@ terminate it.
 | `ENGINE_SCAN_EGRESS_ALLOW` | `openrouter.ai:443` | Comma-separated `host:port` allowlist passed to the proxy service as `EGRESS_PROXY_ALLOW`. |
 | `ENGINE_SCAN_EGRESS_PROXY_CONTAINER` | `open-kritt-egress-proxy` | Container the engine attaches to each job network. |
 | `ENGINE_SCAN_EGRESS_PROXY_URL` | `http://open-kritt-egress-proxy:3128` | Proxy URL given to runners. It must be `http://<host name>:<port>` without credentials, path, or query; the host name becomes the network alias. |
+| `ENGINE_SCAN_EGRESS_PROVIDER_PROXIES` | empty | Optional `provider=container` pairs for per-provider policies (below). |
+
+### Per-provider egress policies
+
+With one shared proxy, every runner can reach every host on the allowlist: a runner that
+calls OpenRouter could also reach the Codex and Claude endpoints. Per-provider policies
+give each runner only the endpoints of the model provider it calls.
+
+Each provider gets its own proxy container with its own allowlist. The engine labels
+every runner with its provider (`open-kritt.egress-policy=codex`, `claude`,
+`openrouter`, and so on) and attaches only that provider's proxy to the runner's internal
+network. The proxy joins under the same network alias, so runner commands and the proxy
+URL do not change. A provider without an entry uses the default proxy
+(`ENGINE_SCAN_EGRESS_PROXY_CONTAINER`).
+
+| Runner | Policy |
+| --- | --- |
+| Codex harness, Codex (ChatGPT) login | `codex` |
+| Codex or Claude Code harness on OpenRouter | `openrouter` |
+| Claude Code harness, Claude login | `claude` |
+| Cursor harness | `cursor` |
+
+The Compose file defines two optional proxies with the same hardening as `egress-proxy`:
+
+| Service (profile) | Container | Allowlist variable | Default allowlist |
+| --- | --- | --- | --- |
+| `egress-proxy-codex` | `open-kritt-egress-proxy-codex` | `ENGINE_SCAN_EGRESS_ALLOW_CODEX` | `chatgpt.com:443` |
+| `egress-proxy-claude` | `open-kritt-egress-proxy-claude` | `ENGINE_SCAN_EGRESS_ALLOW_CLAUDE` | `api.anthropic.com:443` |
+
+To use them, set in `.env`:
+
+```bash
+ENGINE_SCAN_EGRESS_PROVIDER_PROXIES=codex=open-kritt-egress-proxy-codex,claude=open-kritt-egress-proxy-claude
+COMPOSE_PROFILES=egress-proxy,egress-proxy-codex,egress-proxy-claude
+```
+
+Then start the proxies and recreate the engine with `docker compose up -d`. Keep
+`ENGINE_SCAN_EGRESS_ALLOW` for the default proxy, for example `openrouter.ai:443` only.
+
+If a mapped proxy container is missing or cannot be attached, the job fails with a
+configuration error, and no other proxy is attached instead. A malformed mapping fails
+every runner closed. When a job ends, the engine detaches every configured proxy before
+removing the network. The job audit's isolation profile lists the provider containers,
+and each proxy writes its own connection log, so the hosts each provider's runners
+contacted can be reviewed separately.
 
 ## Enable both controls
 

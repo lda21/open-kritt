@@ -684,6 +684,158 @@ def test_stale_cleanup_in_open_mode_only_detaches_after_a_failed_removal(monkeyp
 
 
 # --------------------------------------------------------------------------
+# Per-provider egress policies
+# --------------------------------------------------------------------------
+
+PROVIDER_PROXIES = "codex=open-kritt-egress-proxy-codex, claude=open-kritt-egress-proxy-claude"
+
+
+def runner_with_policy(policy):
+    return [
+        "docker",
+        "run",
+        "--name",
+        "open-kritt-scan-job",
+        "--network",
+        "open-kritt-scan-job-net",
+        "--label",
+        scan_isolation.SCAN_EGRESS_LABEL,
+        "--label",
+        f"open-kritt.egress-policy={policy}",
+        "img",
+        "codex",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("policy", "container"),
+    [
+        ("codex", "open-kritt-egress-proxy-codex"),
+        ("claude", "open-kritt-egress-proxy-claude"),
+        ("openrouter", "open-kritt-egress-proxy"),
+        ("default", "open-kritt-egress-proxy"),
+    ],
+)
+def test_provider_policy_attaches_only_that_providers_proxy(monkeypatch, policy, container):
+    monkeypatch.setenv("ENGINE_SCAN_EGRESS_MODE", "proxy")
+    monkeypatch.setenv("ENGINE_SCAN_EGRESS_PROVIDER_PROXIES", PROVIDER_PROXIES)
+    calls, run = control_recorder()
+    monkeypatch.setattr(harnesses, "_docker_control_run", run)
+
+    harnesses._prepare_docker_sandbox(runner_with_policy(policy))
+
+    connects = [call for call in calls if call[1:3] == ["network", "connect"]]
+    assert connects == [
+        ["docker", "network", "connect", "--alias", "open-kritt-egress-proxy", "open-kritt-scan-job-net", container]
+    ]
+
+
+def test_cleanup_detaches_every_configured_proxy(monkeypatch):
+    monkeypatch.setenv("ENGINE_SCAN_EGRESS_MODE", "proxy")
+    monkeypatch.setenv("ENGINE_SCAN_EGRESS_PROVIDER_PROXIES", PROVIDER_PROXIES)
+    calls, run = control_recorder()
+    monkeypatch.setattr(harnesses, "_docker_control_run", run)
+
+    harnesses._cleanup_docker_run_container(runner_with_policy("codex"))
+
+    assert calls == [
+        ["docker", "rm", "-f", "open-kritt-scan-job"],
+        ["docker", "network", "disconnect", "-f", "open-kritt-scan-job-net", "open-kritt-egress-proxy"],
+        ["docker", "network", "disconnect", "-f", "open-kritt-scan-job-net", "open-kritt-egress-proxy-claude"],
+        ["docker", "network", "disconnect", "-f", "open-kritt-scan-job-net", "open-kritt-egress-proxy-codex"],
+        ["docker", "network", "rm", "open-kritt-scan-job-net"],
+    ]
+
+
+def test_missing_provider_proxy_fails_closed(monkeypatch):
+    monkeypatch.setenv("ENGINE_SCAN_EGRESS_MODE", "proxy")
+    monkeypatch.setenv("ENGINE_SCAN_EGRESS_PROVIDER_PROXIES", PROVIDER_PROXIES)
+    calls, run = control_recorder({"open-kritt-egress-proxy-codex": (1, "No such container")})
+    monkeypatch.setattr(harnesses, "_docker_control_run", run)
+
+    with pytest.raises(HarnessError) as exc_info:
+        harnesses._prepare_docker_sandbox(runner_with_policy("codex"))
+
+    assert exc_info.value.code == "configuration_error"
+    assert "open-kritt-egress-proxy-codex" in exc_info.value.public_message
+    assert calls[-1] == ["docker", "network", "rm", "open-kritt-scan-job-net"]
+    assert not any(call[-1] == "open-kritt-egress-proxy" for call in calls if call[1:3] == ["network", "connect"])
+
+
+@pytest.mark.parametrize(("provider", "policy"), [("codex", "codex"), ("openrouter", "openrouter")])
+def test_codex_runner_carries_its_providers_policy(monkeypatch, runner_dirs, captured_runner, provider, policy):
+    monkeypatch.setenv("ENGINE_SCAN_EGRESS_MODE", "proxy")
+    monkeypatch.setenv("ENGINE_SCAN_EGRESS_PROVIDER_PROXIES", PROVIDER_PROXIES)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "placeholder")
+    monkeypatch.setattr(harnesses, "_run_process", codex_process(captured_runner))
+
+    run_codex(runner_dirs, model_provider=provider)
+
+    outer = captured_runner["outer"][0]
+    assert f"open-kritt.egress-policy={policy}" in option_values(outer, "--label")
+    assert f"HTTPS_PROXY={PROXY_URL}" in option_values(outer, "--env")
+
+
+def test_claude_runner_carries_the_claude_policy(monkeypatch, runner_dirs, captured_runner):
+    monkeypatch.setenv("ENGINE_SCAN_EGRESS_MODE", "proxy")
+    monkeypatch.setenv("ENGINE_SCAN_EGRESS_PROVIDER_PROXIES", PROVIDER_PROXIES)
+    monkeypatch.setattr(harnesses, "_run_process", claude_process(captured_runner))
+
+    run_claude(runner_dirs)
+
+    outer = captured_runner["outer"][0]
+    assert "open-kritt.egress-policy=claude" in option_values(outer, "--label")
+
+
+def test_egress_policy_names():
+    assert harnesses.codex_egress_policy("codex") == "codex"
+    assert harnesses.codex_egress_policy("OpenRouter") == "openrouter"
+    assert harnesses.codex_egress_policy(None, "openrouter") == "openrouter"
+    assert harnesses.codex_egress_policy(None) == "codex"
+    assert harnesses.claude_egress_policy("openrouter", "openrouter") == "openrouter"
+    assert harnesses.claude_egress_policy(None, "claude") == "claude"
+    assert harnesses.claude_egress_policy(None, None) == "claude"
+    assert scan_isolation.normalize_egress_policy("bad name;") == "default"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "codex",
+        "codex=bad name",
+        "=open-kritt-egress-proxy-codex",
+        "default=open-kritt-egress-proxy-codex",
+        "codex=a,codex=b",
+    ],
+)
+def test_invalid_provider_proxy_mapping_fails_closed(monkeypatch, runner_dirs, value):
+    monkeypatch.setenv("ENGINE_SCAN_EGRESS_MODE", "proxy")
+    monkeypatch.setenv("ENGINE_SCAN_EGRESS_PROVIDER_PROXIES", value)
+
+    with pytest.raises(HarnessError) as exc_info:
+        harnesses._scan_docker_command(
+            ["codex", "exec"], str(runner_dirs.repo_dir), {"HOME": str(runner_dirs.home_dir)}, egress_policy="codex"
+        )
+
+    assert exc_info.value.code == "configuration_error"
+    assert scan_isolation.scan_isolation_profile()["egress_mode"] == "invalid"
+
+
+def test_isolation_profile_lists_provider_proxies(monkeypatch):
+    monkeypatch.setenv("ENGINE_SCAN_EGRESS_MODE", "proxy")
+    monkeypatch.setenv("ENGINE_SCAN_EGRESS_PROVIDER_PROXIES", PROVIDER_PROXIES)
+
+    assert scan_isolation.scan_isolation_profile()["egress_proxy"] == {
+        "container": "open-kritt-egress-proxy",
+        "url": PROXY_URL,
+        "provider_containers": {
+            "claude": "open-kritt-egress-proxy-claude",
+            "codex": "open-kritt-egress-proxy-codex",
+        },
+    }
+
+
+# --------------------------------------------------------------------------
 # Audit profile
 # --------------------------------------------------------------------------
 
