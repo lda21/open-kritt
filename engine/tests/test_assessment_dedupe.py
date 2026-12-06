@@ -3,6 +3,7 @@ import pytest
 from open_kritt_engine.assessments.dedupe import (
     BLOCK_LINE_WINDOW,
     UnionFind,
+    advisory_ids,
     build_dedupe_prompt,
     build_global_clusters,
     candidate_blocks,
@@ -12,6 +13,8 @@ from open_kritt_engine.assessments.dedupe import (
     exact_groups,
     exact_representatives,
     finding_fingerprint,
+    known_component_names,
+    record_components,
     validate_dedupe_output,
 )
 from open_kritt_engine.assessments.schemas import AssessmentOutputError
@@ -162,6 +165,77 @@ def test_same_component_with_shared_advisory_or_alias_is_a_candidate():
     assert candidate_edges(records) == {(1, 2)}
 
 
+def test_cited_advisory_links_an_analysis_finding_to_the_tool_finding():
+    analysis = record(
+        1,
+        path="src/calc.py",
+        line=40,
+        cwe="CWE-94",
+        finding_class="vulnerable_component",
+        summary="The parser is affected by ghsa-2c3x-4f5g-6h7j and evaluates expressions.",
+    )
+    tool = component(2)
+    assert advisory_ids(analysis) == {"ghsa-2c3x-4f5g-6h7j"}
+    assert candidate_edges([analysis, tool]) == {(1, 2)}
+
+
+def test_advisory_pattern_ignores_partial_identifiers():
+    value = record(1, summary="See XGHSA-2c3x-4f5g-6h7j-extra and CVE-21-1 but not CVE-2024-12345678901.")
+    assert advisory_ids(value) == set()
+    assert advisory_ids(record(2, title="CVE-2024-1234 in parser")) == {"cve-2024-1234"}
+
+
+def test_different_known_components_are_never_candidates():
+    left = component(1, name="first-lib", advisory="GHSA-aaaa-bbbb-cccc")
+    right = component(2, name="second-lib", advisory="GHSA-dddd-eeee-ffff")
+    assert candidate_edges([left, right]) == set()
+    same = component(3, name="first-lib", advisory="GHSA-gggg-hhhh-jjjj")
+    assert candidate_edges([left, right, same]) == {(1, 3)}
+
+
+def test_component_findings_are_matched_to_tool_components_by_name():
+    names = known_component_names([component(1, name="sql-driver2"), component(2, name="parser")])
+    outdated = record(3, path="package.json", line=12, cwe="CWE-1104", finding_class="vulnerable_component")
+    outdated["finding"]["title"] = "Outdated sql-driver2 release"
+    assert record_components(outdated, names) == frozenset({"sql-driver2"})
+    other = record(4, finding_class="vulnerable_component", title="Outdated sql-driver release")
+    assert record_components(other, names) == frozenset()
+    code = record(5, title="Injection through the parser")
+    assert record_components(code, names) == frozenset()
+
+
+def test_component_finding_links_to_its_tool_findings_and_not_to_other_components():
+    first = component(1, name="first-lib", advisory="GHSA-aaaa-bbbb-cccc")
+    second = component(2, name="second-lib", advisory="GHSA-dddd-eeee-ffff")
+    outdated = record(3, path="package.json", line=0, cwe="CWE-1104", finding_class="vulnerable_component")
+    outdated["finding"]["title"] = "first-lib is several major versions behind"
+    assert candidate_edges([first, second, outdated]) == {(1, 3)}
+
+
+def test_same_cwe_with_a_shared_cited_file_is_a_candidate_across_files():
+    route = record(1, path="routes/app.py", line=5, cwe="CWE-639", evidence_locations=["handlers/profile.py:80"])
+    handler = record(2, path="handlers/profile.py", line=80, cwe="CWE-639")
+    unrelated = record(3, path="handlers/other.py", line=80, cwe="CWE-639")
+    assert candidate_edges([route, handler, unrelated]) == {(1, 2)}
+
+
+def test_missing_controls_with_the_same_cwe_are_candidates_anywhere():
+    first = record(1, path="src/login.py", line=5, cwe="CWE-307", finding_class="missing_control")
+    second = record(2, path="config/server.py", line=300, cwe="CWE-307", finding_class="missing_control")
+    flaw = record(3, path="src/other.py", line=5, cwe="CWE-307")
+    assert candidate_edges([first, second, flaw]) == {(1, 2)}
+
+
+def test_candidate_blocks_keep_the_same_cwe_together():
+    records = [
+        record(1, line=1, cwe="CWE-89"),
+        record(2, line=2, cwe="CWE-79"),
+        record(3, line=3, cwe="CWE-89"),
+        record(4, line=4, cwe="CWE-79"),
+    ]
+    assert candidate_blocks(records, max_block_size=2) == [[1, 3], [2, 4]]
+
+
 def test_candidate_blocks_split_large_components():
     records = [record(identifier, line=identifier) for identifier in range(1, 8)]
     blocks = candidate_blocks(records, max_block_size=3)
@@ -223,7 +297,10 @@ def test_dedupe_prompt_lists_items_without_empty_fields():
     assert item["component"] == "example-parser"
     assert item["advisory_id"] == "GHSA-2c3x-4f5g-6h7j"
     assert item["source"] == "example-sca"
+    assert item["advisory_ids"] == ["ghsa-2c3x-4f5g-6h7j"]
     assert "explanation" not in item
+    assert "Findings about different components (packages, libraries, images) are never duplicates" in prompt
+    assert "cite the same advisory for the same component are duplicates" in prompt
     assert dedupe_item(record(3))["trigger_flow"] == '["a", "b"]'
 
 
@@ -250,6 +327,22 @@ def test_validate_dedupe_output_reports_partition_errors(clusters, message):
     with pytest.raises(AssessmentOutputError) as raised:
         validate_dedupe_output(helper(clusters), ids=[1, 2, 3])
     assert message in raised.value.errors
+
+
+def test_mixed_component_cluster_is_feedback_then_left_unmerged():
+    components = {1: frozenset({"first-lib"}), 2: frozenset({"second-lib"}), 3: frozenset()}
+    answer = helper([{"ids": [1, 2, 3], "reason": "same manifest"}])
+    with pytest.raises(AssessmentOutputError) as raised:
+        validate_dedupe_output(answer, ids=[1, 2, 3], components=components)
+    assert "mixes findings about different components (first-lib, second-lib)" in raised.value.errors[0]
+    clusters = validate_dedupe_output(answer, ids=[1, 2, 3], components=components, final_attempt=True)
+    assert all(len(cluster["ids"]) == 1 for cluster in clusters)
+    allowed = validate_dedupe_output(
+        helper([{"ids": [1, 3], "reason": "same"}, {"ids": [2], "reason": "alone"}]),
+        ids=[1, 2, 3],
+        components=components,
+    )
+    assert allowed[0]["ids"] == [1, 3]
 
 
 def test_validate_dedupe_output_rejects_schema_violations():

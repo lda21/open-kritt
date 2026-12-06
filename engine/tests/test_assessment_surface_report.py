@@ -298,6 +298,11 @@ def test_canonical_findings_carry_provenance_and_sort_by_rank():
     }
     assert section[1]["location"] == "src/app.py:5"
     assert section[1]["summary"] == "validated summary"
+    assert [(item["id"], item["title"], item["source"]) for item in section[1]["merged_findings"]] == [
+        (3, "Finding 3 | pipe", "Other workflow"),
+        (4, "Finding 4 | pipe", "gitleaks 8.0"),
+    ]
+    assert section[0]["merged_findings"] == []
 
 
 def test_build_report_and_markdown_include_assurance_findings_and_attribution():
@@ -314,7 +319,7 @@ def test_build_report_and_markdown_include_assurance_findings_and_attribution():
         },
         member_scans=[{"id": 3, "workflow_name": "Entrypoint flows"}],
         tool_runs=[{"id": 9, "tool_name": "gitleaks", "status": "normalized", "finding_count": 0, "summary": {}}],
-        findings=[finding(1)],
+        findings=[finding(1), finding(2, is_canonical=False, canonical_id=1, source_workflow_name="Second look")],
         requirements=requirements,
         catalog=CATALOG,
         surface={"available": False, "reason": "x", "inventory": []},
@@ -335,6 +340,8 @@ def test_build_report_and_markdown_include_assurance_findings_and_attribution():
     assert "Comprehensive assurance is NOT established" in markdown
     assert "Quarterly &lt;review&gt;" in markdown
     assert "Finding 1 \\| pipe" in markdown
+    assert "### Merged duplicates" in markdown
+    assert "| #1 Finding 1 \\| pipe | Finding 2 \\| pipe | CWE-89 | Second look | src/app.py:5 |" in markdown
     assert "because \\| &lt;b&gt;" in markdown
     assert "CC BY-SA 4.0" in markdown
     assert "https://github.com/OWASP/ASVS" in markdown

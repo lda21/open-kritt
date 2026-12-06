@@ -41,8 +41,8 @@ is never rerun and an interrupted engine resumes where it stopped.
 | --- | --- | --- |
 | `collect` | deterministic | Normalizes the member-scan findings into one contract (title, class, CWE, ASVS ids, locations, preconditions). Re-checks that every member scan is still completed and on the same revision. |
 | `tool_normalize` | deterministic | Parses the imported [tool output](/assessments/deterministic-tools) into findings. Secret-bearing fields are removed again before anything is stored. |
-| `dedupe` | model | Merges findings that share one root cause. An exact pass always merges findings with the same fingerprint (normalized path, 10-line bucket, CWE and class; for tool findings also rule, component and version). Candidate groups of up to 25 findings (same file within 15 lines, same CWE family in one file, or one component with a shared advisory id) are then confirmed by the model. |
-| `validation` | model | One job per de-duplicated finding: an independent validator re-derives the issue from the code. |
+| `dedupe` | model | Merges findings that share one root cause. An exact pass always merges findings with the same fingerprint (normalized path, 10-line bucket, CWE and class; for tool findings also rule, component and version). Candidate groups of up to 25 findings are then confirmed by the model. See [de-duplication](#de-duplication). |
+| `validation` | model | One job per de-duplicated finding: an independent validator re-derives the issue from the code. Tool advisories for one component in one manifest share a job (up to 8 per job). |
 | `ranking` | model | Ranks validated findings with the [neutral severity ranker](/severity-ranker/neutral-mode), 20 at a time, into one unique, consecutive order. |
 | `applicability` | model | One job: builds a technology profile and decides for every ASVS section whether it applies. |
 | `requirements` | model | One job per applicable (or undecided) ASVS section: a status, verification method, evidence and rationale per requirement. The deterministic [decision rules](#requirement-decision-rules) then set the stored status. |
@@ -108,6 +108,33 @@ marked `failed`; what it would have decided is treated as not assessed.
 Every model attempt is recorded in the [job audit trail](/scan-results/job-audit-logs) with
 the assessment id.
 
+## De-duplication
+
+Candidate pairs for the model are:
+
+- findings in the same file within 15 lines of each other;
+- findings with the same CWE family in the same file;
+- findings with the same CWE that cite a common file (in their location or evidence), such as
+  a route definition and its handler;
+- `missing_control` findings with the same CWE anywhere in the repository;
+- findings that cite the same advisory id (GitHub advisory or CVE id), in a tool's structured
+  fields or anywhere in an analysis finding's text, so a workflow finding and a tool advisory
+  for the same issue meet;
+- a `vulnerable_component` finding that names a component a tool reported, and that tool's
+  findings for the component.
+
+Findings about two different known components are never candidates. A component is known for
+a tool finding from its structured fields, and for a `vulnerable_component` analysis finding
+when its title or summary names a component that a tool reported. If the model still puts
+different components in one cluster, the answer is sent back as retry feedback; after the
+last attempt that cluster is not merged.
+
+Groups larger than 25 are split into blocks that keep findings with the same CWE together.
+
+The report lists every finding merged into a canonical finding under **Merged duplicates**,
+with its title, CWE, source and location, so an issue named only by a merged finding stays
+visible.
+
 ## Finding validation
 
 The validator receives only the **claim**: title, summary, class, CWE, ASVS requirement ids,
@@ -127,6 +154,12 @@ description of the deployment and of intended behaviour (see
 
 CWE and ASVS ids in the validator's answer are checked against the bundled catalog; invalid
 ids are sent back as retry feedback and dropped after the last attempt.
+
+Tool advisories for one component in one manifest are validated together, up to 8 per job.
+The validator works out once how the application declares and uses the component, then
+returns one result per advisory. Each result is checked like a single answer, and problems
+are sent back as retry feedback prefixed with the finding id. After the last attempt, results
+that pass are kept and advisories without a result are recorded as failed.
 
 ### Security impact test
 

@@ -328,6 +328,7 @@ class FakeHarness:
 STAGE_MARKERS = (
     ("Findings JSON:", "dedupe"),
     ("Claim JSON:", "validation"),
+    ("Claims JSON:", "validation"),
     ("Target findings JSON:", "ranking"),
     ("Sections JSON:", "applicability"),
     ("Requirements JSON:", "requirements"),

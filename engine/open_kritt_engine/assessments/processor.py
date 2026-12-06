@@ -65,6 +65,8 @@ from .dedupe import (
     exact_groups,
     exact_representatives,
     finding_fingerprint,
+    known_component_names,
+    record_components,
     validate_dedupe_output,
 )
 from .evidence import EvidenceRoot, mask_secret_like_tokens
@@ -92,7 +94,17 @@ from .requirements import (
 from .schemas import AssessmentOutputError
 from .surface import build_surface, inventory_statistics, iter_strings, mentioned_paths
 from .tool_imports import ToolImportError, load_raw_json, parse_tool_output
-from .validation import build_validation_prompt, check_validation_output, operator_context_text, validation_schema
+from .validation import (
+    MAX_COMPONENT_GROUP,
+    build_group_validation_prompt,
+    build_validation_prompt,
+    check_group_validation_output,
+    check_validation_output,
+    component_group_key,
+    operator_context_text,
+    validation_group_schema,
+    validation_schema,
+)
 
 LOGGER = logging.getLogger("open_kritt_engine.assessments")
 
@@ -264,6 +276,35 @@ def validation_priority(record: dict[str, Any], member_counts: dict[int, int]) -
         -member_counts.get(int(record["id"]), 1),
         int(record["id"]),
     )
+
+
+def validation_units(
+    canonical: list[dict[str, Any]], member_counts: dict[int, int], *, group_size: int = MAX_COMPONENT_GROUP
+) -> list[list[dict[str, Any]]]:
+    """Validation jobs in priority order: tool advisories for one component in one manifest share a job."""
+
+    units: list[list[dict[str, Any]]] = []
+    open_groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for record in sorted(canonical, key=lambda item: validation_priority(item, member_counts)):
+        key = component_group_key(record)
+        if key is None:
+            units.append([record])
+            continue
+        unit = open_groups.get(key)
+        if unit is None or len(unit) >= max(1, group_size):
+            unit = []
+            open_groups[key] = unit
+            units.append(unit)
+        unit.append(record)
+    return units
+
+
+def validation_job_row(unit: list[dict[str, Any]]) -> dict[str, Any]:
+    ids = sorted(int(record["id"]) for record in unit)
+    if len(ids) == 1:
+        return {"target_key": f"finding-{ids[0]}", "kind": "model", "target": {"finding_id": ids[0]}}
+    digest = hashlib.sha256(",".join(str(item) for item in ids).encode()).hexdigest()[:16]
+    return {"target_key": f"component-{digest}", "kind": "model", "target": {"finding_ids": ids}}
 
 
 def stage_reserve(stage: str, *, toggles: dict[str, bool], section_count: int, canonical_count: int) -> int:
@@ -478,7 +519,7 @@ class AssessmentProcessor:
 
         if stage == "dedupe":
             representatives, _groups = exact_representatives(findings)
-            blocks = candidate_blocks(representatives)
+            blocks = candidate_blocks(representatives, component_names=known_component_names(findings))
             planned = blocks[:budget]
             skipped = blocks[budget:]
             specs = [
@@ -501,20 +542,14 @@ class AssessmentProcessor:
                 canonical_id = record.get("canonical_id")
                 if canonical_id is not None:
                     member_counts[int(canonical_id)] = member_counts.get(int(canonical_id), 0) + 1
-            ordered = sorted(canonical, key=lambda record: validation_priority(record, member_counts))
-            planned = ordered[:budget]
-            skipped = ordered[budget:]
-            specs = [
-                {
-                    "target_key": f"finding-{int(record['id'])}",
-                    "kind": "model",
-                    "target": {"finding_id": int(record["id"])},
-                }
-                for record in planned
-            ]
+            units = validation_units(canonical, member_counts)
+            planned = units[:budget]
+            skipped = [record for unit in units[budget:] for record in unit]
+            specs = [validation_job_row(unit) for unit in planned]
             return [
                 self._plan_row(
                     planned=len(specs),
+                    planned_findings=sum(len(unit) for unit in planned),
                     skipped=len(skipped),
                     skipped_finding_ids=[int(record["id"]) for record in skipped],
                     skipped_reason="job_limit" if skipped else None,
@@ -1001,15 +1036,22 @@ class AssessmentProcessor:
         if len(records) < 2:
             return None
         record_ids = [int(record["id"]) for record in records]
+        names = known_component_names(list(findings.values()))
+        components = {int(record["id"]): record_components(record, names) for record in records}
         return ModelJobSpec(
             prompt=build_dedupe_prompt(target_context=target_context(assessment), records=records),
             schema=dedupe_schema(),
-            check=lambda payload, final: {"clusters": validate_dedupe_output(payload, ids=record_ids)},
+            check=lambda payload, final: {
+                "clusters": validate_dedupe_output(payload, ids=record_ids, components=components, final_attempt=final)
+            },
             apply=lambda conn, output: None,
         )
 
     def _validation_spec(self, assessment, job, evidence_root) -> ModelJobSpec | None:
-        finding_id = int((job.get("target") or {}).get("finding_id") or 0)
+        target = job.get("target") or {}
+        if target.get("finding_ids"):
+            return self._group_validation_spec(assessment, target, evidence_root)
+        finding_id = int(target.get("finding_id") or 0)
         record = self._load_finding_map(int(assessment["id"])).get(finding_id)
         if record is None:
             return None
@@ -1018,16 +1060,7 @@ class AssessmentProcessor:
         config = assessment_configuration(assessment)
 
         def apply(conn, output: dict[str, Any]) -> None:
-            self.store.update_finding(
-                conn,
-                finding_id,
-                validation_verdict=output["verdict"],
-                validation=output,
-                cwe=output["cwe"],
-                cwe_status=output["cwe_status"],
-                asvs_requirements=list(output["asvs_requirements"]),
-                finding_class=output["finding_class"],
-            )
+            self._store_validation(conn, finding_id, output)
 
         def on_failure(conn, message: str) -> None:
             self.store.update_finding(conn, finding_id, validation={"status": "failed", "error": message})
@@ -1049,6 +1082,71 @@ class AssessmentProcessor:
                 evidence_root=evidence_root,
                 final_attempt=final,
             ),
+            apply=apply,
+            on_failure=on_failure,
+        )
+
+    def _store_validation(self, conn, finding_id: int, output: dict[str, Any]) -> None:
+        self.store.update_finding(
+            conn,
+            finding_id,
+            validation_verdict=output["verdict"],
+            validation=output,
+            cwe=output["cwe"],
+            cwe_status=output["cwe_status"],
+            asvs_requirements=list(output["asvs_requirements"]),
+            finding_class=output["finding_class"],
+        )
+
+    def _group_validation_spec(self, assessment, target, evidence_root) -> ModelJobSpec | None:
+        findings = self._load_finding_map(int(assessment["id"]))
+        records = [findings[int(item)] for item in target.get("finding_ids") or [] if int(item) in findings]
+        if not records:
+            return None
+        ids = [int(record["id"]) for record in records]
+        known = self.known_cwe_ids()
+        level = int(assessment.get("asvs_level") or 2)
+        config = assessment_configuration(assessment)
+
+        def apply(conn, output: dict[str, Any]) -> None:
+            results = output["results"]
+            for finding_id in ids:
+                if str(finding_id) in results:
+                    self._store_validation(conn, finding_id, results[str(finding_id)])
+                else:
+                    self.store.update_finding(
+                        conn,
+                        finding_id,
+                        validation={"status": "failed", "error": "the grouped answer had no result for this finding"},
+                    )
+
+        def on_failure(conn, message: str) -> None:
+            for finding_id in ids:
+                self.store.update_finding(conn, finding_id, validation={"status": "failed", "error": message})
+
+        return ModelJobSpec(
+            prompt=build_group_validation_prompt(
+                target_context=target_context(assessment),
+                records=records,
+                catalog=self.catalog,
+                asvs_level=level,
+                deployment_context=config["deployment_context"],
+            ),
+            schema=validation_group_schema(),
+            # Keys are strings so the stored job output is plain JSON.
+            check=lambda payload, final: {
+                "results": {
+                    str(finding_id): result
+                    for finding_id, result in check_group_validation_output(
+                        payload,
+                        records=records,
+                        catalog=self.catalog,
+                        known_cwe_ids=known,
+                        evidence_root=evidence_root,
+                        final_attempt=final,
+                    ).items()
+                }
+            },
             apply=apply,
             on_failure=on_failure,
         )

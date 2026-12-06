@@ -1,6 +1,7 @@
 import json
 import re
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -14,6 +15,8 @@ from open_kritt_engine.assessments.processor import (
     assessment_configuration,
     primary_member_scan,
     stage_reserve,
+    validation_job_row,
+    validation_units,
 )
 from open_kritt_engine.assessments.ranking import ranking_batches_needed
 from open_kritt_engine.harnesses import HarnessError
@@ -617,6 +620,57 @@ def test_tool_runs_are_normalized_without_secret_values(repo, tmp_path):
     assert secret_value not in json.dumps(store.assessments[1]["report"])
 
 
+def component_validation_responder(prompt, schema, call_index):
+    single = validation_payload(
+        reachable="no", component_affected="yes", finding_class="vulnerable_component", cwe="CWE-1395"
+    )
+    if "Claims JSON:" not in prompt:
+        return single
+    claims = json_line_after(prompt, "Claims JSON:")
+    fields = {key: value for key, value in single.items() if key != "_kritt_extractor_helper"}
+    return {"_kritt_extractor_helper": True, "results": [{"id": claim["id"], **fields} for claim in claims]}
+
+
+def test_advisories_for_one_component_are_validated_in_one_job(repo, tmp_path):
+    fixture = Path(__file__).parent / "fixtures" / "assessments" / "npm-audit-v2.json"
+    store = make_store(vulnerabilities=[], configuration={"stages": {"dedupe": False}})
+    store.tool_runs.append(
+        {
+            "id": 902,
+            "assessment_id": 1,
+            "tool_name": "npm audit",
+            "tool_version": "10.8.0",
+            "category": "sca",
+            "input_format": "npm-audit",
+            "target_description": None,
+            "status": "pending",
+            "error": None,
+            "finding_count": 0,
+            "summary": {},
+            "raw": json.loads(fixture.read_text(encoding="utf-8")),
+        }
+    )
+    processor, _ = make_processor(store, repo, tmp_path)
+    harness = default_harness()
+    harness.responders["validation"] = component_validation_responder
+
+    run_until_idle(processor, store, harness)
+
+    assert store.assessments[1]["status"] == "completed", store.assessments[1]["error"]
+    calls = [call for call in harness.calls if call["stage"] == "validation"]
+    assert sorted("Claims JSON:" in call["prompt"] for call in calls) == [False, True]
+    grouped = next(call for call in calls if "Claims JSON:" in call["prompt"])
+    assert [claim["title"].split(" ")[2] for claim in json_line_after(grouped["prompt"], "Claims JSON:")] == [
+        "example-template",
+        "example-template",
+    ]
+    assert len(store.findings) == 3
+    assert {row["validation_verdict"] for row in store.findings} == {"confirmed"}
+    assert {row["validation"]["component_affected"] for row in store.findings} == {"yes"}
+    jobs = [job for job in store.jobs if job["stage"] == "validation" and job["kind"] == "model"]
+    assert sorted(job["target_key"].split("-")[0] for job in jobs) == ["component", "finding"]
+
+
 def test_malformed_tool_run_is_marked_failed_and_assessment_continues(repo, tmp_path):
     store = make_store()
     store.tool_runs.append(
@@ -655,6 +709,35 @@ def test_primary_member_scan_prefers_most_dependencies_then_lowest_id():
         {"id": 1, "dependencies": []},
     ]
     assert primary_member_scan(scans)["id"] == 2
+
+
+def tool_advisory(identifier, component="example-parser", confidence="medium"):
+    return {
+        "id": identifier,
+        "source_kind": "tool_finding",
+        "finding_class": "vulnerable_component",
+        "finding": {
+            "confidence": confidence,
+            "file_path": "package.json",
+            "original": {"component": component, "ecosystem": "npm"},
+        },
+    }
+
+
+def test_validation_units_group_advisories_by_component_in_priority_order():
+    scan = {"id": 1, "finding_class": "vulnerability", "finding": {"confidence": "high"}}
+    canonical = [
+        tool_advisory(2),
+        tool_advisory(3, component="other-lib", confidence="high"),
+        scan,
+        tool_advisory(4),
+        tool_advisory(5),
+    ]
+    units = validation_units(canonical, {}, group_size=2)
+    assert [[record["id"] for record in unit] for unit in units] == [[1], [3], [2, 4], [5]]
+    assert validation_job_row(units[0]) == {"target_key": "finding-1", "kind": "model", "target": {"finding_id": 1}}
+    row = validation_job_row(units[2])
+    assert row["target_key"].startswith("component-") and row["target"] == {"finding_ids": [2, 4]}
 
 
 def test_stage_reserve_keeps_budget_for_requirements():
