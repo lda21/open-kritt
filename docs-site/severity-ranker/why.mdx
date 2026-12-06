@@ -14,7 +14,13 @@ both be "findings," but only one is worth waking someone up for. Left unordered,
 drown in noise.
 
 A ranker gives the model your rules for triage, so it can order findings by expected
-impact - the way an experienced bug-bounty triager would.
+impact. Each ranker has a **mode** that sets the frame for that judgment:
+
+- **Bug bounty** (default) - the model ranks like an experienced bug-bounty triager and
+  estimates reward ranges.
+- **Neutral** - the model acts as an independent application-security assessor and rates
+  vulnerabilities, missing controls, insecure configurations, and vulnerable components on
+  one scale, without rewards. See [neutral mode](/severity-ranker/neutral-mode).
 
 ## How ranking fits in
 
@@ -33,6 +39,6 @@ findings list you see on the scan.
 Off-the-shelf severity scales don't know your program. A ranker lets you say things like
 "auth bypasses on money-moving endpoints outrank everything else" or "deprioritize
 anything requiring local access," so the ordering reflects real payout potential for your
-targets.
+targets - or, in neutral mode, the realistic risk to your application.
 
 Next: [how to create a ranker](/severity-ranker/how-to-create).

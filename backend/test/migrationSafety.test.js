@@ -21,3 +21,12 @@ test('DeepSeek generation storage permits only the Codex harness', () => {
   assert.match(sql, /model_provider = 'deepseek' AND harness = 'codex'/);
   assert.doesNotMatch(sql, /model_provider = 'deepseek' AND harness = '(?:claude-code|grok-build)'/);
 });
+
+test('severity ranker mode migration is additive and keeps bug bounty as the default', () => {
+  const sql = fs.readFileSync(path.join(migrationDir, '035_severity_ranker_mode.sql'), 'utf8');
+
+  assert.match(sql, /ADD COLUMN IF NOT EXISTS mode text NOT NULL DEFAULT 'bug_bounty'/);
+  assert.match(sql, /ADD COLUMN IF NOT EXISTS severity_ranker_mode text NOT NULL DEFAULT 'bug_bounty'/);
+  assert.equal((sql.match(/IF NOT EXISTS \(\s*SELECT 1\s+FROM pg_constraint/g) || []).length, 2);
+  assert.doesNotMatch(sql, /DROP CONSTRAINT/i);
+});

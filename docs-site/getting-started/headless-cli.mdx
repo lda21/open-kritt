@@ -80,6 +80,10 @@ ranker value with `@` to read it from a local file—for example,
 models, incompatible provider/harness combinations, missing resources, invalid targets,
 or missing prompt inputs.
 
+The scan uses the [ranking mode](/severity-ranker/neutral-mode) of the selected severity
+rankers, and the command refuses rankers of different modes. With custom ranking rules
+alone, it asks for the mode.
+
 If a scan is already active, choose whether to queue the new scan or start it in the
 concurrent pool. The command prints the new scan ID and initial state.
 
