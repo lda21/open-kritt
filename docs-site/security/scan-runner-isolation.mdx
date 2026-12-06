@@ -1,0 +1,252 @@
+---
+title: "Scan runner isolation"
+description: "Turn off agent web lookups and restrict scan runner egress to an allowlist of inference endpoints."
+---
+
+Tool-enabled scan and post-processing jobs run a coding agent (Claude Code, Codex,
+Cursor, or Grok Build) in a disposable Docker container on its own per-job bridge
+network. By default that network has normal outbound internet access and each agent keeps
+its built-in web tools. Two optional controls let you isolate these runners:
+
+| Control | Configure with | Applies | Effect |
+| --- | --- | --- | --- |
+| **Disable scan web tools** | **Settings** or `ENGINE_DISABLE_SCAN_WEB_TOOLS` | Live, to future runners | Removes the agent's web search and web fetch tools. Harnesses that cannot provably remove them refuse to start. |
+| **Egress proxy mode** | `ENGINE_SCAN_EGRESS_MODE=proxy` plus the `egress-proxy` Compose profile | Engine recreation | Makes each per-job network internal and lets runners reach only an allowlist of `host:port` destinations through a CONNECT proxy. |
+
+Both controls are off by default, so existing deployments behave exactly as before. They
+are independent; enable both for the strongest isolation.
+
+## Threat model
+
+**Web lookups contaminate results.** An agent that can search or fetch the web can find
+public write-ups, advisories, issue threads, or published answer keys about the code it
+is analyzing. Findings then reflect what the agent read online instead of what it derived
+from the repository, which invalidates benchmark comparisons and hides the scanner's real
+detection ability. Fetched pages are also untrusted input that can carry prompt-injection
+instructions.
+
+**Arbitrary egress leaks code.** Scan runners have shell access. Without egress control,
+any command the agent runs (or that repository content tricks it into running) can send
+source code, findings, or environment details to any host, reach internal services, or
+query cloud metadata endpoints reachable from the Docker host.
+
+The web tools switch addresses the first risk at the agent level. Egress proxy mode
+addresses both at the network level: even a shell command such as `curl` can reach only
+allowlisted inference endpoints.
+
+## Disable scan web tools
+
+Open **Settings**, enable **Disable scan web tools**, and save. The change applies to
+runners started afterwards; running jobs keep their current tools. The equivalent
+environment setting is `ENGINE_DISABLE_SCAN_WEB_TOOLS=true` (default `false`). Values
+other than `true`/`false`, `1`/`0`, `yes`/`no`, or `on`/`off` are treated as enabled so
+that a typo cannot silently re-enable web tools; Settings marks such values as invalid.
+
+Once enabled, the setting stays enabled when the engine restarts. A restarted container
+still carries the environment it was created with, and the engine copies those values
+into its live runtime config at startup; for this setting, a startup value of `false`
+is ignored (and logged) while the live config says `true`. To turn web tools back on,
+disable the setting in **Settings**.
+
+| Harness | Behavior while enabled |
+| --- | --- |
+| Claude Code | Keeps `--dangerously-skip-permissions --tools default` and adds `--disallowedTools WebFetch,WebSearch --strict-mcp-config`. Both tools are removed from the agent's tool list, and MCP servers declared by the repository or job home are not started. |
+| Codex (Codex, OpenRouter, and DeepSeek providers) | Omits `--search` and adds `-c web_search="disabled"` plus `--disable browser_use --disable in_app_browser --disable apps --disable computer_use`, for the initial run and for JSON-recovery resumes. Shell and subagent features stay available for code analysis. |
+| Cursor | Refuses to start the job with a configuration error. Cursor Agent has no verified option that removes its web tools. |
+| Grok Build | Refuses to start the job with a configuration error. open·kritt always passes `--disable-web-search`, but other web-capable tools cannot be verified as removed. |
+
+Before a runner container is created, the engine checks the final command again and
+refuses any runner whose command does not carry a verified removal. A refused job fails
+with a configuration error that names the setting; it is not retried automatically.
+
+Tool-free workflow, post-script, and ranker **generation** is unaffected: it already runs
+with every tool disabled.
+
+<Note>
+  Omitting Codex's `--search` flag alone is not enough: a Codex session that bypasses its
+  sandbox still offers live web search. The engine therefore always sets
+  `web_search="disabled"` while the switch is on.
+</Note>
+
+## Egress proxy mode
+
+In proxy mode the engine:
+
+1. Creates each per-job network with `docker network create --internal`, so it has no
+   route to the internet or to other networks.
+2. Connects the egress proxy container to that network with
+   `docker network connect --alias <proxy host> <network> <proxy container>`. If this
+   fails, the engine removes the network and fails the job with a configuration error;
+   it never falls back to an open network.
+3. Starts the runner with `HTTPS_PROXY`, `HTTP_PROXY`, `https_proxy`, and `http_proxy`
+   set to the proxy URL and `NO_PROXY`/`no_proxy` empty.
+4. Disconnects the proxy (`docker network disconnect -f`) before removing the network
+   when the job ends, and again during startup cleanup after an engine crash.
+
+The proxy (`python -m open_kritt_engine.egress_proxy`) applies this policy:
+
+- Only `CONNECT host:port` requests are accepted. Any other method receives `403` and
+  nothing is forwarded, so plain-HTTP requests cannot leave the network.
+- The target must match an allowlist entry exactly. Matching ignores case and a trailing
+  dot. IP-address targets are refused, and names that are not allowlisted are never
+  resolved.
+- The proxy resolves allowed names itself and refuses the request if any address is
+  private, loopback, link-local (including `169.254.169.254`), multicast, reserved,
+  unspecified, or otherwise not globally routable, for IPv4 and IPv6. It connects to the
+  vetted address, so a second DNS answer cannot redirect the tunnel.
+- The request head size, header read time, connect time, idle time, and number of
+  concurrent connections are bounded.
+- Each connection produces one JSON log line on standard output with the time, client
+  address, host, port, decision, reason, bytes in each direction, close reason, and
+  duration. Headers, payloads, and credentials are never logged.
+
+TLS stays end to end between the agent and the provider; the proxy does not inspect or
+terminate it.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `ENGINE_SCAN_EGRESS_MODE` | `open` | `open` keeps today's networks. `proxy` enables the behavior above. Any other value fails jobs closed. |
+| `ENGINE_SCAN_EGRESS_ALLOW` | `openrouter.ai:443` | Comma-separated `host:port` allowlist passed to the proxy service as `EGRESS_PROXY_ALLOW`. |
+| `ENGINE_SCAN_EGRESS_PROXY_CONTAINER` | `open-kritt-egress-proxy` | Container the engine attaches to each job network. |
+| `ENGINE_SCAN_EGRESS_PROXY_URL` | `http://open-kritt-egress-proxy:3128` | Proxy URL given to runners. It must be `http://<host name>:<port>` without credentials, path, or query; the host name becomes the network alias. |
+| `ENGINE_SCAN_EGRESS_PROVIDER_PROXIES` | empty | Optional `provider=container` pairs for per-provider policies (below). |
+
+### Per-provider egress policies
+
+With one shared proxy, every runner can reach every host on the allowlist: a runner that
+calls OpenRouter could also reach the Codex and Claude endpoints. Per-provider policies
+give each runner only the endpoints of the model provider it calls.
+
+Each provider gets its own proxy container with its own allowlist. The engine labels
+every runner with its provider (`open-kritt.egress-policy=codex`, `claude`,
+`openrouter`, and so on) and attaches only that provider's proxy to the runner's internal
+network. The proxy joins under the same network alias, so runner commands and the proxy
+URL do not change. A provider without an entry uses the default proxy
+(`ENGINE_SCAN_EGRESS_PROXY_CONTAINER`).
+
+| Runner | Policy |
+| --- | --- |
+| Codex harness, Codex (ChatGPT) login | `codex` |
+| Codex or Claude Code harness on OpenRouter | `openrouter` |
+| Claude Code harness, Claude login | `claude` |
+| Cursor harness | `cursor` |
+
+The Compose file defines two optional proxies with the same hardening as `egress-proxy`:
+
+| Service (profile) | Container | Allowlist variable | Default allowlist |
+| --- | --- | --- | --- |
+| `egress-proxy-codex` | `open-kritt-egress-proxy-codex` | `ENGINE_SCAN_EGRESS_ALLOW_CODEX` | `chatgpt.com:443` |
+| `egress-proxy-claude` | `open-kritt-egress-proxy-claude` | `ENGINE_SCAN_EGRESS_ALLOW_CLAUDE` | `api.anthropic.com:443` |
+
+To use them, set in `.env`:
+
+```bash
+ENGINE_SCAN_EGRESS_PROVIDER_PROXIES=codex=open-kritt-egress-proxy-codex,claude=open-kritt-egress-proxy-claude
+COMPOSE_PROFILES=egress-proxy,egress-proxy-codex,egress-proxy-claude
+```
+
+Then start the proxies and recreate the engine with `docker compose up -d`. Keep
+`ENGINE_SCAN_EGRESS_ALLOW` for the default proxy, for example `openrouter.ai:443` only.
+
+If a mapped proxy container is missing or cannot be attached, the job fails with a
+configuration error, and no other proxy is attached instead. A malformed mapping fails
+every runner closed. When a job ends, the engine detaches every configured proxy before
+removing the network. The job audit's isolation profile lists the provider containers,
+and each proxy writes its own connection log, so the hosts each provider's runners
+contacted can be reviewed separately.
+
+Start with the inference endpoint only and widen an allowlist only for a host a job
+needs. The Codex CLI, for example, also tries to reach `ab.chatgpt.com` and
+`*.oaiusercontent.com` hosts; in our tests Codex scan and assessment jobs completed with
+those connections denied, so the default Codex allowlist leaves them out. Each attempt
+appears in the proxy log as `decision: deny` with reason `not_allowlisted`.
+
+## Enable both controls
+
+<Steps>
+  <Step title="Choose the allowlist">
+    Add every inference endpoint your configured providers use to `.env`, for example:
+
+    ```bash
+    ENGINE_SCAN_EGRESS_ALLOW=openrouter.ai:443,api.openai.com:443,api.anthropic.com:443
+    ```
+
+    List only API hosts you accept. Some signed-in CLIs also contact authentication or
+    telemetry hosts; the proxy logs show those as `not_allowlisted`, and you can decide
+    whether to add them.
+  </Step>
+  <Step title="Turn on proxy mode">
+    Set these values in `.env`. `COMPOSE_PROFILES` makes every `docker compose up`,
+    including `./kritt start`, also start the proxy service:
+
+    ```bash
+    ENGINE_SCAN_EGRESS_MODE=proxy
+    COMPOSE_PROFILES=egress-proxy
+    ```
+  </Step>
+  <Step title="Start the proxy and recreate the engine">
+    ```bash
+    docker compose --profile egress-proxy up -d --build
+    ```
+
+    The `egress-proxy` service uses the engine image, publishes no ports, runs as an
+    unprivileged user with a read-only filesystem, drops all capabilities, and has
+    `no-new-privileges` set.
+  </Step>
+  <Step title="Disable scan web tools">
+    In **Settings**, enable **Disable scan web tools** and save, or set
+    `ENGINE_DISABLE_SCAN_WEB_TOOLS=true` in `.env` before recreating the engine.
+  </Step>
+</Steps>
+
+## Verify
+
+Validate the proxy configuration without opening a socket:
+
+```bash
+docker exec open-kritt-egress-proxy python -m open_kritt_engine.egress_proxy --self-test
+```
+
+It prints the effective allowlist and exits. Then run a scan and follow the proxy log:
+
+```bash
+docker logs -f open-kritt-egress-proxy
+```
+
+Expect `"decision": "allow"` lines for your inference endpoints. Expected denials include:
+
+| `reason` | Meaning |
+| --- | --- |
+| `not_allowlisted` | A command or CLI tried to reach a host that is not on the allowlist, such as a website, package registry, or telemetry endpoint. |
+| `method_not_allowed` | A plain-HTTP proxy request (for example `GET http://...`) was refused. |
+| `ip_literal` | A tunnel to a raw IP address, such as `169.254.169.254`, was refused. |
+| `destination_not_public:<kind>` | An allowlisted name resolved to a private, loopback, link-local, or otherwise non-public address. |
+
+While a job is running, `docker network inspect <open-kritt-scan-… network>` shows
+`"Internal": true` with the runner and the proxy as the only containers. A Cursor or Grok
+Build scan started while web tools are disabled fails immediately with a configuration
+error that names the setting.
+
+## Limitations
+
+- **Only scan runners are covered.** The engine container itself, repository checkout,
+  model-catalog refresh, optional Codex auto-update, tool-free generation, the backend,
+  and the executor view use their normal Compose networking and are not routed through
+  the proxy.
+- **Allowed endpoints still receive data.** Prompts and repository-derived context are
+  sent to the inference provider by design. The proxy cannot tell legitimate traffic to
+  an allowed host from data sent there with a different account.
+- **The web tools switch is agent-level.** It removes the agent's web search and fetch
+  tools, but shell commands can still use the network unless proxy mode is also on. Codex
+  MCP servers declared by the repository's own configuration are not removed; proxy mode
+  contains their network access.
+- **Host-level controls remain your responsibility.** The proxy refuses metadata and
+  private addresses, but blocking cloud metadata services (for example with
+  `DOCKER-USER` firewall rules or an IMDSv2 hop limit) and restricting other containers
+  on the Docker host are still operator tasks. Depending on the Docker version, the
+  embedded DNS server may resolve external names for internal networks, so use host DNS
+  controls if DNS-based exfiltration matters to you.
+- **Mode changes need a quiet engine.** `ENGINE_SCAN_EGRESS_MODE` is read from the
+  environment, so recreate the engine to change it, ideally while no scans are running.
+  Startup cleanup detaches the proxy from networks an earlier proxy-mode engine left
+  behind.

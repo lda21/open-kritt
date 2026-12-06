@@ -52,6 +52,7 @@ test('settings API exposes the whitelisted runtime settings', async () => {
       'retryCount',
       'cyberSafetyRetryCount',
       'harnessTimeoutSeconds',
+      'disableScanWebTools',
     ]);
     assert.equal(body.capabilities.dedicatedScanConcurrency.available, true);
   } finally {
@@ -328,4 +329,65 @@ test('failed project persistence rolls back newly added live settings', async (t
   assert.deepEqual(parseEnvironmentText(await readFile(paths.runtimeConfigPath, 'utf8')), {
     ENGINE_WORKER_COUNT: '2',
   });
+});
+
+test('scan web tools switch defaults off and resolves from every configuration source', async (t) => {
+  const paths = await settingsFiles(t);
+
+  let result = await readRuntimeSettings({ ...paths, env: {} });
+  assert.deepEqual(
+    {
+      value: result.settings.disableScanWebTools.value,
+      source: result.settings.disableScanWebTools.source,
+      type: result.settings.disableScanWebTools.type,
+      envKey: result.settings.disableScanWebTools.envKey,
+      apply: result.settings.disableScanWebTools.apply,
+      defaultValue: result.settings.disableScanWebTools.defaultValue,
+    },
+    {
+      value: false,
+      source: 'default',
+      type: 'boolean',
+      envKey: 'ENGINE_DISABLE_SCAN_WEB_TOOLS',
+      apply: 'live',
+      defaultValue: false,
+    }
+  );
+
+  await writeFile(paths.environmentFilePath, 'ENGINE_DISABLE_SCAN_WEB_TOOLS=true\n');
+  result = await readRuntimeSettings({ ...paths, env: {} });
+  assert.equal(result.settings.disableScanWebTools.value, true);
+  assert.equal(result.settings.disableScanWebTools.source, 'project_environment');
+
+  result = await readRuntimeSettings({ ...paths, env: { ENGINE_DISABLE_SCAN_WEB_TOOLS: 'off' } });
+  assert.equal(result.settings.disableScanWebTools.value, false);
+  assert.equal(result.settings.disableScanWebTools.source, 'process_environment');
+
+  await writeFile(paths.runtimeConfigPath, 'ENGINE_DISABLE_SCAN_WEB_TOOLS=maybe\n');
+  result = await readRuntimeSettings({ ...paths, env: {} });
+  assert.equal(result.settings.disableScanWebTools.source, 'runtime_config');
+  assert.equal(result.settings.disableScanWebTools.valid, false);
+});
+
+test('scan web tools switch accepts only booleans and persists to both files', async (t) => {
+  assert.deepEqual(validateRuntimeSettingsPatch({ disableScanWebTools: true }), { disableScanWebTools: true });
+  assert.deepEqual(validateRuntimeSettingsPatch({ disableScanWebTools: false }), { disableScanWebTools: false });
+  for (const invalid of ['true', 1, null, 'yes', {}]) {
+    assert.throws(() => validateRuntimeSettingsPatch({ disableScanWebTools: invalid }), ValidationError);
+  }
+
+  const paths = await settingsFiles(t);
+  await writeFile(paths.runtimeConfigPath, 'ENGINE_WORKER_COUNT=2\n');
+  await writeFile(paths.environmentFilePath, 'KEEP=value\n');
+
+  const result = await updateRuntimeSettings({ disableScanWebTools: true }, { ...paths, env: {} });
+
+  assert.equal(result.settings.disableScanWebTools.value, true);
+  assert.equal(result.settings.disableScanWebTools.source, 'runtime_config');
+  const runtimeValues = parseEnvironmentText(await readFile(paths.runtimeConfigPath, 'utf8'));
+  const projectValues = parseEnvironmentText(await readFile(paths.environmentFilePath, 'utf8'));
+  assert.equal(runtimeValues.ENGINE_DISABLE_SCAN_WEB_TOOLS, 'true');
+  assert.equal(runtimeValues.ENGINE_WORKER_COUNT, '2');
+  assert.equal(projectValues.ENGINE_DISABLE_SCAN_WEB_TOOLS, 'true');
+  assert.equal(projectValues.KEEP, 'value');
 });

@@ -18,6 +18,7 @@ export const RUNTIME_SETTING_KEYS = [
   'retryCount',
   'cyberSafetyRetryCount',
   'harnessTimeoutSeconds',
+  'disableScanWebTools',
 ];
 
 export function runtimeSettingsDraft(payload) {

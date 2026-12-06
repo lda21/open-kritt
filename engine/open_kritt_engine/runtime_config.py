@@ -1,6 +1,9 @@
+import logging
 import math
 import os
 from pathlib import Path
+
+LOGGER = logging.getLogger(__name__)
 
 RUNTIME_CONFIG_FILENAME = "engine-runtime.env"
 RUNTIME_ENV_ALIASES = {
@@ -27,6 +30,7 @@ RUNTIME_ENV_ALIASES = {
     "ENGINE_RETRY_COUNT": ("ENGINE_RETRY_COUNT",),
     "ENGINE_CYBER_SAFETY_RETRY_COUNT": ("ENGINE_CYBER_SAFETY_RETRY_COUNT",),
     "ENGINE_HARNESS_TIMEOUT_SECONDS": ("ENGINE_HARNESS_TIMEOUT_SECONDS",),
+    "ENGINE_DISABLE_SCAN_WEB_TOOLS": ("ENGINE_DISABLE_SCAN_WEB_TOOLS",),
 }
 
 
@@ -72,6 +76,7 @@ def ensure_runtime_config_file(data_dir: str | None = None) -> Path:
         "ENGINE_RETRY_COUNT": os.getenv("ENGINE_RETRY_COUNT") or "2",
         "ENGINE_CYBER_SAFETY_RETRY_COUNT": os.getenv("ENGINE_CYBER_SAFETY_RETRY_COUNT") or "0",
         "ENGINE_HARNESS_TIMEOUT_SECONDS": os.getenv("ENGINE_HARNESS_TIMEOUT_SECONDS") or "7200",
+        "ENGINE_DISABLE_SCAN_WEB_TOOLS": os.getenv("ENGINE_DISABLE_SCAN_WEB_TOOLS") or "false",
     }
 
     lines = [
@@ -100,6 +105,7 @@ def ensure_runtime_config_file(data_dir: str | None = None) -> Path:
         "# ENGINE_POST_PROCESS_WORKSPACE_MODE=image uses immutable Docker snapshots for workflow and post-processing jobs.",
         "# Accounts updates ENGINE_CODEX_HOME, ENGINE_CLAUDE_HOME, and ENGINE_GROK_HOME live; no engine restart is required.",
         "# Each list controls the provider homes copied into future job workspaces.",
+        "# ENGINE_DISABLE_SCAN_WEB_TOOLS=true removes web lookup tools from future tool-enabled scan runners.",
         "",
     ]
     lines.extend(f"{key}={_quote_env_value(value)}" for key, value in values.items())
@@ -110,12 +116,29 @@ def ensure_runtime_config_file(data_dir: str | None = None) -> Path:
     return path
 
 
+# Isolation switches that a startup value may turn on but never back off. A
+# container keeps the environment it was created with, so after the switch is
+# turned on live (Settings writes this file), a plain restart would otherwise
+# restore the stale Compose value and silently re-enable what was switched off.
+# Turning a switch off stays an explicit live change.
+FAIL_SAFE_SWITCHES = frozenset({"ENGINE_DISABLE_SCAN_WEB_TOOLS"})
+_SWITCH_OFF_VALUES = frozenset({"0", "false", "no", "off"})
+
+
+def switch_value_enabled(value: str | None) -> bool:
+    """Whether a fail-safe switch value is on: empty is off, anything unrecognized is on."""
+
+    text = str(value or "").strip().lower()
+    return bool(text) and text not in _SWITCH_OFF_VALUES
+
+
 def sync_runtime_config_file(data_dir: str | None = None) -> Path:
     """Apply explicitly supplied startup environment values to the live config.
 
     The runtime file remains the source for live account selection. Once
     ENGINE_CODEX_HOME exists there, preserve Accounts/setup changes across engine
-    restarts instead of restoring a stale Compose environment value.
+    restarts instead of restoring a stale Compose environment value. Switches in
+    ``FAIL_SAFE_SWITCHES`` that are on in the file stay on.
     """
     path = ensure_runtime_config_file(data_dir)
     updates: dict[str, str] = {}
@@ -139,9 +162,13 @@ def sync_runtime_config_file(data_dir: str | None = None) -> Path:
             stripped = stripped[len("export ") :].strip()
         if "=" not in stripped or stripped.startswith("#"):
             continue
-        key = stripped.split("=", 1)[0].strip()
+        key, current = (part.strip() for part in stripped.split("=", 1))
         if key in updates:
             found.add(key)
+            if key in FAIL_SAFE_SWITCHES and switch_value_enabled(_unquote_env_value(current)):
+                if not switch_value_enabled(updates[key]):
+                    LOGGER.warning("kept %s on: startup environment values do not turn it off", key)
+                continue
             if key not in {"ENGINE_CODEX_HOME", "ENGINE_CLAUDE_HOME", "ENGINE_GROK_HOME"}:
                 lines[index] = f"{key}={_quote_env_value(updates[key])}"
     remaining = {key: value for key, value in updates.items() if key not in found}

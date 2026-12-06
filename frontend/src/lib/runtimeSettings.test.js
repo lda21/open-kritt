@@ -23,6 +23,7 @@ const payload = {
     retryCount: { value: 2, min: 0, max: 10 },
     cyberSafetyRetryCount: { value: 0, min: 0, max: 10 },
     harnessTimeoutSeconds: { value: 7200, min: 60, max: 86400 },
+    disableScanWebTools: { value: false, type: 'boolean', defaultValue: false },
   },
 };
 
@@ -48,6 +49,7 @@ describe('runtime settings form helpers', () => {
       retryCount: '2',
       cyberSafetyRetryCount: '0',
       harnessTimeoutSeconds: '7200',
+      disableScanWebTools: false,
     });
   });
 
@@ -69,6 +71,15 @@ describe('runtime settings form helpers', () => {
         autoscaleScanWorkersOnProviderCapacity: false,
       })
     ).toEqual({ autoscaleScanWorkersOnProviderCapacity: false });
+  });
+
+  it('returns a changed scan web tools switch', () => {
+    expect(
+      runtimeSettingsPatch(payload, {
+        ...runtimeSettingsDraft(payload),
+        disableScanWebTools: true,
+      })
+    ).toEqual({ disableScanWebTools: true });
   });
 
   it('returns a changed Codex Fast mode toggle', () => {
