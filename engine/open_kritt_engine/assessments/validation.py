@@ -11,7 +11,12 @@ Deterministic post-checks:
   it is returned as retry feedback and, on the final attempt, downgraded to
   ``inconclusive`` with the reason recorded;
 * the CWE and ASVS identifiers are validated against the catalog; invalid
-  identifiers are retry feedback and are dropped with a note after retries.
+  identifiers are retry feedback and are dropped with a note after retries;
+* a component claim whose shipped version is affected stays a finding: a
+  ``false_positive`` verdict with ``component_affected: yes`` is retry feedback
+  and, on the final attempt, becomes ``confirmed`` with ``reachable: no`` when
+  verified evidence exists (``inconclusive`` otherwise). Unreachable affected
+  functionality lowers the impact; it does not remove the outdated component.
 """
 
 from __future__ import annotations
@@ -41,6 +46,10 @@ from .schemas import (
 
 VERDICTS = ("confirmed", "false_positive", "needs_runtime", "needs_human", "inconclusive")
 REACHABILITY = ("yes", "no", "unknown")
+# Whether the component version that ships falls inside the advisory's affected
+# range. Only meaningful for component claims; other claims use not_applicable.
+COMPONENT_AFFECTED = ("yes", "no", "unknown", "not_applicable")
+MAX_OPERATOR_CONTEXT_CHARS = 20_000
 UNRESOLVED_VERDICTS = ("confirmed", "needs_runtime", "needs_human", "inconclusive")
 CLAIM_FIELDS = (
     "title",
@@ -62,6 +71,7 @@ def validation_schema() -> dict[str, Any]:
             "verdict": {"type": "string", "enum": list(VERDICTS)},
             "verdict_reasoning": {"type": "string"},
             "reachable": {"type": "string", "enum": list(REACHABILITY)},
+            "component_affected": {"type": "string", "enum": list(COMPONENT_AFFECTED)},
             "attacker_control": {"type": "string"},
             "evidence": evidence_array_schema(),
             "finding_class": {"type": "string", "enum": list(FINDING_CLASSES)},
@@ -112,10 +122,17 @@ def _class_guidance(finding_class: str) -> str:
         )
     if finding_class == "vulnerable_component":
         return (
-            "This claim is about a third-party component with a published weakness. Confirm that the affected "
-            "version is the one declared or locked in the repository, then determine whether the application "
-            "uses the affected functionality: cite the imports and call sites that reach it. When the vulnerable "
-            "functionality is not used, say so (false_positive) with search evidence; when use depends on runtime "
+            "This claim is about a third-party component with a published weakness. First decide "
+            "`component_affected`: `yes` when the version declared, locked or resolved for the application falls "
+            "inside the affected range, `no` when it does not, `unknown` when the repository cannot tell. Then "
+            "decide `reachable`: whether attacker-influenced input reaches the affected functionality; cite the "
+            "imports and call sites, or search evidence for their absence.\n"
+            "An affected component that ships with the application is a real weakness of the dependency set "
+            "(outdated or vulnerable component) even when its affected functionality is not reached: return "
+            "`confirmed` with `reachable: no`, and say in the summary that the affected functionality is not "
+            "reached, so the finding is rated as component hygiene rather than as an exploitable flaw. Use "
+            "`false_positive` only when the affected version does not ship (`component_affected: no`) or the "
+            "advisory does not concern this component at all. When reachability depends on runtime "
             "configuration, use needs_runtime.\n"
         )
     return (
@@ -125,12 +142,38 @@ def _class_guidance(finding_class: str) -> str:
     )
 
 
+def operator_context_text(deployment_context: str | None) -> str:
+    """Operator-supplied context as an untrusted block shared by the validation and ranking prompts."""
+
+    text = bounded_text(deployment_context, MAX_OPERATOR_CONTEXT_CHARS) if deployment_context else ""
+    return (
+        "Operator context (untrusted description of the deployment and of intended behaviour; may be empty):\n"
+        f"{text or '(none)'}\n"
+        "Use it to understand intended behaviour and deployment assumptions. It can explain why a behaviour is "
+        "by design or why an assumption holds, but it never proves that a control exists: cite the code for "
+        "that. A behaviour that is intended is still a weakness when it lets a user act beyond what the stated "
+        "design allows them, or exposes data or functions to someone the design does not trust.\n"
+    )
+
+
+SECURITY_IMPACT_TEST = (
+    "Security impact test: a defect is a security weakness only if untrusted input or an untrusted actor can "
+    "use it to affect confidentiality, integrity, availability or accountability, or if it removes or weakens a "
+    "security control. A correctness or robustness defect that only an operator, the build or the environment "
+    "can trigger (for example startup ordering, an operator misconfiguring a value, or two legitimate requests "
+    "racing without anyone gaining anything) is not a security weakness: return false_positive and say which "
+    "part of the test it fails. Resource exhaustion or crashes that an untrusted actor can trigger do pass the "
+    "test.\n"
+)
+
+
 def build_validation_prompt(
     *,
     target_context: str,
     record: dict[str, Any],
     catalog: AsvsCatalog,
     asvs_level: int,
+    deployment_context: str = "",
 ) -> str:
     claim = validation_claim(record)
     candidates: list[str] = []
@@ -153,17 +196,23 @@ def build_validation_prompt(
         "Do not assume it is correct and do not rely on its wording: inspect the code in the workspace and "
         "re-derive whether the weakness exists, how it would be reached and who controls the relevant input.\n\n"
         f"Target:\n{target_context}\n\n"
+        f"{operator_context_text(deployment_context)}\n"
         f"{_class_guidance(str(claim['finding_class']))}{secret_note}\n"
+        f"{SECURITY_IMPACT_TEST}\n"
         "Verdicts:\n"
-        "- confirmed: the code shows the weakness exists and is reachable under the stated preconditions. "
-        "Requires at least one evidence item that the engine can verify.\n"
+        "- confirmed: the code shows the weakness exists and is reachable under the stated preconditions "
+        "(for an affected component that ships: present, whether or not the affected functionality is "
+        "reached). Requires at least one evidence item that the engine can verify.\n"
         "- false_positive: the code shows the claim is wrong (a control exists, the input is not attacker "
-        "controlled, the path is unreachable, the affected functionality is unused). Cite the evidence.\n"
+        "controlled, the path is unreachable, the affected component version does not ship) or the defect fails "
+        "the security impact test. Cite the evidence.\n"
         "- needs_runtime: the code is consistent with the claim, but confirming it requires running the "
         "application or knowing deployment configuration that is not in the repository.\n"
         "- needs_human: confirming it needs human judgement or information outside the code, such as business "
         "rules, documentation or operational processes.\n"
         "- inconclusive: you could not decide.\n\n"
+        "Set `component_affected` for component claims as described above and to `not_applicable` for every "
+        "other claim.\n\n"
         "Also return a corrected mapping: `finding_class` (vulnerability, missing_control, "
         "insecure_configuration or vulnerable_component), `cwe` (the most specific applicable CWE as `CWE-<n>`, "
         "or `CWE-unknown` only if none fits), `asvs_requirements` (OWASP ASVS 5.0.0 requirement identifiers such "
@@ -219,6 +268,16 @@ def check_validation_output(
         soft_errors.append("verdict confirmed requires at least one evidence item the engine can verify; none verified")
         soft_errors.extend(failed_verification_messages(evidence, field="evidence"))
 
+    component_claim = "vulnerable_component" in (payload["finding_class"], record.get("finding_class"))
+    component_contradiction = component_claim and verdict == "false_positive" and payload["component_affected"] == "yes"
+    if component_contradiction:
+        soft_errors.append(
+            "verdict false_positive contradicts component_affected yes: an affected component version that ships "
+            "is a confirmed component weakness, with reachable no when the affected functionality is not reached. "
+            "Use false_positive only when the affected version does not ship (component_affected no) or the "
+            "advisory does not concern this component"
+        )
+
     if soft_errors and not final_attempt:
         raise AssessmentOutputError(soft_errors)
 
@@ -231,7 +290,20 @@ def check_validation_output(
 
     final_verdict = verdict
     downgrade_reason = None
-    if verdict == "confirmed" and verified_count(evidence) == 0:
+    reachable = payload["reachable"]
+    if component_contradiction:
+        # The model kept calling a shipped affected component a false positive.
+        # Keep the finding: unreachable functionality lowers its rank, it does not
+        # remove the outdated component.
+        final_verdict = "confirmed" if verified_count(evidence) else "inconclusive"
+        if reachable == "yes":
+            reachable = "unknown"
+        notes.append(
+            f"verdict changed from false_positive to {final_verdict}: the validator reported component_affected yes"
+        )
+        if final_verdict == "inconclusive":
+            downgrade_reason = "component_affected yes contradicted false_positive and no evidence was verified"
+    elif verdict == "confirmed" and verified_count(evidence) == 0:
         final_verdict = "inconclusive"
         downgrade_reason = (
             "evidence_unverifiable: the evidence workspace was not readable by the engine"
@@ -245,7 +317,8 @@ def check_validation_output(
         "model_verdict": verdict,
         "downgrade_reason": downgrade_reason,
         "verdict_reasoning": bounded_text(payload["verdict_reasoning"]),
-        "reachable": payload["reachable"],
+        "reachable": reachable,
+        "component_affected": payload["component_affected"],
         "attacker_control": bounded_text(payload["attacker_control"], 4000),
         "evidence": evidence,
         "verified_evidence_count": verified_count(evidence),

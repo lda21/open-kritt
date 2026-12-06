@@ -113,7 +113,9 @@ the assessment id.
 The validator receives only the **claim**: title, summary, class, CWE, ASVS requirement ids,
 primary location, evidence locations, preconditions and assumptions. It does not see the
 original explanation, attack scenario or trigger flow, so it has to re-derive them from the
-code. It returns one verdict:
+code. It also receives the assessment's `deploymentContext`, if any, as an untrusted
+description of the deployment and of intended behaviour (see
+[operator context](#operator-context)). It returns one verdict:
 
 | Verdict | Meaning |
 | --- | --- |
@@ -125,6 +127,42 @@ code. It returns one verdict:
 
 CWE and ASVS ids in the validator's answer are checked against the bundled catalog; invalid
 ids are sent back as retry feedback and dropped after the last attempt.
+
+### Security impact test
+
+A defect is validated as a security weakness only if untrusted input or an untrusted actor can
+use it to affect confidentiality, integrity, availability or accountability, or if it removes
+or weakens a security control. Correctness or robustness defects that only an operator, the
+build or the environment can trigger (startup ordering, an operator setting a bad value, two
+legitimate requests racing without anyone gaining anything) are `false_positive`. Crashes or
+resource exhaustion that an untrusted actor can trigger pass the test.
+
+### Vulnerable components
+
+For component claims the validator answers two separate questions:
+
+| Field | Values | Question |
+| --- | --- | --- |
+| `component_affected` | `yes`, `no`, `unknown` (`not_applicable` for other claims) | Does the version that ships fall inside the advisory's affected range? |
+| `reachable` | `yes`, `no`, `unknown` | Does attacker-influenced input reach the affected functionality? |
+
+An affected version that ships is a real weakness of the dependency set even when its
+affected functionality is not reached: it is `confirmed` with `reachable: no`, and the ranker
+rates it as component hygiene rather than as an exploitable flaw. `false_positive` is kept for
+claims where the affected version does not ship or the advisory does not concern the
+component. A `false_positive` answer with `component_affected: yes` is sent back as retry
+feedback; after the last attempt the engine records it as `confirmed` (or `inconclusive`
+without verified evidence) and keeps the model's original verdict in `model_verdict`.
+
+### Operator context
+
+`deploymentContext` lets you describe how the application is deployed and how it is meant to
+behave, for example that an interface is served only on an internal network or that a record
+type is shared by design. The validation, ranking, applicability and requirement stages
+receive it. Models treat it as an untrusted description: it can explain why a behaviour is
+intended or why a precondition holds, but a control is only credited when the code shows it.
+Intended behaviour is still a weakness when it lets a user act beyond what the stated design
+allows them.
 
 ## Evidence verification
 

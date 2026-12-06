@@ -22,6 +22,7 @@ from open_kritt_engine.assessments.validation import (
     build_validation_prompt,
     check_validation_output,
     is_secret_finding,
+    operator_context_text,
     validation_claim,
     validation_schema,
 )
@@ -97,6 +98,7 @@ def payload(**overrides):
         "verdict": "confirmed",
         "verdict_reasoning": "Traced the id parameter to the query.",
         "reachable": "yes",
+        "component_affected": "not_applicable",
         "attacker_control": "the id parameter",
         "evidence": [item()],
         "finding_class": "vulnerability",
@@ -241,6 +243,89 @@ def test_prompt_guidance_depends_on_class_and_secret_status():
     assert "Never reproduce the credential value" in prompt
 
 
+def component_record():
+    return record(finding_class="vulnerable_component", cwe="CWE-1395")
+
+
+def component_payload(**overrides):
+    values = {
+        "verdict": "false_positive",
+        "reachable": "no",
+        "component_affected": "yes",
+        "finding_class": "vulnerable_component",
+        "cwe": "CWE-1395",
+    }
+    values.update(overrides)
+    return payload(**values)
+
+
+def test_shipped_affected_component_called_false_positive_is_feedback(root):
+    with pytest.raises(AssessmentOutputError) as raised:
+        check(component_payload(), root=root, target=component_record())
+    assert any("contradicts component_affected yes" in error for error in raised.value.errors)
+
+
+def test_shipped_affected_component_is_kept_as_confirmed_on_the_final_attempt(root):
+    result = check(component_payload(), root=root, final=True, target=component_record())
+    assert result["verdict"] == "confirmed"
+    assert result["model_verdict"] == "false_positive"
+    assert result["reachable"] == "no"
+    assert result["component_affected"] == "yes"
+    assert result["downgrade_reason"] is None
+    assert result["post_check_notes"][-1].startswith("verdict changed from false_positive to confirmed")
+
+
+def test_shipped_affected_component_without_verified_evidence_is_inconclusive(root):
+    value = component_payload(evidence=[item("unverified")], reachable="yes")
+    result = check(value, root=root, final=True, target=component_record())
+    assert result["verdict"] == "inconclusive"
+    assert result["reachable"] == "unknown"
+    assert result["downgrade_reason"].startswith("component_affected yes contradicted false_positive")
+
+
+def test_component_false_positive_is_kept_when_the_affected_version_does_not_ship(root):
+    for affected in ("no", "unknown"):
+        result = check(component_payload(component_affected=affected), root=root, target=component_record())
+        assert result["verdict"] == "false_positive"
+        assert result["post_check_notes"] == []
+
+
+def test_component_rule_only_applies_to_component_claims(root):
+    value = payload(verdict="false_positive", component_affected="yes")
+    assert check(value, root=root)["verdict"] == "false_positive"
+
+
+def test_component_rule_applies_when_the_validator_reclassifies_the_claim(root):
+    with pytest.raises(AssessmentOutputError):
+        check(component_payload(), root=root)
+
+
+def test_component_guidance_separates_presence_from_reachability():
+    prompt = build_validation_prompt(target_context="t", record=component_record(), catalog=CATALOG, asvs_level=1)
+    assert "`component_affected`" in prompt
+    assert "return `confirmed` with `reachable: no`" in prompt
+    assert "the path is unreachable, the affected component version does not ship" in prompt
+
+
+def test_validation_prompt_includes_operator_context_and_the_security_impact_test():
+    prompt = build_validation_prompt(
+        target_context="t",
+        record=record(),
+        catalog=CATALOG,
+        asvs_level=1,
+        deployment_context="The admin console is served only on the internal operator network.",
+    )
+    assert "served only on the internal operator network" in prompt
+    assert "never proves that a control exists" in prompt
+    assert "Security impact test:" in prompt
+    assert "(none)" in build_validation_prompt(target_context="t", record=record(), catalog=CATALOG, asvs_level=1)
+
+
+def test_operator_context_is_bounded():
+    text = operator_context_text("x" * 50_000)
+    assert len(text) < 21_000
+
+
 # ---------------------------------------------------------------------------
 # Ranking
 # ---------------------------------------------------------------------------
@@ -304,6 +389,14 @@ def test_ranking_item_prefers_validated_values():
     assert item_value["exploitable"] == "independent validation verdict: confirmed; reachable: yes"
     assert item_value["trigger_flow"] == "src/app.py:4 handler - reads id -> src/app.py:5 handler - builds query"
     assert ranking_item(record())["exploitable"] == "not independently validated"
+    component = record(
+        finding_class="vulnerable_component",
+        validation_verdict="confirmed",
+        validation={"reachable": "no", "component_affected": "yes"},
+    )
+    assert ranking_item(component)["exploitable"] == (
+        "independent validation verdict: confirmed; reachable: no; affected component version ships: yes"
+    )
     anchor = anchor_item(record(impact_level="high", severity={"root_bug": "query building"}))
     assert (anchor["impact_level"], anchor["root_bug"]) == ("high", "query building")
 

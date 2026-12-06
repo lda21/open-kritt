@@ -47,6 +47,7 @@ def validation_answer() -> dict:
         "verdict": "confirmed",
         "verdict_reasoning": "The request body reaches a shell command without validation.",
         "reachable": "yes",
+        "component_affected": "not_applicable",
         "attacker_control": "full",
         "evidence": _evidence(),
         "finding_class": "vulnerability",

@@ -100,7 +100,7 @@ from .requirements import (
 from .schemas import AssessmentOutputError
 from .surface import build_surface, inventory_statistics, iter_strings, mentioned_paths
 from .tool_imports import ToolImportError, load_raw_json, parse_tool_output
-from .validation import build_validation_prompt, check_validation_output, validation_schema
+from .validation import build_validation_prompt, check_validation_output, operator_context_text, validation_schema
 
 LOGGER = logging.getLogger("open_kritt_engine.assessments")
 
@@ -1031,6 +1031,7 @@ class AssessmentProcessor:
             return None
         known = self.known_cwe_ids()
         level = int(assessment.get("asvs_level") or 2)
+        config = assessment_configuration(assessment)
 
         def apply(conn, output: dict[str, Any]) -> None:
             self.store.update_finding(
@@ -1049,7 +1050,11 @@ class AssessmentProcessor:
 
         return ModelJobSpec(
             prompt=build_validation_prompt(
-                target_context=target_context(assessment), record=record, catalog=self.catalog, asvs_level=level
+                target_context=target_context(assessment),
+                record=record,
+                catalog=self.catalog,
+                asvs_level=level,
+                deployment_context=config["deployment_context"],
             ),
             schema=validation_schema(),
             check=lambda payload, final: check_validation_output(
@@ -1087,7 +1092,9 @@ class AssessmentProcessor:
 
         return ModelJobSpec(
             prompt=build_ranking_prompt(
-                target_context=target_context(assessment),
+                target_context=target_context(assessment)
+                + "\n\n"
+                + operator_context_text(config["deployment_context"]),
                 ranker_text=str((ranker or {}).get("content") or ""),
                 anchors=anchors,
                 targets=targets,

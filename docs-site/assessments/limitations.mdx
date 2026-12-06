@@ -21,7 +21,9 @@ these limits in mind.
   different verdicts or decisions; the deterministic checks make sure every decision that
   stands rests on verified evidence.
 - The `deploymentContext` you supply is treated as an untrusted description. It can explain
-  why a finding needs a precondition; it can never prove that a control exists.
+  why a finding needs a precondition or why a behaviour is intended; it can never prove that a
+  control exists. Without it, the validator cannot know which behaviours are intended, so
+  by-design behaviour can be confirmed as a weakness; review such findings with the owners.
 
 ## What needs runtime verification
 
