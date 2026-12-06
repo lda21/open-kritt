@@ -18,7 +18,7 @@ python3 - "$IDS" > $OUT/create.json <<'PY'
 import json,sys
 ids=[int(x) for x in sys.argv[1].split(",")]
 print(json.dumps({"name":"dvna portfolio security assessment (GLM 5.3, isolated)","scanIds":ids,"asvsLevel":2,
-  "severityRankerId":2,"jobLimit":260,"autoStart":False,"model":"z-ai/glm-5.3","modelProvider":"openrouter",
+  "severityRankerId":2,"jobLimit":360,"autoStart":False,"model":"z-ai/glm-5.3","modelProvider":"openrouter",
   "harness":"claude-code","thinkingEffort":"high",
   "deploymentContext":"Web application deployed as a container behind a network-reachable HTTP port; no deployment-specific compensating controls are known."}))
 PY

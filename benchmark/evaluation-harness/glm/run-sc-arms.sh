@@ -3,7 +3,7 @@
 # lines: <name> <workflow-id> <arm-budget-usd> [sca-config.json]. Done arms are recorded in done.txt.
 # Stops everything on a guard stop (budget, provider refusal, privacy/routing failure, unexpected model).
 set -u
-OUT=/var/log/okbench/sc; GLOBAL_CAP=${GLOBAL_CAP:-37}; LOG=$OUT/supervisor.log
+OUT=/var/log/okbench/sc; GLOBAL_CAP=${GLOBAL_CAP:-37}; [ -s $OUT/global-cap.txt ] && GLOBAL_CAP=$(python3 -c "print(min($GLOBAL_CAP, float(open(\"$OUT/global-cap.txt\").read())))"); LOG=$OUT/supervisor.log
 API=http://127.0.0.1:3002/api
 touch $OUT/done.txt
 usage() { docker exec -i open-kritt-engine sh -c 'K=$(python3 -c "import json,os

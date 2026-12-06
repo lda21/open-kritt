@@ -18,7 +18,7 @@ grep -qx 'ENGINE_SCAN_EGRESS_ALLOW=openrouter.ai:443' .env || { echo "egress all
 echo "dvna files=$(wc -l < $S/dvna-manifest.txt) same_as_glm53=$(cmp -s /var/log/okbench/glm53/dvna-manifest.txt $S/dvna-manifest.txt 2>/dev/null && echo yes || echo unknown)"
 { echo "git=$(sudo -u kritt git rev-parse HEAD) branch=$(sudo -u kritt git rev-parse --abbrev-ref HEAD)"; grep -E '^ENGINE_(SCAN_RUNNER_IMAGE|CYBER_SAFETY_RETRY_COUNT|SCAN_EGRESS_MODE|SCAN_EGRESS_ALLOW)=' .env; docker compose ps --format '{{.Service}} {{.Image}}'; } > $S/deployment-before.txt
 curl -s $API/settings > $S/settings-before.json
-curl -s -X PATCH $API/settings -H 'Content-Type: application/json' --data @/var/log/okbench/runtime-settings.json > $S/settings-applied.json
+curl -s -X PATCH $API/settings -H 'Content-Type: application/json' --data @/var/log/okbench/sc/runtime-settings.json > $S/settings-applied.json
 python3 -c '
 import json,sys; d=json.load(open(sys.argv[1]))["settings"]; v={k:d[k]["value"] for k in ("workerCount","maxConcurrentScans","maxWorkersPerScan","retryCount","cyberSafetyRetryCount","harnessTimeoutSeconds","disableScanWebTools")}
 print(v); assert v["disableScanWebTools"] is True and v["cyberSafetyRetryCount"]==0, "isolation/retry settings wrong"' $S/settings-applied.json

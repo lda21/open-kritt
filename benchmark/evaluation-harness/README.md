@@ -51,10 +51,11 @@ subscription and access-program support), integrated on `deploy/security-coverag
 | `common/monitor.sh`, `common/sampler.sh` | Read-only monitors: host and container resources, subscription usage, Codex session archives |
 | `common/identity.py` | Reports which model actually answered each job: Claude `modelUsage`, or the Codex session `turn_context` and reroute events |
 | `common/metrics.sql` | Per-scan job, token and runtime metrics, plus a listing of canonical findings |
+| `common/export-compact.sh` | One TSV line per canonical finding of a scan, as input for scoring on the evaluator's workstation |
 | `common/port-forward.sh` | SSM port forward to the web UI; no inbound ports are opened |
 | `deploy/` | Deploys of `deploy/security-coverage` commits, each with a database and code backup, health checks and a rollback path |
-| `glm/` | GLM 5.3 arms on OpenRouter: route and zero-data-retention verification, a budget and refusal guard, an auto-resume supervisor, the arm runner and the assessment runner |
-| `sol/` | GPT-6 Sol arms: Codex quota guard, smoke test, arm starter and full-portfolio runner |
+| `glm/` | GLM 5.3 arms on OpenRouter: route and zero-data-retention verification, a budget and refusal guard, an auto-resume supervisor, the arm runner and its settings (`runtime-settings.json`), and the assessment runner. `attach-arm.sh` re-attaches the guard to a running arm with a new cap; `launch-assess-after-arms.sh` starts the assessment only after every arm completed; `resume-assessment.sh` and `guard-assessment.sh` resume or guard an assessment under the key-usage cap |
+| `sol/` | GPT-6 Sol arms: Codex quota guard, smoke test, arm starter and full-portfolio runner. `lift-cap.sh` restarts the supervisor with a new Codex cap between arms without interrupting work (used at the operator's request to run with `CAP=100`) |
 | `mythos/` | Mythos 5.2 arms: Claude quota guard with pause and resume, its tests, smoke test, arm starter, full-portfolio runner and caps (`caps.env`) |
 | `replay/` | Free replay of an existing assessment through the deployed deterministic assessment code. It runs in a throwaway container with a read-only database session and makes no model calls |
 
