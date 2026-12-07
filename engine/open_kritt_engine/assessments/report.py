@@ -31,6 +31,7 @@ NOT_TESTED_LABELS = {
     "not_assessed": "Not assessed",
     "insufficient_evidence": "Insufficient evidence",
     "evidence_unverifiable": "Evidence unverifiable",
+    "requires_review": "Requires review",
 }
 STATIC_LIMITATIONS = (
     "Static analysis of one repository revision; the running system, its deployment and operational processes "
@@ -47,6 +48,19 @@ STATIC_LIMITATIONS = (
 
 def _has_verified_evidence(row: dict[str, Any]) -> bool:
     return verified_count(row.get("evidence") or []) > 0
+
+
+def static_only_decisions(requirements: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Pass or not-applicable decisions resting on static analysis for requirements that need runtime or human
+    verification."""
+
+    return [
+        row
+        for row in requirements
+        if row.get("status") in ("pass", "not_applicable")
+        and (row.get("needs_runtime") or row.get("needs_human"))
+        and row.get("verification_method") in (None, "static", "tool")
+    ]
 
 
 def status_counts(requirements: list[dict[str, Any]]) -> dict[str, int]:
@@ -134,6 +148,15 @@ def assurance_statement(
         reasons.append(f"{len(not_tested)} applicable requirement(s) are not tested ({detail})")
     if unsupported:
         reasons.append(f"{len(unsupported)} requirement decision(s) lack verified evidence")
+    static_only = static_only_decisions(requirements)
+    if static_only:
+        reasons.append(
+            f"{len(static_only)} pass or not-applicable decision(s) rest on static analysis alone for requirements "
+            "that need runtime or human verification"
+        )
+    review = [row for row in not_tested if row.get("reason") == "requires_review"]
+    if review:
+        reasons.append(f"{len(review)} requirement(s) require review because findings conflict with the decision")
     if requirements and not applicable:
         reasons.append("every requirement was judged not applicable; nothing was verified")
     established = not reasons
@@ -172,6 +195,8 @@ def assurance_statement(
         "failing_requirements": failing,
         "meets_level": meets_level,
         "outcome": outcome,
+        "static_only_decisions": len(static_only),
+        "requires_review": len(review),
     }
 
 
@@ -452,6 +477,15 @@ def build_report(
             "not_tested_by_reason": not_tested_counts(requirement_rows),
             "needs_runtime": sum(1 for row in requirement_rows if row.get("needs_runtime")),
             "needs_human": sum(1 for row in requirement_rows if row.get("needs_human")),
+            "requires_review": sum(
+                1
+                for row in requirement_rows
+                if row.get("status") == "not_tested" and row.get("reason") == "requires_review"
+            ),
+            "static_only_decisions": len(static_only_decisions(requirement_rows)),
+            "verification_methods": dict(
+                sorted(Counter(str(row.get("verification_method") or "none") for row in requirement_rows).items())
+            ),
         },
         "chapters": _chapter_counts(requirement_rows, catalog, level),
         "requirements": requirement_rows,
@@ -651,7 +685,17 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.extend(["## Requirement status", ""])
     lines.extend(
         _table(
-            ["Total", "Pass", "Fail", "Not applicable", "Not tested", "Needs runtime", "Needs human"],
+            [
+                "Total",
+                "Pass",
+                "Fail",
+                "Not applicable",
+                "Not tested",
+                "Requires review",
+                "Needs runtime",
+                "Needs human",
+                "Static-only decisions",
+            ],
             [
                 [
                     counts["total"],
@@ -659,8 +703,10 @@ def render_markdown(report: dict[str, Any]) -> str:
                     counts["fail"],
                     counts["not_applicable"],
                     counts["not_tested"],
+                    counts.get("requires_review", 0),
                     counts["needs_runtime"],
                     counts["needs_human"],
+                    counts.get("static_only_decisions", 0),
                 ]
             ],
         )
@@ -687,13 +733,14 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.extend(["## Failing requirements", ""])
     lines.extend(
         _table(
-            ["Requirement", "Text", "Findings", "Decided by", "Rationale"],
+            ["Requirement", "Text", "Findings", "Decided by", "Method", "Rationale"],
             [
                 [
                     row["requirement_id"],
                     row.get("text"),
                     row.get("finding_ids"),
                     row.get("decided_by"),
+                    row.get("verification_method"),
                     row.get("rationale"),
                 ]
                 for row in requirements
@@ -704,9 +751,15 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.extend(["## Passing requirements (verified evidence)", ""])
     lines.extend(
         _table(
-            ["Requirement", "Text", "Verified evidence", "Rationale"],
+            ["Requirement", "Text", "Method", "Verified evidence", "Rationale"],
             [
-                [row["requirement_id"], row.get("text"), _evidence_paths(row), row.get("rationale")]
+                [
+                    row["requirement_id"],
+                    row.get("text"),
+                    row.get("verification_method"),
+                    _evidence_paths(row),
+                    row.get("rationale"),
+                ]
                 for row in requirements
                 if row.get("status") == "pass"
             ],
@@ -715,9 +768,15 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.extend(["## Not applicable", ""])
     lines.extend(
         _table(
-            ["Requirement", "Text", "Verified evidence", "Rationale"],
+            ["Requirement", "Text", "Method", "Verified evidence", "Rationale"],
             [
-                [row["requirement_id"], row.get("text"), _evidence_paths(row), row.get("rationale")]
+                [
+                    row["requirement_id"],
+                    row.get("text"),
+                    row.get("verification_method"),
+                    _evidence_paths(row),
+                    row.get("rationale"),
+                ]
                 for row in requirements
                 if row.get("status") == "not_applicable"
             ],

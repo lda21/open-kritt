@@ -57,6 +57,14 @@ responsible team.
   checkout (the manifest notes them).
 - **Member scans.** If a member scan is deleted or changes while the assessment runs, the
   assessment fails rather than reporting on partial data.
+- **CWE links are coarse.** The official ASVS CWE mapping is a cross-reference. The engine
+  reviews each link (see the [CWE link policy](/assessments/overview#cwe-link-policy)): broad
+  and documentation links only send a requirement to review, and a few wrong links are not
+  used. A finding without an explicit ASVS id can therefore leave the requirement it violates
+  `requires_review` rather than `fail`.
+- **Runtime and human requirements.** A pass or not-applicable decision based on static
+  analysis for a requirement that needs runtime or human verification never counts towards
+  assurance.
 - **Job limit.** Work skipped because of the job limit is reported as `not_validated` findings
   and `not_assessed` requirements, never as passes.
 - **No UI yet.** Assessments are created and read through the

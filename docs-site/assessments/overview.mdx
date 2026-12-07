@@ -369,33 +369,62 @@ unverified: nothing can be confirmed, passed or judged not applicable.
 ## Requirement decision rules
 
 A finding maps to a requirement when the finding names the requirement's ASVS id, or, when
-it names none, when its CWE is linked to the requirement in the ASVS catalog. A finding the
-model related to the requirement in the `requirements` stage counts as well. A finding is
-**open** unless its verdict is `false_positive`; an open finding that is not `confirmed` is
-**unresolved** (`not_validated`, `needs_runtime`, `needs_human` or `inconclusive`).
+it names none, when its CWE is linked to the requirement and the engine's link policy (below)
+allows the link to decide. A finding the model related to the requirement in the
+`requirements` stage counts as well. A finding is **open** unless its verdict is
+`false_positive`; an open finding that is not `confirmed` is **unresolved**
+(`not_validated`, `needs_runtime`, `needs_human` or `inconclusive`). A `confirmed` finding
+fails a requirement only when its validation has at least one verified evidence item;
+otherwise it counts as unresolved.
 
-A CWE link is coarse. In a section that the applicability stage judged not applicable with
-verified `search` evidence, findings that reach a requirement **only through their CWE** do
-not override the section decision. The requirement stays `not_applicable`, the findings are
-listed in the requirement's `mappingConflicts`, its `needsHuman` flag is set with the source
-`mapping_conflict`, and the report lists it under **Mapping conflicts for review**. A finding
-that names the requirement's ASVS id still applies in full.
+### CWE link policy
+
+The bundled catalog keeps the official ASVS CWE mapping unchanged. The official links are a
+cross-reference, not a test oracle, so the engine reviews every link before using it for a
+decision (`linkPolicy` on each requirement records the policy version):
+
+| Use | Links | Effect of a confirmed finding |
+| --- | --- | --- |
+| deterministic | Specific official links, plus a few supplemental links where the official mapping misses the requirement that states the control directly: CWE-79 to V1.2.1, CWE-77 to V1.2.5, CWE-22 to V5.3.2, CWE-862 to V8.2.1, CWE-209 to V16.5.1. | Fails the requirement. |
+| advisory | Links of CWEs with more than 3 linked requirements (for example CWE-287, CWE-20, CWE-613), and links to documentation or inventory requirements. | The requirement cannot pass; it becomes `not_tested` with reason `requires_review`. |
+| excluded | Links that point at a different weakness: CWE-79 to V3.2.3 (DOM clobbering), CWE-116 to V3.4.4 and V3.4.5 (headers), CWE-285 to V16.3.2 (logging), CWE-798 to V6.3.2 and V7.2.2, and every CWE-200 link. | None. |
+
+The validator still sees every official link as mapping reference, and a finding that names
+an ASVS id explicitly is never affected by the policy.
+
+### Applicability conflicts
+
+In a section that the applicability stage judged not applicable with verified `search`
+evidence:
+
+- a `confirmed` finding mapped to a requirement (by ASVS id or CWE link), or an unresolved
+  finding that names the requirement's ASVS id, makes the requirement `not_tested` with reason
+  `requires_review`. Its `needsHuman` flag is set with the source `applicability_conflict`;
+- unresolved findings that reach a requirement **only through their CWE** do not override the
+  section decision. The requirement stays `not_applicable`, the findings are listed in its
+  `mappingConflicts`, and its `needsHuman` flag is set with the source `mapping_conflict`.
+
+Each mapping conflict records the finding, its verdict, its CWE and whether it was mapped by
+`explicit` ASVS id or by `cwe`. The report lists them under **Mapping conflicts for review**.
 
 The stored status is decided in this order; the first rule that applies wins:
 
-1. **`fail`** - a `confirmed` finding maps to the requirement, or the model said `fail` and at
-   least one of its evidence items is verified.
-2. **`not_tested`, reason `evidence_unverifiable`** - the engine could not read the code.
-3. **`not_applicable`** - the applicability stage judged the section not applicable with at
+1. **`not_tested`, reason `requires_review`** - an applicability conflict (see above).
+2. **`fail`** - a `confirmed` finding with verified evidence maps to the requirement, or the
+   model said `fail` and at least one of its evidence items is verified.
+3. **`not_tested`, reason `evidence_unverifiable`** - the engine could not read the code.
+4. **`not_tested`, reason `requires_review`** - a `confirmed` finding relates to the
+   requirement only through an advisory CWE link.
+5. **`not_applicable`** - the applicability stage judged the section not applicable with at
    least one verified `search` item, or the model said `not_applicable` with a rationale and
    verified evidence. A requirement that an unresolved finding maps to is never
-   `not_applicable`; it falls through to `not_tested`. Findings mapped only by CWE in a
-   not-applicable section are recorded as mapping conflicts instead (see above).
-4. **`not_tested`, reason `not_assessed`** - the section was not assessed (job limit,
+   `not_applicable` by the model's word; it falls through to `not_tested`. Findings mapped only
+   by CWE in a not-applicable section are recorded as mapping conflicts instead (see above).
+6. **`not_tested`, reason `not_assessed`** - the section was not assessed (job limit,
    requirements stage disabled, or its job failed).
-5. **`pass`** - the model said `pass`, its verification method is `static` or `tool`, at least
+7. **`pass`** - the model said `pass`, its verification method is `static` or `tool`, at least
    one evidence item is verified, and no unresolved finding maps to the requirement.
-6. **`not_tested`** with the most specific reason:
+8. **`not_tested`** with the most specific reason:
    - `needs_runtime` - the method is `runtime`, or an open finding needs runtime verification;
    - `needs_human` - the method is `human`, or an open finding needs a person, or the
      requirement is about documentation, policy, inventory, review or process and nothing
@@ -407,6 +436,12 @@ A model's statement on its own never produces `pass` or `not_applicable`. Every 
 also carries `needsRuntime` and `needsHuman` flags, the sources of the `needsHuman` flag,
 the model's own status, the mapped finding ids, any `mappingConflicts`, the verified evidence
 and `decidedBy` (`deterministic`, `model` or `model+verified-evidence`).
+
+Every decided requirement records its `verificationMethod` (`static`, `runtime`, `human` or
+`tool`) and `verificationMethodSource`: `model` when the requirements stage gave it, `engine`
+when the engine derived it (`static` or `tool` for a fail from findings and for a
+not-applicable section, `human` for `requires_review`, `needs_human` and documentation
+requirements). Requirements that were not assessed and need no person have no method.
 
 ## Surface coverage
 
@@ -435,12 +470,15 @@ hold:
 - every applicable requirement at the selected level is `pass` or `fail`, and none is
   `not_tested`;
 - every `pass` and `fail` decision has verified evidence;
+- no `pass` or `not_applicable` decision rests on static analysis alone (method `static`,
+  `tool` or none) for a requirement that needs runtime or human verification;
 - at least one requirement is applicable.
 
 Otherwise it states: "Comprehensive assurance is NOT established for OWASP ASVS 5.0.0 level
 N on revision R." and lists every reason, such as the number of `not_tested` requirements
-per reason. Even when established, the statement is limited to static analysis of that
-revision.
+per reason, the number of static-only decisions, and the number of requirements that require
+review (`assurance.requires_review`, also in `requirement_counts.requires_review`). Even when
+established, the statement is limited to static analysis of that revision.
 
 Full coverage is not conformance. An **outcome** line follows the statement in every report:
 
