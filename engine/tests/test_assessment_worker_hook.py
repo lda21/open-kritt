@@ -255,3 +255,41 @@ def test_assessment_errors_never_stop_scan_work(tmp_path, monkeypatch, caplog):
     assert hook._in_use == 0
     assert sum("security assessment scheduling failed" in record.message for record in caplog.records) == 2
     assert hook.iteration(0) is True
+
+
+class PromotingStore(FakeStore):
+    def __init__(self, *, error=None):
+        super().__init__(ids=())
+        self.promotions = 0
+        self.error = error
+
+    def promote_waiting_assessments(self, conn):
+        self.promotions += 1
+        if self.error:
+            raise self.error
+        return [{"id": 3, "status": "pending"}]
+
+
+def test_waiting_assessments_are_promoted_at_most_every_few_seconds(tmp_path, monkeypatch):
+    store = PromotingStore()
+    hook = scheduler(FakeWorker(tmp_path), store=store)
+    clock = iter([100.0, 101.0, 100.0 + worker_hook.PROMOTION_INTERVAL_SECONDS + 1])
+    monkeypatch.setattr(worker_hook.time, "perf_counter", lambda: next(clock))
+    assert hook.promote_waiting() == 1
+    assert hook.promote_waiting() == 0
+    assert hook.promote_waiting() == 1
+    assert store.promotions == 2
+
+
+def test_promotion_errors_never_stop_work(tmp_path):
+    worker = FakeWorker(tmp_path, scan_work=[True])
+    hook = scheduler(worker, store=PromotingStore(error=RuntimeError("db down")))
+    assert hook.promote_waiting() == 0
+    assert hook.iteration(0) is True
+
+
+def test_capacity_zero_skips_promotion(tmp_path, monkeypatch):
+    monkeypatch.setenv(ASSESSMENT_WORKERS_SETTING, "0")
+    store = PromotingStore()
+    assert scheduler(FakeWorker(tmp_path), store=store).run_once(0) is False
+    assert store.promotions == 0

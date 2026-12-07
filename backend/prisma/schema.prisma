@@ -401,6 +401,9 @@ model JobAuditEvent {
 /// Security assessment over one or more completed scans of the same revision
 /// (database/init/036_security_assessments.sql). The engine advances `stage`;
 /// the backend creates rows, accepts tool runs and changes `status`.
+/// `status` also takes `waiting_for_scans` and `needs_decision` (043) for
+/// assessments launched together with their member scans; the engine promotes
+/// `waiting_for_scans` to `pending` when every member scan has completed.
 model SecurityAssessment {
   id             BigInt    @id @default(autoincrement())
   name           String

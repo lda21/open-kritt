@@ -280,6 +280,50 @@ def scan_completeness(
     }
 
 
+def launch_exclusions(configuration: Any) -> list[dict[str, Any]]:
+    """Member scans the operator chose to proceed without (``configuration.launch.excluded``). Pure."""
+
+    launch = configuration.get("launch") if isinstance(configuration, dict) else None
+    entries = launch.get("excluded") if isinstance(launch, dict) else None
+    return [entry for entry in entries if isinstance(entry, dict)] if isinstance(entries, list) else []
+
+
+def excluded_scan_completeness(entry: dict[str, Any]) -> dict[str, Any] | None:
+    """A completeness row for a workflow the assessment proceeded without: nothing of it was analysed. Pure."""
+
+    try:
+        scan_id = int(entry.get("scan_id"))
+    except (TypeError, ValueError):
+        return None
+    workflow = _text(entry.get("workflow"), 200) or None
+    scan_status = _text(entry.get("scan_status"), 40) or "unknown"
+    label = workflow or f"scan #{scan_id}"
+    reason = f"the operator proceeded without this scan (scan status {scan_status}); {label} was not analysed"
+    return {
+        "scan_id": scan_id,
+        "workflow": workflow,
+        "scan_status": scan_status,
+        "status": "incomplete",
+        "reported": False,
+        "reported_source": None,
+        "analysis_complete": False,
+        "signals": [reason],
+        "unit_count": 1,
+        "units": [
+            {
+                "unit_id": f"workflow:{label}",
+                "scope": f"entire workflow {label}",
+                "workflow": workflow,
+                "status": "not_started",
+                "reason": reason,
+                "attempts": 0,
+                "source": "assessment_launch",
+            }
+        ],
+        "units_truncated": False,
+    }
+
+
 def assessment_completeness(scans: list[dict[str, Any]]) -> dict[str, Any]:
     """The value persisted in the collect job output (``completeness``)."""
 

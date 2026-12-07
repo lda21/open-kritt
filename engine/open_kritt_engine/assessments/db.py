@@ -115,6 +115,54 @@ class PostgresAssessmentStore:
         ).fetchall()
         return [int(row["id"]) for row in rows]
 
+    def promote_waiting_assessments(self, conn) -> list[dict[str, Any]]:
+        """Hand assessments launched with their scans over to processing (043 ``waiting_for_scans``).
+
+        ``pending`` once every member scan is completed (a scan that finished with
+        incomplete units is ``completed`` too); ``needs_decision`` when a member scan
+        failed, was stopped or no longer exists. Rows waiting on queued, running or
+        paused scans are left alone. Only rows still ``waiting_for_scans`` are
+        updated, so a concurrent operator action on the row always wins.
+        """
+
+        return conn.execute(
+            """
+            WITH members AS (
+                SELECT a.id,
+                       cardinality(a.scan_ids) AS wanted,
+                       count(s.id) AS found,
+                       count(s.id) FILTER (WHERE s.status = 'completed') AS done,
+                       coalesce(
+                           array_agg(s.id ORDER BY s.id) FILTER (WHERE s.status IN ('failed', 'stopped')),
+                           ARRAY[]::bigint[]
+                       ) AS broken
+                FROM public.security_assessments a
+                LEFT JOIN public.scans s ON s.id = ANY (a.scan_ids)
+                WHERE a.status = 'waiting_for_scans'
+                GROUP BY a.id
+            ), decided AS (
+                SELECT id,
+                       wanted > 0 AND done = wanted AS ready,
+                       CASE
+                           WHEN found < wanted THEN
+                               'A member scan no longer exists. Proceed without it or cancel the assessment.'
+                           ELSE
+                               'Member scan(s) #' || array_to_string(broken, ', #') ||
+                               ' failed or were stopped. Retry them or proceed without them.'
+                       END AS message
+                FROM members
+                WHERE (wanted > 0 AND done = wanted) OR found < wanted OR cardinality(broken) > 0
+            )
+            UPDATE public.security_assessments a
+            SET status = CASE WHEN d.ready THEN 'pending' ELSE 'needs_decision' END,
+                error = CASE WHEN d.ready THEN NULL ELSE d.message END,
+                updated_at = now()
+            FROM decided d
+            WHERE a.id = d.id AND a.status = 'waiting_for_scans'
+            RETURNING a.id, a.status
+            """
+        ).fetchall()
+
     def load_assessment(self, conn, assessment_id: int) -> dict[str, Any] | None:
         return conn.execute(
             f"SELECT {ASSESSMENT_COLUMNS} FROM public.security_assessments WHERE id = %s", (assessment_id,)

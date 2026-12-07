@@ -250,3 +250,25 @@ def test_member_analysis_gaps_list_steps_that_never_completed(conn, store):
     assert gaps[0]["error"].startswith("step failed after 2 attempts")
     assert gaps[0]["step_name"] == "Analyse unit" and gaps[0]["input_answer"] is None
     assert store.load_workflow_names(conn, [-1]) == {}
+
+
+def test_waiting_assessments_are_promoted_only_when_their_scans_finish(conn, store):
+    def scan(status):
+        scan_id = create_scan(conn, "a" * 40)
+        conn.execute("UPDATE public.scans SET status = %s WHERE id = %s", (status, scan_id))
+        return scan_id
+
+    done, running, failed = scan("completed"), scan("running"), scan("failed")
+    ready = create_assessment(conn, scan_ids=[done], status="waiting_for_scans")
+    waiting = create_assessment(conn, scan_ids=[done, running], status="waiting_for_scans")
+    broken = create_assessment(conn, scan_ids=[done, failed], status="waiting_for_scans")
+    gone = create_assessment(conn, scan_ids=[done, 987654321], status="waiting_for_scans")
+    untouched = create_assessment(conn, scan_ids=[failed], status="stopped")
+    promoted = {row["id"]: row["status"] for row in store.promote_waiting_assessments(conn)}
+    assert promoted == {ready: "pending", broken: "needs_decision", gone: "needs_decision"}
+    assert store.load_assessment(conn, waiting)["status"] == "waiting_for_scans"
+    assert store.load_assessment(conn, untouched)["status"] == "stopped"
+    assert f"#{failed}" in store.load_assessment(conn, broken)["error"]
+    assert ready in store.next_assessment_ids(conn, exclude=set(), limit=1000)
+    assert waiting not in store.next_assessment_ids(conn, exclude=set(), limit=1000)
+    assert store.promote_waiting_assessments(conn) == []
