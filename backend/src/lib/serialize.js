@@ -7,7 +7,7 @@ import {
   GENERATION_REQUEST_MAX_LENGTH,
 } from './constants.js';
 import { validateGeneratedPostScript, validateGeneratedWorkflow, ValidationError } from './validation.js';
-import { storedSeverityRankerMode } from './severityRankerMode.js';
+import { storedSeverityRankerMode, storedSeverityRankerScoring } from './severityRankerMode.js';
 
 // "2h ago" style relative time from a Date.
 export function timeAgo(date) {
@@ -216,6 +216,7 @@ export function serializeSeverityRanker(r, { isDefault = false } = {}) {
     description: r.description ?? '',
     content: r.content,
     mode: storedSeverityRankerMode(r.mode),
+    scoring: storedSeverityRankerScoring(r.scoring),
     isDefault,
     insertedAt: r.insertedAt,
     updatedAt: r.updatedAt,

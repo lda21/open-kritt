@@ -93,10 +93,17 @@ from .requirements import (
     sections_to_assess,
 )
 from .schemas import AssessmentOutputError
+from .severity import (
+    build_evidence_ranking_prompt,
+    check_evidence_ranking_output,
+    evidence_ranking_schema,
+    is_evidence_scoring,
+)
 from .surface import build_surface, inventory_statistics, iter_strings, mentioned_paths
 from .tool_imports import ToolImportError, load_raw_json, parse_tool_output
 from .validation import (
     MAX_COMPONENT_GROUP,
+    attacker_model_text,
     build_group_validation_prompt,
     build_validation_prompt,
     check_group_validation_output,
@@ -124,7 +131,7 @@ COMPLETED_STAGE = "completed"
 MODEL_STAGES = ("dedupe", "validation", "ranking", "applicability", "requirements")
 SERIAL_STAGES = frozenset({"ranking"})
 # Stages whose model output carries evidence the engine must verify.
-EVIDENCE_STAGES = frozenset({"validation", "applicability", "requirements"})
+EVIDENCE_STAGES = frozenset({"validation", "ranking", "applicability", "requirements"})
 STAGE_TOGGLES = {
     "dedupe": "dedupe",
     "validation": "validation",
@@ -139,6 +146,7 @@ EVIDENCE_WORKSPACE_ID_OFFSET = 1_900_000_000
 DEFAULT_JOB_LIMIT = 300
 MAX_JOB_LIMIT = 5000
 MAX_DEPLOYMENT_CONTEXT_CHARS = 20_000
+MAX_ATTACKER_MODEL_CHARS = 4_000
 # Deferrals of one job before it fails. With the quota backoff capped at 30
 # minutes this covers a weekly subscription window (about 8 days).
 MAX_RATE_LIMIT_DEFERRALS = 400
@@ -233,6 +241,7 @@ def assessment_configuration(assessment: dict[str, Any]) -> dict[str, Any]:
         "job_limit": max(0, min(MAX_JOB_LIMIT, job_limit)),
         "severity_ranker_id": ranker_id,
         "deployment_context": bounded_text(raw.get("deployment_context"), MAX_DEPLOYMENT_CONTEXT_CHARS),
+        "attacker_model": bounded_text(raw.get("attacker_model"), MAX_ATTACKER_MODEL_CHARS),
     }
 
 
@@ -1205,18 +1214,42 @@ class AssessmentProcessor:
             on_failure=on_failure,
         )
 
+    def _resolve_ranker(self, conn, assessment: dict[str, Any], config: dict[str, Any]) -> dict[str, Any] | None:
+        """The configured ranker; else the one earlier ranking batches of this assessment used; else the default.
+
+        Reusing the ranker of completed batches keeps one assessment on one ranker
+        version even when a newer default ranker is installed meanwhile.
+        """
+
+        if config["severity_ranker_id"] is not None:
+            ranker = self.store.load_severity_ranker(conn, config["severity_ranker_id"])
+            if ranker is None:
+                raise _JobFailed(f"severity ranker {config['severity_ranker_id']} no longer exists")
+            return ranker
+        for job in self.store.load_jobs(conn, int(assessment["id"]), "ranking"):
+            output = job.get("output_json") if isinstance(job.get("output_json"), dict) else {}
+            used = output.get("ranker") if isinstance(output.get("ranker"), dict) else {}
+            if job["status"] == "completed" and used.get("id") is not None:
+                ranker = self.store.load_severity_ranker(conn, int(used["id"]))
+                if ranker is None:
+                    raise _JobFailed(f"severity ranker {used['id']} used by earlier batches no longer exists")
+                return ranker
+        return self.store.load_severity_ranker(conn, None)
+
     def _ranking_spec(self, assessment, job, evidence_root) -> ModelJobSpec | None:
         assessment_id = int(assessment["id"])
         config = assessment_configuration(assessment)
         with self.store.connect() as conn:
             findings = self.store.load_findings(conn, assessment_id)
-            ranker = self.store.load_severity_ranker(conn, config["severity_ranker_id"])
-        if config["severity_ranker_id"] is not None and ranker is None:
-            raise _JobFailed(f"severity ranker {config['severity_ranker_id']} no longer exists")
+            ranker = self._resolve_ranker(conn, assessment, config)
         anchors, targets = next_ranking_batch(findings)
         if not targets:
             return None
-        ranker_info = {"id": ranker.get("id"), "name": ranker.get("name")} if ranker else None
+        ranker_info = (
+            {"id": ranker.get("id"), "name": ranker.get("name"), "scoring": ranker.get("scoring") or "definitions"}
+            if ranker
+            else None
+        )
 
         def apply(conn, output: dict[str, Any]) -> None:
             for update in output["updates"]:
@@ -1225,6 +1258,39 @@ class AssessmentProcessor:
                     fields["impact_level"] = update["impact_level"]
                     fields["severity"] = update["severity"]
                 self.store.update_finding(conn, int(update["id"]), **fields)
+
+        if is_evidence_scoring(ranker):
+            members_by_canonical: dict[int, list[dict[str, Any]]] = {}
+            for record in findings:
+                if record.get("is_canonical") is False and record.get("canonical_id") is not None:
+                    members_by_canonical.setdefault(int(record["canonical_id"]), []).append(record)
+            context_present = bool(str(config["deployment_context"] or "").strip())
+            return ModelJobSpec(
+                prompt=build_evidence_ranking_prompt(
+                    target_context=target_context(assessment),
+                    ranker_text=str((ranker or {}).get("content") or ""),
+                    anchors=anchors,
+                    targets=targets,
+                    members_by_canonical=members_by_canonical,
+                    deployment_context=config["deployment_context"],
+                    attacker_model=attacker_model_text(config["attacker_model"]),
+                ),
+                schema=evidence_ranking_schema(),
+                check=lambda payload, final: {
+                    "updates": check_evidence_ranking_output(
+                        payload,
+                        anchors=anchors,
+                        targets=targets,
+                        findings=findings,
+                        ranker=ranker,
+                        deployment_context_present=context_present,
+                        evidence_root=evidence_root,
+                        final_attempt=final,
+                    ),
+                    "ranker": ranker_info,
+                },
+                apply=apply,
+            )
 
         return ModelJobSpec(
             prompt=build_ranking_prompt(

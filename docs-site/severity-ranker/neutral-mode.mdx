@@ -104,4 +104,60 @@ ranking step is retried.
   its mode.
 </Note>
 
+## Evidence-based scoring (version 2)
+
+Rankers also have a **scoring** setting that security assessments read (scans ignore it):
+
+| Scoring | What decides the level |
+| ------- | ---------------------- |
+| `definitions` (default) | The model picks a level using the ranker text as level definitions. Every ranker created before scoring existed keeps this, so earlier assessments stay reproducible. |
+| `cvss4_evidence` | The model supplies evidence; the engine computes the level. |
+
+The bundled **Neutral application security severity v2 (evidence-based CVSS 4.0)** ranker
+uses `cvss4_evidence`. It is installed next to version 1 when the backend starts (by name, so
+an existing database gets it on its next start); version 1 and any edited copy are left
+unchanged. An assessment without a configured ranker uses version 2 when it is installed.
+Once an assessment has ranked one batch it keeps that ranker for every later batch.
+
+With `cvss4_evidence`, every finding gets four separate results:
+
+1. **Technical severity.** For a vulnerability with enough evidence to describe an attack,
+   the model returns the eleven CVSS 4.0 base metrics (AV, AC, AT, PR, UI, VC, VI, VA, SC, SI,
+   SA), each with a one-line justification tied to evidence. The engine computes the CVSS-B
+   score exactly as the FIRST specification defines it (MacroVector lookup and interpolation;
+   threat and environmental metrics not defined) and its band: Critical 9.0-10.0, High
+   7.0-8.9, Medium 4.0-6.9, Low 0.1-3.9, None 0.0 (reported as Informational). Where CVSS
+   does not apply (a missing control, an insecure configuration without a direct exploit,
+   a vulnerable component not shown reachable, insufficient evidence) the model returns a
+   rubric level and says why CVSS is not applicable.
+2. **Exploitability:** attacker position, privileges, user interaction, preconditions and
+   maturity.
+3. **Confidence:** the model's assessment of the evidence, capped by the validation outcome
+   (confirmed: high; needs runtime or human: medium; otherwise low).
+4. **Business risk:** only from the assessment's deployment context; `unknown` when none was
+   supplied. It never changes technical severity.
+
+Deterministic guards, against inflation and unjustified reduction alike:
+
+- A level different from the computed band needs a reason category
+  (`compensating_control`, `attack_requirements_not_captured`, `impact_not_captured`), a
+  reason and evidence the engine verifies; otherwise the computed band stands.
+- A missing control or insecure configuration rated by the rubric stays at Medium or below
+  unless it chains to an evidenced attack, and never exceeds the attack it enables. It is
+  scored with CVSS only when the attack it enables is evidenced.
+- A chain (for example a forged request to an endpoint that executes commands) is rated by
+  the chain's impact only when the finding and every linked finding are confirmed with
+  verified evidence.
+- A confirmed, reachable vulnerability must be scored with CVSS unless evidence is
+  insufficient.
+- A cluster is rated by its most severe member: when a member states code execution or full
+  data access that the vector does not reflect, the answer is retried and then flagged for
+  review.
+- The final order sorts by level first and keeps the model's placement within a level.
+
+Problems are returned to the model as retry feedback; after the last attempt the guard
+decides and records why in `guard_notes` and `review`. The stored severity also records the
+ranker id, name and a SHA-256 of its text, so a later edit of the ranker cannot rewrite how a
+past result was produced.
+
 Next: [how to create a ranker](/severity-ranker/how-to-create).

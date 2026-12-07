@@ -38,7 +38,11 @@ import {
   multiOutputDepthKey,
   isMultiOutputDepthKey,
 } from './constants.js';
-import { DEFAULT_SEVERITY_RANKER_MODE, parseSeverityRankerMode } from './severityRankerMode.js';
+import {
+  DEFAULT_SEVERITY_RANKER_MODE,
+  parseSeverityRankerMode,
+  parseSeverityRankerScoring,
+} from './severityRankerMode.js';
 
 class ValidationError extends Error {
   constructor(errors) {
@@ -821,6 +825,8 @@ export function validateSeverityRanker(body) {
   // Optional: omitted on create means the bug_bounty default; omitted on
   // update keeps the stored mode, so older clients never reset it.
   const mode = parseSeverityRankerMode(body?.mode, 'mode', push);
+  // Optional like mode: omitted on update keeps the stored scoring.
+  const scoring = parseSeverityRankerScoring(body?.scoring, 'scoring', push);
 
   if (errors.length) throw new ValidationError(errors);
 
@@ -829,6 +835,7 @@ export function validateSeverityRanker(body) {
     description: typeof body?.description === 'string' ? body.description.trim() || null : null,
     content,
     ...(mode ? { mode } : {}),
+    ...(scoring ? { scoring } : {}),
   };
 }
 

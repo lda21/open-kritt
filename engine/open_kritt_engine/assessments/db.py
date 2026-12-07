@@ -173,17 +173,25 @@ class PostgresAssessmentStore:
         )
 
     def load_severity_ranker(self, conn, ranker_id: int | None) -> dict[str, Any] | None:
+        # ``scoring`` (037) and ``mode`` (035) are read through to_jsonb so older bases still load.
         if ranker_id is not None:
             return conn.execute(
-                "SELECT id, name, content FROM public.severity_rankers WHERE id = %s", (ranker_id,)
+                """
+                SELECT r.id, r.name, r.content, to_jsonb(r) ->> 'scoring' AS scoring
+                FROM public.severity_rankers r WHERE r.id = %s
+                """,
+                (ranker_id,),
             ).fetchone()
-        # Default: the seeded neutral ranker when present (the mode column may not exist on older bases).
+        # Default: the seeded evidence-based (CVSS 4.0) neutral ranker when installed, else the first
+        # neutral ranker. An assessment that already ranked a batch keeps its ranker (see the processor).
         return conn.execute(
             """
-            SELECT r.id, r.name, r.content
+            SELECT r.id, r.name, r.content, to_jsonb(r) ->> 'scoring' AS scoring
             FROM public.severity_rankers r
             WHERE to_jsonb(r) ->> 'mode' = 'neutral' OR r.name ILIKE '%%neutral%%'
-            ORDER BY (to_jsonb(r) ->> 'mode' = 'neutral') DESC NULLS LAST, r.id ASC
+            ORDER BY (to_jsonb(r) ->> 'scoring' = 'cvss4_evidence') DESC NULLS LAST,
+                     (to_jsonb(r) ->> 'mode' = 'neutral') DESC NULLS LAST,
+                     r.id ASC
             LIMIT 1
             """
         ).fetchone()

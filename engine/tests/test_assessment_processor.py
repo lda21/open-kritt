@@ -849,3 +849,72 @@ def test_secret_like_prompt_content_is_not_logged_in_errors(repo, tmp_path):
     assert job["status"] == "failed"
     assert leaked not in (job["error"] or "")
     assert re.search(r"attempt 1", job["error"])
+
+
+def evidence_ranking_responder(prompt, schema, call_index):
+    targets = json_line_after(prompt, "Target findings JSON:")
+    values = dict(part.split(":") for part in "AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:N/SC:N/SI:N/SA:N".split("/"))
+    return {
+        "_kritt_extractor_helper": True,
+        "rankings": [
+            {
+                "id": item["id"],
+                "rank": index,
+                "finding_class": "vulnerability",
+                "rated_member_id": item["id"],
+                "rated_scenario": "single",
+                "chain_finding_ids": [],
+                "basis": "cvss",
+                "cvss_metrics": [
+                    {"metric": key, "value": value, "justification": "from the verified query location"}
+                    for key, value in values.items()
+                ],
+                "cvss_not_applicable": {"category": "", "reason": ""},
+                "rubric_level": "",
+                "rubric_justification": "",
+                "proposed_level": "critical",
+                "level_change": {"category": "none", "reason": "", "evidence": []},
+                "exploitability": {
+                    "attacker_position": "remote_unauthenticated",
+                    "privileges_required": "none",
+                    "user_interaction": "none",
+                    "preconditions": [],
+                    "maturity": "likely",
+                },
+                "confidence": {"level": "high", "basis": "confirmed"},
+                "business_risk": {"level": "high", "basis": "invented"},
+                "root_bug": "string-built query",
+                "summary": "SQL injection",
+                "reasoning": "reachable injection",
+            }
+            for index, item in enumerate(targets, start=1)
+        ],
+    }
+
+
+def test_evidence_scoring_ranker_computes_cvss_and_is_kept_for_the_assessment(repo, tmp_path):
+    store = make_store()
+    store.rankers.append(
+        {"id": 6, "name": "Neutral application security severity v2", "content": "rubric", "scoring": "cvss4_evidence"}
+    )
+    processor, _ = make_processor(store, repo, tmp_path)
+    harness = default_harness()
+    harness.responders["ranking"] = evidence_ranking_responder
+
+    run_until_idle(processor, store, harness)
+
+    assert store.assessments[1]["status"] == "completed", store.assessments[1]["error"]
+    canonical = next(row for row in store.findings if row["is_canonical"])
+    severity = canonical["severity"]
+    assert severity["ranker_id"] == 6 and severity["ranker_scoring"] == "cvss4_evidence"
+    assert severity["technical_severity"]["cvss"]["score"] == 9.3
+    assert canonical["impact_level"] == "critical"
+    # No deployment context: business risk is unknown, never the model's invention.
+    assert severity["business_risk"]["level"] == "unknown"
+    ranking_calls = [call for call in harness.calls if call["stage"] == "ranking"]
+    assert "No attacker model was configured" in ranking_calls[0]["prompt"]
+    # A later batch reuses the ranker of completed batches even if another default appears.
+    store.rankers.append({"id": 1, "name": "neutral old", "content": "x", "scoring": "definitions"})
+    with store.connect() as conn:
+        ranker = processor._resolve_ranker(conn, store.assessments[1], assessment_configuration(store.assessments[1]))
+    assert ranker["id"] == 6

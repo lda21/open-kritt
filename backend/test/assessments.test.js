@@ -183,6 +183,7 @@ test('create validation normalizes a minimal request and applies defaults', () =
     job_limit: DEFAULT_ASSESSMENT_JOB_LIMIT,
     severity_ranker_id: null,
     deployment_context: '',
+    attacker_model: '',
   });
 });
 
@@ -195,6 +196,7 @@ test('create validation accepts snake_case keys and every optional field', () =>
     job_limit: 10,
     stages: { dedupe: false, ranking: false },
     deployment_context: 'Internal\u0000 network only. ',
+    attacker_model: ' Anonymous internet users\u0000 and self-registered accounts ',
     auto_start: false,
     model: 'example/model',
     model_provider: 'openrouter',
@@ -209,6 +211,7 @@ test('create validation accepts snake_case keys and every optional field', () =>
     job_limit: 10,
     severity_ranker_id: '9',
     deployment_context: 'Internal network only.',
+    attacker_model: 'Anonymous internet users and self-registered accounts',
   });
   assert.equal(input.selection.thinkingEffort, 'high');
 });
@@ -682,6 +685,7 @@ test('serializers return string ids, camelCase fields and safe defaults', () => 
     jobLimit: 50,
     severityRankerId: '3',
     deploymentContext: 'ctx',
+    attackerModel: '',
   });
   assert.deepEqual(assessment.counts, { findings: {} });
   assert.equal(serializeAssessment({ id: 1n, report: {} }).hasReport, true);
@@ -690,6 +694,7 @@ test('serializers return string ids, camelCase fields and safe defaults', () => 
     jobLimit: DEFAULT_ASSESSMENT_JOB_LIMIT,
     severityRankerId: null,
     deploymentContext: '',
+    attackerModel: '',
   });
 
   const run = serializeToolRun({ id: 2n, assessmentId: 4n, toolName: 'npm', rawSha256: 'f'.repeat(64), raw: { x: 1 } });

@@ -78,6 +78,9 @@ model SeverityRanker {
   content     String
   // Ranking frame: bug_bounty (triager prompt with rewards) | neutral (assessor prompt).
   mode        String   @default("bug_bounty")
+  // Assessment severity scoring: definitions (level definitions only) | cvss4_evidence
+  // (engine-computed CVSS 4.0 base score or explicit rubric; 037_severity_ranker_scoring.sql).
+  scoring     String   @default("definitions")
   insertedAt  DateTime @default(now()) @map("inserted_at") @db.Timestamptz(6)
   updatedAt   DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
