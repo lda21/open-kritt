@@ -202,6 +202,12 @@ export const DATA_HANDLING_RULE =
 export const TECHNOLOGY_NEUTRAL_RULE =
   'Identify the languages, frameworks, libraries and deployment tooling actually used before you search. Do not assume a particular technology; any technology named in this prompt is only an example.';
 
+export const REPOSITORY_STRUCTURE_RULE =
+  "First identify how the repository is organized: each separately built or deployed application, service, worker, front end and infrastructure definition, and the shared libraries or projects they use. In every unit's scope, name the application or project it belongs to and the paths it covers. Analyze a shared library in the context of the applications that consume it: follow the entry points and configuration of those applications into the library, and record which consumers reach the unit. When a shared component is reached by several applications under different protections, create one unit per consumer context instead of one context-free unit.";
+
+export const SURFACE_LAYERS_RULE =
+  'Consider every layer relevant to this review, in whatever form the technology uses: server endpoints declared through controllers, annotations, attributes, route tables or functional or minimal route registrations; request pipelines such as middleware, filters, interceptors, guards, authorization attributes and named policies, including global defaults and per-endpoint overrides; data access through an ORM, a query builder, stored procedures or raw and string-built queries; client-side code of single-page front ends that renders, navigates to, sends or stores data, including unsafe HTML insertion, client-side redirects, cross-window messaging, browser storage of credentials and build-time environment values bundled into client code; and configuration and infrastructure files such as per-environment settings, container, pipeline and infrastructure-as-code definitions. Examples from different ecosystems, not a checklist: controllers or minimal APIs in ASP.NET Core, Spring controllers, Express or FastAPI routers, Django or Rails views; Entity Framework, Hibernate, SQLAlchemy or Prisma; React, Angular or Vue front ends.';
+
 export const SCAN_CONTEXT_BLOCK = [
   'Repository: {{repo_full}} at commit {{commit_sha}}',
   'Repository scope: {{repo_scope}}',
@@ -257,6 +263,8 @@ export function inventoryPrompt(definition) {
       bullets([
         'Enumerate from the repository itself: open the files and cite the registration or definition location of every unit. Do not rely on memory of typical projects, on naming conventions alone, or on documentation the code does not confirm.',
         TECHNOLOGY_NEUTRAL_RULE,
+        REPOSITORY_STRUCTURE_RULE,
+        SURFACE_LAYERS_RULE,
         'Each unit owns its slice exclusively and completely. Nothing may be deferred to another unit, so write the scope field so that a reviewer given only this unit can analyze everything it owns. When something relevant fits no unit, create a unit for it instead of leaving it unowned. Do not merge units that differ in location, owner or security behaviour.',
         definition.scopeRule ?? DEFAULT_SCOPE_RULE,
         'Do not report vulnerabilities at this stage.',
@@ -289,6 +297,7 @@ export function completenessPrompt(definition) {
         `Add every unit your searches reveal that the inventory missed, with \`${UNIT_PREFIX}${ORIGIN_FIELD.name}\` set to \`${COMPLETENESS_ORIGIN}\` and \`${COMPLETENESS_EVIDENCE_KEY}\` naming the search or file that revealed it (pattern, scope and the matching \`path:line\`).`,
         'Merge exact duplicates (the same unit listed twice) into one record. Never drop a valid unit: not because it looks low risk, resembles another unit, seems out of scope or seems covered elsewhere. Remove a unit only when re-reading its cited locations proves it does not exist.',
         'Keep scopes exclusive and complete: every unit keeps ownership of its slice, and nothing relevant to this review may be left without an owning unit.',
+        `Check the coverage of every application, project and layer: ${REPOSITORY_STRUCTURE_RULE} ${SURFACE_LAYERS_RULE}`,
         DATA_HANDLING_RULE,
       ]),
     ].join('\n'),
@@ -328,7 +337,7 @@ export function analysisPrompt(definition) {
     `You are reviewing one analysis unit of {{repo_full}} at commit {{commit_sha}} in a security review focused on ${definition.focus}.`,
     SCAN_CONTEXT_BLOCK,
     unitReferenceBlock(definition),
-    `Ownership: this unit owns everything in its scope, and you must analyze all of it here. Do not defer a weakness to another unit, flow, workflow or later review, and do not assume that another component, layer or deployment setting compensates unless you cite the code or configuration that does. Verify the unit's locations yourself before relying on them; if the inventory record is inaccurate, analyze what the repository actually contains for this scope. ${TECHNOLOGY_NEUTRAL_RULE} ${DATA_HANDLING_RULE}`,
+    `Ownership: this unit owns everything in its scope, and you must analyze all of it here. Do not defer a weakness to another unit, flow, workflow or later review, and do not assume that another component, layer or deployment setting compensates unless you cite the code or configuration that does. Verify the unit's locations yourself before relying on them; if the inventory record is inaccurate, analyze what the repository actually contains for this scope. When the unit is, or calls into, a library shared by several applications, analyze it as reached from the consuming applications named in its scope, and state in each finding which application or entry point is affected. ${TECHNOLOGY_NEUTRAL_RULE} ${DATA_HANDLING_RULE}`,
     checklistBlock(definition),
     FINDING_CLASSES_BLOCK,
     MISSING_CONTROLS_BLOCK,

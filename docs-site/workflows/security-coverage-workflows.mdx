@@ -57,6 +57,23 @@ Every security coverage workflow has the same three depths:
   </Step>
 </Steps>
 
+The inventory and completeness prompts share two technology-neutral rules:
+
+- **Repository structure.** The agent first identifies each separately built or deployed
+  application, service, front end and infrastructure definition and the shared libraries
+  they use. Every unit's scope names its application or project and paths. A shared library
+  is analysed as reached from the applications that consume it, with one unit per consumer
+  context when the protections differ.
+- **Layers.** Endpoints in any declaration style (controllers, annotations, attributes, route
+  tables, minimal or functional registrations), request pipelines (middleware, filters,
+  guards, authorization attributes and policies), data access (ORM, query builders, stored
+  procedures, raw queries), client-side code of single-page front ends, and configuration and
+  infrastructure files. Framework names appear only as examples drawn from several
+  ecosystems.
+
+The analysis prompt adds that a unit in a shared library is analysed from its consumers'
+entry points and that each finding names the affected application or entry point.
+
 Output keys must be unique across a workflow, so the inventory and the verified list use
 different prefixes for the same fields:
 
@@ -269,3 +286,6 @@ the content of the original built-in workflows so the generator can never change
 The backend installs missing built-in workflows by name when it starts. A deployment that
 already has the original built-in workflows receives the nine security coverage workflows on
 its next start; workflows that are already installed are left untouched.
+When a release changes the prompt text of the security coverage seeds, an existing
+deployment keeps its installed copies: delete those workflows (or import the new seed
+definitions) to pick up the change.
