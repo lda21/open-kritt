@@ -127,7 +127,7 @@ test('post-script serialization exposes creation timestamps for frontend orderin
 
 test('the neutral triage post-script is valid, guarded and free of bounty or web assumptions', () => {
   const sql = fs.readFileSync(
-    new URL('../../database/init/039_seed_neutral_triage_post_script.sql', import.meta.url),
+    new URL('../../database/init/041_seed_neutral_triage_post_script.sql', import.meta.url),
     'utf8'
   );
   const scripts = parseSeedScripts(sql);
