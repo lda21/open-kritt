@@ -479,3 +479,53 @@ def test_real_checkov_report_with_two_frameworks():
     assert {f["file_path"] for f in result.findings} <= {"infra/main.tf", "src/Api/Dockerfile"}
     assert all(f["original"]["rule_id"].startswith("CKV") for f in result.findings)
     assert "/work" not in everything(result)
+
+
+# ---------------------------------------------------------------------------
+# Roslyn: only security-relevant diagnostics are imported, the rest are counted
+# ---------------------------------------------------------------------------
+
+
+def roslyn_with_noise():
+    raw = fixture("roslyn.sarif")
+    run = raw["runs"][0]
+
+    def result(rule_id, uri="file:///work/monorepo/src/Api/A.cs"):
+        return {
+            "ruleId": rule_id,
+            "level": "warning",
+            "message": {"text": f"{rule_id} message"},
+            "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}, "region": {"startLine": 3}}}],
+        }
+
+    run["results"] += [result("CS8618"), result("CS8618"), result("IDE0051"), result("CA1822"), result("CA5350")]
+    run["tool"]["driver"]["rules"].append(
+        {"id": "XYZ1", "properties": {"category": "Security"}, "shortDescription": {"text": "custom"}}
+    )
+    run["results"].append(result("XYZ1"))
+    return raw
+
+
+def test_roslyn_compiler_log_imports_only_security_rules_and_counts_the_rest():
+    result = parse("sarif", roslyn_with_noise(), category="sast", target=ROOT)
+    assert set(by_rule(result)) == {"SCS0002", "CA3075", "CA5350", "XYZ1"}
+    assert result.summary["skipped"]["non_security"] == 4
+    assert result.summary["non_security_rules"] == {"CS8618": 2, "CA1822": 1, "IDE0051": 1}
+
+
+def test_roslyn_filter_is_configurable_and_can_be_switched_off(monkeypatch):
+    raw = roslyn_with_noise()
+    monkeypatch.setenv("OPENKRITT_SARIF_SECURITY_RULES", "CS86, IDE")
+    narrow = parse("sarif", raw, category="sast", target=ROOT)
+    # CWE-tagged SCS0002 and Security-category CA3075/XYZ1 are still security; the prefixes add CS86xx and IDE.
+    assert {"CS8618", "IDE0051"} <= set(by_rule(narrow))
+    assert "CA5350" not in by_rule(narrow) and narrow.summary["non_security_rules"] == {"CA1822": 1, "CA5350": 1}
+    monkeypatch.setenv("OPENKRITT_SARIF_COMPILER_FILTER", "off")
+    everything_imported = parse("sarif", raw, category="sast", target=ROOT)
+    assert "non_security" not in everything_imported.summary["skipped"]
+    assert len(everything_imported.findings) == 8  # 2 original + 6 added (SCS0005 is suppressed)
+
+
+def test_other_sarif_producers_are_not_filtered():
+    raw = fixture("semgrep.sarif")
+    assert "non_security" not in parse("sarif", raw, category="sast").summary["skipped"]
