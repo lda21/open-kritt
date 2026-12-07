@@ -13,15 +13,18 @@ import {
   memberScanBody,
   memberView,
   planLaunchAction,
+  relaunchAccessProgram,
+  relaunchBody,
   storedLaunch,
   validateLaunchAction,
   validateLaunchRequest,
 } from '../lib/assessmentLaunch.js';
+import { modelCatalogEntry } from '../lib/modelCatalog.js';
 import { logger } from '../lib/logger.js';
 import { assembleScans } from '../lib/repo.js';
 import { RepositoryRefError, resolveRepositoryRef } from '../lib/repositoryRefs.js';
 import { insertScan, patchScanIfPresent, prepareScanCreate } from './scans.js';
-import { assertCodexAccessProgramAvailable } from '../lib/codexAccessProgram.js';
+import { assertCodexAccessProgramAvailable, storedCodexAccessProgram } from '../lib/codexAccessProgram.js';
 import { assertModelSelectionAvailable } from '../lib/modelSelection.js';
 import { parseJobAuditQuery, serializeJobAuditEvent } from '../lib/jobAudit.js';
 import { ValidationError } from '../lib/validation.js';
@@ -395,6 +398,63 @@ export async function insertLaunch(
   });
 }
 
+/** Access programs the current Codex catalog lists for a Codex model ([] for other providers). */
+async function offeredAccessPrograms(db, { model, modelProvider, harness }) {
+  if (modelProvider !== 'codex' || !['codex', 'codex-cli', null, undefined].includes(harness)) return [];
+  const catalog = modelCatalogEntry('codex', await db.modelCatalog.findUnique({ where: { provider: 'codex' } }));
+  if (catalog.status !== 'ready') return [];
+  return catalog.models.find((candidate) => candidate.id === model)?.accessPrograms ?? [];
+}
+
+/**
+ * Prepare a relaunch of assessment `id`: rebuild its launch request from the stored
+ * launch record and one member scan, then run it through prepareLaunch like any launch.
+ * Returns {kind: 'not-found'} | {kind: 'conflict', error} | {kind: 'ok', prepared}.
+ */
+export async function prepareRelaunch(id, rawBody, { db = prisma, prepare = prepareLaunch } = {}) {
+  const body = rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody) ? rawBody : {};
+  const row = await db.securityAssessment.findUnique({ where: { id } });
+  if (!row) return { kind: 'not-found' };
+  const launch = storedLaunch(row.configuration);
+  if (!launch) {
+    return {
+      kind: 'conflict',
+      error:
+        'This assessment has no stored launch (it was created from existing scans), so it cannot be relaunched. ' +
+        'Use New assessment instead.',
+    };
+  }
+  const memberIds = [
+    ...(Array.isArray(launch.workflows) ? launch.workflows : []).map((item) => parsePositiveId(item?.scan_id)),
+    ...(row.scanIds || []),
+  ].filter((value) => value !== null);
+  const scan = memberIds.length
+    ? await db.scan.findFirst({
+        where: { id: { in: memberIds } },
+        orderBy: { id: 'asc' },
+        select: { severityRanker: true, severityRankerMode: true, repoScope: true, extra: true },
+      })
+    : null;
+  if (!scan) {
+    return {
+      kind: 'conflict',
+      error: 'The member scans of this assessment were deleted, so its scan settings cannot be repeated.',
+    };
+  }
+  const codexAccessProgram = relaunchAccessProgram({
+    body,
+    stored: storedCodexAccessProgram(row.configuration),
+    offered: await offeredAccessPrograms(db, row),
+  });
+  const launchBody = relaunchBody({
+    assessment: row,
+    scan,
+    name: Object.prototype.hasOwnProperty.call(body, 'name') ? body.name : undefined,
+    codexAccessProgram,
+  });
+  return { kind: 'ok', prepared: await prepare(launchBody) };
+}
+
 /** Apply a group action (pause, resume, cancel, retry a scan, proceed without a scan) in one transaction. */
 export async function applyLaunchAction(tx, id, { action, scanId }, { patchScan = patchScanIfPresent } = {}) {
   const existing = await lockAssessment(tx, id);
@@ -443,6 +503,22 @@ router.post('/launch', async (req, res, next) => {
   try {
     const prepared = await prepareLaunch(req.body);
     const assessment = await prisma.$transaction((tx) => insertLaunch(tx, prepared), { timeout: 60_000 });
+    res.status(201).json(serializeAssessment(assessment));
+  } catch (e) {
+    next(e);
+  }
+});
+
+// POST /api/assessments/:id/relaunch — {name?, codex_access_program?}: a new assessment (and new
+// member scans) from the stored launch of :id, pinned to the same commit. :id is not changed.
+router.post('/:id/relaunch', async (req, res, next) => {
+  try {
+    const id = routeId(req, res);
+    if (id === null) return;
+    const result = await prepareRelaunch(id, req.body);
+    if (result.kind === 'not-found') return res.status(404).json({ error: 'Assessment not found.' });
+    if (result.kind === 'conflict') return res.status(409).json({ error: result.error });
+    const assessment = await prisma.$transaction((tx) => insertLaunch(tx, result.prepared), { timeout: 60_000 });
     res.status(201).json(serializeAssessment(assessment));
   } catch (e) {
     next(e);

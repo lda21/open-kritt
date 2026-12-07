@@ -8,13 +8,22 @@ import {
   memberScanBody,
   memberView,
   planLaunchAction,
+  relaunchAccessProgram,
+  relaunchBody,
+  relaunchName,
   validateDeploymentFacts,
   validateLaunchAction,
   validateLaunchRequest,
 } from '../src/lib/assessmentLaunch.js';
 import { checkMemberScans, serializeAssessment } from '../src/lib/assessments.js';
 import { ValidationError } from '../src/lib/validation.js';
-import { applyLaunchAction, changeAssessmentStatus, insertLaunch, prepareLaunch } from '../src/routes/assessments.js';
+import {
+  applyLaunchAction,
+  changeAssessmentStatus,
+  insertLaunch,
+  prepareLaunch,
+  prepareRelaunch,
+} from '../src/routes/assessments.js';
 
 const SHA = '1'.repeat(40);
 const MODEL = { model: 'example/model', model_provider: 'openrouter', harness: 'codex', thinking_effort: 'medium' };
@@ -485,4 +494,182 @@ test('prepareLaunch refuses an Azure DevOps repository outside the allowlist and
   // Every member scan body carries the Azure DevOps URL and the pinned commit; prepareScanCreate then
   // pins (and allowlist-checks) it again through pinAzureDevOpsRevisions like any new scan.
   assert.ok(bodies.every((body) => body.repo_full === ado && body.commit_sha === SHA));
+});
+
+// A stored launched assessment row (as insertLaunch writes it) and a fake db for prepareRelaunch.
+function launchedRow(overrides = {}) {
+  return {
+    id: 7n,
+    name: 'Orders service',
+    status: 'stopped',
+    asvsLevel: 2,
+    scanIds: [101n, 102n],
+    model: 'gpt-x',
+    modelProvider: 'codex',
+    harness: 'codex',
+    thinkingEffort: 'high',
+    configuration: {
+      stages: { dedupe: true, validation: false, ranking: true, requirements: true },
+      job_limit: 250,
+      severity_ranker_id: '9',
+      deployment_context: 'Exposure: internet\nAuthentication mechanism: OIDC\n\nRuns behind a WAF.',
+      attacker_model: 'Remote unauthenticated attacker.',
+      launch: {
+        version: 1,
+        revision: {
+          kind: 'remote',
+          repository: 'https://github.com/org/orders',
+          ref: 'main',
+          ref_kind: 'branch',
+          commit: SHA,
+        },
+        workflows: [
+          { scan_id: '101', workflow_id: '3', workflow_name: 'a' },
+          { scan_id: '102', workflow_id: '4', workflow_name: 'b' },
+        ],
+        excluded: [],
+        deployment: { exposure: 'internet', authentication: 'OIDC' },
+        scan_settings: {
+          post_script_ids: ['12'],
+          agent_skill_ids: [],
+          repeat_runs: 1,
+          job_limit_action: 'stop',
+          job_limit: 400,
+          preset: { name: 'neutral-internal-assessment' },
+        },
+      },
+    },
+    ...overrides,
+  };
+}
+
+function relaunchDb({ row = launchedRow(), scan = undefined, accessPrograms = ['daybreak_blue'] } = {}) {
+  return {
+    securityAssessment: { findUnique: async () => row },
+    scan: {
+      findFirst: async () =>
+        scan === undefined
+          ? {
+              severityRanker: 'neutral rules',
+              severityRankerMode: 'neutral',
+              repoScope: 'full repository',
+              extra: { k: 'v' },
+            }
+          : scan,
+    },
+    modelCatalog: {
+      findUnique: async () => ({
+        provider: 'codex',
+        defaultModel: 'gpt-x',
+        models: [{ id: 'gpt-x', accessPrograms }],
+      }),
+    },
+  };
+}
+
+async function relaunch(body, options = {}) {
+  const bodies = [];
+  const resolve = async () => assert.fail('a relaunch reuses the stored commit');
+  const result = await prepareRelaunch(7n, body, {
+    db: relaunchDb(options),
+    prepare: (launchBody) => prepareLaunch(launchBody, { resolveRef: resolve, prepareScan: fakePrepare(bodies) }),
+  });
+  return { result, bodies };
+}
+
+test('prepareRelaunch repeats the stored launch on the same commit through prepareLaunch', async () => {
+  const { result, bodies } = await relaunch({});
+  assert.equal(result.kind, 'ok');
+  const { input, launch, commit } = result.prepared;
+  assert.equal(commit, SHA);
+  assert.equal(input.name, 'Orders service (relaunch)');
+  assert.equal(input.asvsLevel, 2);
+  assert.deepEqual(input.selection, {
+    model: 'gpt-x',
+    modelProvider: 'codex',
+    harness: 'codex',
+    thinkingEffort: 'high',
+  });
+  assert.equal(input.configuration.job_limit, 250);
+  assert.equal(input.configuration.severity_ranker_id, '9');
+  assert.equal(input.configuration.attacker_model, 'Remote unauthenticated attacker.');
+  assert.equal(input.configuration.stages.validation, false);
+  // The structured facts are not prepended twice.
+  assert.equal(
+    input.configuration.deployment_context,
+    'Exposure: internet\nAuthentication mechanism: OIDC\n\nRuns behind a WAF.'
+  );
+  assert.deepEqual(launch.workflowIds, ['3', '4']);
+  assert.equal(launch.scan.jobLimitAction, 'stop');
+  assert.deepEqual(launch.scan.preset, { name: 'neutral-internal-assessment' });
+  assert.equal(bodies.length, 2);
+  for (const body of bodies) {
+    assert.equal(body.commit_sha, SHA);
+    assert.equal(body.severity_ranker, 'neutral rules');
+    assert.equal(body.severity_ranker_mode, 'neutral');
+    assert.deepEqual(body.extra, { k: 'v' });
+    assert.equal(body.jobLimit, 400);
+    assert.equal(body.codex_access_program, 'daybreak_blue');
+  }
+
+  const named = await relaunch({ name: 'Second pass' });
+  assert.equal(named.result.prepared.input.name, 'Second pass');
+});
+
+test('relaunch access program: requested, else stored, else Daybreak Blue when the catalog offers it', async () => {
+  const program = async (body, options) => (await relaunch(body, options)).result.prepared.input.codexAccessProgram;
+  assert.equal(await program({}), 'daybreak_blue');
+  assert.equal(await program({}, { accessPrograms: [] }), null);
+  assert.equal(await program({ codex_access_program: '' }), null, 'an explicit standard choice is kept');
+  const row = launchedRow();
+  row.configuration.codex_access_program = 'daybreak_red';
+  assert.equal(await program({}, { row, accessPrograms: ['daybreak_blue', 'daybreak_red'] }), 'daybreak_red');
+  // Validated against the current catalog exactly like a launch (insertLaunch's reference checks).
+  const red = await relaunch({ codex_access_program: 'daybreak_red' });
+  const tx = { ...launchTx(), modelCatalog: relaunchDb().modelCatalog };
+  await assert.rejects(
+    insertLaunch(tx, red.result.prepared, {
+      assertAvailable: async () => {},
+      insert: async () => assert.fail('nothing is inserted for an unavailable program'),
+    }),
+    (error) => error instanceof ValidationError && error.errors[0].field === 'codex_access_program'
+  );
+  const other = launchedRow({ modelProvider: 'openrouter', harness: 'codex', model: 'example/model' });
+  assert.equal(await program({}, { row: other }), null);
+  assert.equal(relaunchAccessProgram({ body: {}, stored: null, offered: ['daybreak_blue'] }), 'daybreak_blue');
+});
+
+test('prepareRelaunch: unknown ids, assessments without a launch and deleted member scans', async () => {
+  const none = await prepareRelaunch(8n, {}, { db: { securityAssessment: { findUnique: async () => null } } });
+  assert.equal(none.kind, 'not-found');
+  const existing = await prepareRelaunch(
+    5n,
+    {},
+    {
+      db: relaunchDb({ row: launchedRow({ configuration: { stages: {}, job_limit: 300 } }) }),
+      prepare: async () => assert.fail('nothing is prepared'),
+    }
+  );
+  assert.equal(existing.kind, 'conflict');
+  assert.match(existing.error, /no stored launch/);
+  const deleted = await prepareRelaunch(
+    7n,
+    {},
+    {
+      db: relaunchDb({ scan: null }),
+      prepare: async () => assert.fail('nothing is prepared'),
+    }
+  );
+  assert.equal(deleted.kind, 'conflict');
+  assert.equal(relaunchName('x'.repeat(200)).length, 200);
+  assert.ok(relaunchName('x'.repeat(200)).endsWith(' (relaunch)'));
+  const local = relaunchBody({
+    assessment: launchedRow({
+      configuration: {
+        launch: { ...launchedRow().configuration.launch, revision: { kind: 'local', repository: 'orders' } },
+      },
+    }),
+    scan: null,
+  });
+  assert.deepEqual(local.repository, { kind: 'local', repository: 'orders' });
 });

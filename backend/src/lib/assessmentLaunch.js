@@ -255,6 +255,92 @@ export function storedLaunch(configuration) {
   return isObject(launch) && launch.version === LAUNCH_VERSION ? launch : null;
 }
 
+export const RELAUNCH_SUFFIX = ' (relaunch)';
+export const PREFERRED_RELAUNCH_ACCESS_PROGRAM = 'daybreak_blue';
+
+/** Default relaunch name: the original name plus " (relaunch)", shortened to fit `max`. */
+export function relaunchName(name, max = 200) {
+  const base = String(name ?? '').trim() || 'Assessment';
+  return `${base.slice(0, Math.max(0, max - RELAUNCH_SUFFIX.length)).trimEnd()}${RELAUNCH_SUFFIX}`;
+}
+
+/**
+ * Access program for a relaunch: the one the request names (even empty, which means
+ * standard); else the original's; else Daybreak Blue when the catalog offers it for
+ * the model; else none. prepareLaunch validates the result against the catalog.
+ */
+export function relaunchAccessProgram({ body, stored, offered = [] }) {
+  if (isObject(body) && Object.prototype.hasOwnProperty.call(body, 'codex_access_program'))
+    return body.codex_access_program;
+  if (isObject(body) && Object.prototype.hasOwnProperty.call(body, 'codexAccessProgram'))
+    return body.codexAccessProgram;
+  if (stored) return stored;
+  return offered.includes(PREFERRED_RELAUNCH_ACCESS_PROGRAM) ? PREFERRED_RELAUNCH_ACCESS_PROGRAM : null;
+}
+
+/** The free-text part of a stored deployment context (launches prepend the structured facts). */
+function freeDeploymentContext(stored, facts) {
+  const value = typeof stored === 'string' ? stored : '';
+  const factsText = deploymentContextText(isObject(facts) ? facts : {});
+  if (!factsText) return value;
+  return value.startsWith(factsText) ? value.slice(factsText.length).trim() : value;
+}
+
+/**
+ * POST /api/assessments/launch body that repeats a launched assessment: same pinned
+ * revision, workflows, deployment facts, scan settings, model and assessment settings.
+ * `scan` is one of its member scans (the ranker rules, scope and extra values are
+ * stored there). Pure; returns null when the assessment has no launch record.
+ */
+export function relaunchBody({ assessment, scan, name, codexAccessProgram }) {
+  const configuration = isObject(assessment.configuration) ? assessment.configuration : {};
+  const launch = storedLaunch(configuration);
+  if (!launch) return null;
+  const revision = isObject(launch.revision) ? launch.revision : {};
+  const settings = isObject(launch.scan_settings) ? launch.scan_settings : {};
+  const remote = revision.kind !== 'local';
+  return {
+    name: name ?? relaunchName(assessment.name),
+    asvsLevel: assessment.asvsLevel,
+    model: assessment.model,
+    model_provider: assessment.modelProvider,
+    harness: assessment.harness,
+    thinking_effort: assessment.thinkingEffort,
+    codex_access_program: codexAccessProgram ?? null,
+    severityRankerId: configuration.severity_ranker_id ?? null,
+    jobLimit: configuration.job_limit ?? null,
+    stages: isObject(configuration.stages) ? configuration.stages : null,
+    attackerModel: configuration.attacker_model ?? '',
+    deploymentContext: freeDeploymentContext(configuration.deployment_context, launch.deployment),
+    deployment: isObject(launch.deployment) ? launch.deployment : {},
+    repository: remote
+      ? {
+          kind: 'remote',
+          repository: revision.repository,
+          ref: revision.ref,
+          refKind: revision.ref_kind,
+          // The immutable revision: the stored commit is reused, the ref is never resolved again.
+          commit: revision.commit,
+        }
+      : { kind: 'local', repository: revision.repository },
+    workflowIds: (Array.isArray(launch.workflows) ? launch.workflows : [])
+      .filter(isObject)
+      .map((item) => String(item.workflow_id)),
+    scan: {
+      postScriptIds: settings.post_script_ids ?? [],
+      agentSkillIds: settings.agent_skill_ids ?? [],
+      severityRanker: scan?.severityRanker ?? '',
+      ...(scan?.severityRankerMode ? { severityRankerMode: scan.severityRankerMode } : {}),
+      repeatRuns: settings.repeat_runs ?? 1,
+      jobLimitAction: settings.job_limit_action ?? 'complete',
+      jobLimit: settings.job_limit ?? null,
+      repoScope: scan?.repoScope,
+      extra: isObject(scan?.extra) ? scan.extra : {},
+      preset: isObject(settings.preset) ? settings.preset : null,
+    },
+  };
+}
+
 /** API view of a launch record (ids as strings, camelCase), or null. */
 export function launchView(configuration) {
   const launch = storedLaunch(configuration);
