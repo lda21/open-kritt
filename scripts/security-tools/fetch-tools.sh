@@ -37,6 +37,7 @@ SCRIPT_DIR=${BASH_SOURCE[0]%/*}
 [ "$SCRIPT_DIR" = "${BASH_SOURCE[0]}" ] && SCRIPT_DIR=.
 SCRIPT_DIR=$(cd -- "$SCRIPT_DIR" && pwd -P)
 # shellcheck source=tool-versions.env
+# shellcheck source=tool-versions.env
 . "$SCRIPT_DIR/tool-versions.env"
 CHECKSUMS=${OPENKRITT_CHECKSUMS_FILE:-$SCRIPT_DIR/tool-checksums.txt}
 

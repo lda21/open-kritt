@@ -34,6 +34,7 @@ SCRIPT_DIR=${BASH_SOURCE[0]%/*}
 [ "$SCRIPT_DIR" = "${BASH_SOURCE[0]}" ] && SCRIPT_DIR=.
 SCRIPT_DIR=$(cd -- "$SCRIPT_DIR" && pwd -P)
 # shellcheck source=tool-versions.env
+# shellcheck source=tool-versions.env
 . "$SCRIPT_DIR/tool-versions.env"
 
 [ "$#" -ge 1 ] && [ "$#" -le 2 ] || die "usage: $0 <data-dir> [<repository>]"
