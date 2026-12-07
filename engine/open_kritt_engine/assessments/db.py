@@ -495,6 +495,8 @@ class PostgresAssessmentStore:
                             "needs_human_sources": row.get("needs_human_sources") or [],
                             "model_status": row.get("model_status"),
                             "mapping_conflicts": row.get("mapping_conflicts") or [],
+                            "method_source": row.get("method_source"),
+                            "link_policy": row.get("link_policy"),
                         }
                     ),
                 ),
@@ -520,6 +522,8 @@ class PostgresAssessmentStore:
                     "needs_human_sources": details.get("needs_human_sources") or [],
                     "model_status": details.get("model_status"),
                     "mapping_conflicts": details.get("mapping_conflicts") or [],
+                    "method_source": details.get("method_source"),
+                    "link_policy": details.get("link_policy"),
                 }
             )
         return out

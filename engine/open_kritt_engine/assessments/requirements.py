@@ -21,6 +21,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from .asvs_links import LINK_POLICY_VERSION, cwe_requirement_links
 from .catalog import AsvsCatalog, Requirement
 from .evidence import (
     EvidenceRoot,
@@ -51,6 +52,7 @@ NOT_TESTED_REASONS = (
     "needs_runtime",
     "needs_human",
     "insufficient_evidence",
+    "requires_review",
 )
 # Validation verdicts that keep a mapped finding "open": the requirement cannot pass.
 BLOCKING_VERDICTS = ("confirmed", "needs_runtime", "needs_human", "inconclusive", None)
@@ -81,7 +83,20 @@ def finding_requirement_mapping(record: dict[str, Any], catalog: AsvsCatalog, le
     if explicit_ids:
         return sorted(set(explicit_ids)), "explicit"
     cwe = validation.get("cwe") or record.get("cwe")
-    return (sorted(set(catalog.cwe_to_requirements(str(cwe or ""), level))) if cwe else []), "cwe"
+    return (cwe_requirement_links(catalog, str(cwe), level)[0] if cwe else []), "cwe"
+
+
+def finding_advisory_requirement_ids(record: dict[str, Any], catalog: AsvsCatalog, level: int) -> list[str]:
+    """Requirements a finding relates to only through an advisory CWE link (see ``asvs_links``).
+
+    Empty when the finding names explicit ASVS ids.
+    """
+
+    if finding_requirement_mapping(record, catalog, level)[1] != "cwe":
+        return []
+    validation = record.get("validation") if isinstance(record.get("validation"), dict) else {}
+    cwe = validation.get("cwe") or record.get("cwe")
+    return cwe_requirement_links(catalog, str(cwe), level)[1] if cwe else []
 
 
 def finding_requirement_ids(record: dict[str, Any], catalog: AsvsCatalog, level: int) -> list[str]:
@@ -495,6 +510,17 @@ def _finding_evidence(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return items[:MAX_EVIDENCE_PER_REQUIREMENT]
 
 
+def _has_verified_finding_evidence(record: dict[str, Any]) -> bool:
+    validation = record.get("validation") if isinstance(record.get("validation"), dict) else {}
+    if int(validation.get("verified_evidence_count") or 0) > 0:
+        return True
+    return any(isinstance(item, dict) and item.get("verified") is True for item in validation.get("evidence") or [])
+
+
+def _finding_method(records: list[dict[str, Any]]) -> str:
+    return "tool" if records and all(record.get("source_kind") == "tool_finding" for record in records) else "static"
+
+
 def consolidate_requirement(
     requirement: Requirement,
     *,
@@ -505,23 +531,28 @@ def consolidate_requirement(
     evidence_available: bool,
     related_findings: list[dict[str, Any]] | None = None,
     cwe_mapped_ids: frozenset[int] | set[int] = frozenset(),
+    advisory_findings: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Decide one requirement's stored status. Pure; see the module docstring and the docs for the rules.
 
     ``model_result`` is the checked requirements-stage result (or ``None``),
     ``section_decision`` the checked applicability decision (or ``None``),
     ``mapped_findings`` the canonical findings mapped to the requirement by the
-    catalog (explicit ASVS ids or CWE links), ``related_findings`` the findings
-    the model related to it, each with ``validation_verdict`` and
-    ``validation``, and ``not_assessed_reason`` why no model result exists
-    (job limit, stage disabled, job failed). ``cwe_mapped_ids`` are the mapped
-    findings that reach this requirement only through their CWE, not through
-    an ASVS id the finding or its validator named.
+    catalog (explicit ASVS ids or deterministic CWE links), ``related_findings``
+    the findings the model related to it, ``advisory_findings`` the findings
+    that reach it only through an advisory CWE link (see ``asvs_links``), each
+    with ``validation_verdict`` and ``validation``, and ``not_assessed_reason``
+    why no model result exists (job limit, stage disabled, job failed).
+    ``cwe_mapped_ids`` are the mapped findings that reach this requirement only
+    through their CWE, not through an ASVS id the finding or its validator named.
 
-    A CWE link is coarse. When the section was judged not applicable with
-    verified search evidence, findings mapped only by CWE do not override that
-    decision: the requirement stays ``not_applicable`` and the conflict is
-    recorded in ``mapping_conflicts`` and flagged for human review.
+    Applicability conflicts go to review: when the section was judged not
+    applicable with verified search evidence, a confirmed finding mapped to the
+    requirement (by any mapping), or an unresolved finding mapped by an explicit
+    ASVS id, makes the requirement ``not_tested`` with reason
+    ``requires_review``. Unresolved findings mapped only by CWE do not override
+    the decision; the conflict is recorded in ``mapping_conflicts`` and flagged
+    for human review.
     """
 
     section = section_decision or {}
@@ -529,29 +560,51 @@ def consolidate_requirement(
     section_not_applicable = (
         section.get("applicability") == "not_applicable" and verified_count(section_evidence, kind="search") > 0
     )
-    conflicting = (
-        [record for record in mapped_findings if int(record["id"]) in cwe_mapped_ids] if section_not_applicable else []
-    )
-    conflicting_ids = {int(record["id"]) for record in conflicting}
     mapping_conflicts = [
         {
             "finding_id": int(record["id"]),
             "verdict": record.get("validation_verdict") or "not_validated",
             "cwe": mapped_finding_summary(record)["cwe"],
+            "mapping": "cwe" if int(record["id"]) in cwe_mapped_ids else "explicit",
         }
-        for record in conflicting
+        for record in (mapped_findings if section_not_applicable else [])
         if record.get("validation_verdict") != "false_positive"
     ]
-    mapped_findings = [record for record in mapped_findings if int(record["id"]) not in conflicting_ids]
+    review_conflicts = [
+        item for item in mapping_conflicts if item["verdict"] == "confirmed" or item["mapping"] == "explicit"
+    ]
+    conflicting_ids = {item["finding_id"] for item in mapping_conflicts}
+    if section_not_applicable:
+        mapped_findings = [record for record in mapped_findings if int(record["id"]) not in conflicting_ids]
 
     mapped_ids = {int(record["id"]) for record in mapped_findings}
     related = [record for record in related_findings or [] if int(record["id"]) not in mapped_ids]
+    advisory = [
+        record
+        for record in advisory_findings or []
+        if int(record["id"]) not in mapped_ids | conflicting_ids and record.get("validation_verdict") == "confirmed"
+    ]
+    if section_not_applicable:
+        advisory = []
     active = [record for record in [*mapped_findings, *related] if record.get("validation_verdict") != "false_positive"]
-    confirmed_mapped = [record for record in mapped_findings if record.get("validation_verdict") == "confirmed"]
-    confirmed_related = [record for record in related if record.get("validation_verdict") == "confirmed"]
-    blocking = [record for record in active if record.get("validation_verdict") in BLOCKING_VERDICTS]
+
+    def confirmed_with_evidence(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [
+            record
+            for record in records
+            if record.get("validation_verdict") == "confirmed" and _has_verified_finding_evidence(record)
+        ]
+
+    confirmed_mapped = confirmed_with_evidence(mapped_findings)
+    confirmed_related = confirmed_with_evidence(related)
+    confirmed_advisory = confirmed_with_evidence(advisory)
+    blocking = [
+        *[record for record in active if record.get("validation_verdict") in BLOCKING_VERDICTS],
+        *confirmed_advisory,
+    ]
     model = model_result or {}
     method = model.get("verification_method")
+    method_source = "model" if method else None
     model_status = model.get("status")
     model_evidence = list(model.get("evidence") or [])
     model_verified = verified_count(model_evidence)
@@ -568,28 +621,66 @@ def consolidate_requirement(
         human_sources.append(f"keyword_rule:{keyword}")
     if mapping_conflicts:
         human_sources.append("mapping_conflict")
+    if review_conflicts:
+        human_sources.append("applicability_conflict")
+    if confirmed_advisory:
+        human_sources.append("advisory_cwe_link")
     needs_human = bool(human_sources)
 
-    finding_ids = sorted({int(record["id"]) for record in mapped_findings} | set(related_ids) | conflicting_ids)
+    finding_ids = sorted(
+        {int(record["id"]) for record in [*mapped_findings, *confirmed_advisory]} | set(related_ids) | conflicting_ids
+    )
     base = {
         "requirement_id": requirement.id,
         "section_id": requirement.section_id,
         "chapter_id": requirement.chapter_id,
         "level": requirement.level,
         "verification_method": method,
+        "method_source": method_source,
         "needs_runtime": needs_runtime,
         "needs_human": needs_human,
         "needs_human_sources": human_sources,
         "finding_ids": finding_ids,
         "model_status": model_status,
         "mapping_conflicts": mapping_conflicts,
+        "link_policy": LINK_POLICY_VERSION,
     }
 
-    # 1. fail: a confirmed finding maps to the requirement, or the model's fail is backed by verified evidence.
+    def engine_method(value: str | None) -> dict[str, Any]:
+        """Record how the engine's own decision was verified when the model gave no method."""
+
+        if method or value is None:
+            return {}
+        return {"verification_method": value, "method_source": "engine"}
+
+    def not_tested(reason: str, rationale: str, evidence: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        return {
+            **base,
+            **engine_method("human" if reason in ("needs_human", "requires_review") or keyword else None),
+            "status": "not_tested",
+            "decided_by": "deterministic",
+            "reason": reason,
+            "rationale": rationale,
+            "evidence": evidence if evidence is not None else model_evidence,
+        }
+
+    # 0. requires_review: a not-applicable decision contradicts findings mapped to the requirement.
+    if review_conflicts and evidence_available:
+        return not_tested(
+            "requires_review",
+            "section judged not applicable, but finding(s) "
+            + ", ".join(str(item["finding_id"]) for item in review_conflicts[:10])
+            + " map to this requirement; a reviewer must decide whether the section applies",
+            section_evidence,
+        )
+
+    # 1. fail: a confirmed finding with verified evidence maps to the requirement, or the model's fail is backed
+    #    by verified evidence.
     if confirmed_mapped or confirmed_related:
         confirmed = confirmed_mapped or confirmed_related
         return {
             **base,
+            **engine_method(_finding_method(confirmed)),
             "status": "fail",
             # A catalog mapping is deterministic; a mapping only the model made is not.
             "decided_by": "deterministic" if confirmed_mapped else "model+verified-evidence",
@@ -609,16 +700,6 @@ def consolidate_requirement(
             "evidence": model_evidence,
         }
 
-    def not_tested(reason: str, rationale: str, evidence: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-        return {
-            **base,
-            "status": "not_tested",
-            "decided_by": "deterministic",
-            "reason": reason,
-            "rationale": rationale,
-            "evidence": evidence if evidence is not None else model_evidence,
-        }
-
     if not evidence_available:
         return not_tested(
             "evidence_unverifiable",
@@ -626,16 +707,21 @@ def consolidate_requirement(
             "possible",
         )
 
+    # 1b. requires_review: confirmed findings relate to the requirement only through an advisory CWE link.
+    if confirmed_advisory:
+        return not_tested(
+            "requires_review",
+            "confirmed finding(s) "
+            + ", ".join(str(int(record["id"])) for record in confirmed_advisory[:10])
+            + " relate to this requirement only through a broad or documentation CWE link; a reviewer must decide "
+            "whether they violate it",
+            _finding_evidence(confirmed_advisory),
+        )
+
     # 3. not_applicable: section judged not applicable with verified search evidence, or the model's
-    #    not_applicable with a rationale and verified evidence. Open findings mapped here contradict it,
-    #    unless they map only through their CWE (recorded in mapping_conflicts instead).
+    #    not_applicable with a rationale and verified evidence. Unresolved findings mapped only by CWE are
+    #    recorded in mapping_conflicts instead.
     if section_not_applicable:
-        if blocking:
-            return not_tested(
-                "insufficient_evidence",
-                "section judged not applicable, but unresolved findings map to this requirement",
-                section_evidence,
-            )
         rationale = section.get("rationale") or ""
         if mapping_conflicts:
             rationale += (
@@ -644,6 +730,7 @@ def consolidate_requirement(
             )
         return {
             **base,
+            **engine_method("static"),
             "status": "not_applicable",
             "decided_by": "model+verified-evidence",
             "reason": None,
@@ -722,6 +809,10 @@ def consolidate_requirements(
         for identifier, record in by_id.items()
         if finding_requirement_mapping(record, catalog, level)[1] == "cwe"
     )
+    advisory: dict[str, list[dict[str, Any]]] = {}
+    for record in by_id.values():
+        for requirement_id in finding_advisory_requirement_ids(record, catalog, level):
+            advisory.setdefault(requirement_id, []).append(record)
     out: list[dict[str, Any]] = []
     for requirement in catalog.requirements(level):
         decision = (section_decisions or {}).get(requirement.section_id)
@@ -739,6 +830,7 @@ def consolidate_requirements(
                 not_assessed_reason=not_assessed_reasons.get(requirement.section_id),
                 evidence_available=evidence_available,
                 cwe_mapped_ids=cwe_mapped_ids,
+                advisory_findings=advisory.get(requirement.id, []),
             )
         )
     return out

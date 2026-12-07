@@ -281,6 +281,29 @@ def test_assurance_is_not_established_with_reasons(rows, available, reason):
     assert any(item.startswith(reason) for item in statement["reasons"])
 
 
+def test_static_only_decisions_for_runtime_or_human_requirements_do_not_establish_assurance():
+    rows = [
+        {**row("V1.1.1", "pass"), "needs_human": True, "verification_method": "static"},
+        {**row("V1.1.2", "not_applicable"), "needs_runtime": True, "verification_method": None},
+        {**row("V1.2.1", "pass"), "verification_method": "static"},
+    ]
+    statement = assurance_statement(rows, level=1, evidence_available=True, revision="abc123")
+    assert statement["established"] is False
+    assert statement["static_only_decisions"] == 2
+    assert statement["statement"].startswith("Comprehensive assurance is NOT established")
+    assert any("rest on static analysis alone" in reason for reason in statement["reasons"])
+    human_checked = [{**row("V1.1.1", "pass"), "needs_human": True, "verification_method": "human"}]
+    assert assurance_statement(human_checked, level=1, evidence_available=True, revision="r")["established"] is True
+
+
+def test_requires_review_is_counted_separately():
+    rows = [row("V1.1.1", "not_tested", reason="requires_review"), row("V1.1.2", "pass")]
+    statement = assurance_statement(rows, level=1, evidence_available=True, revision="abc123")
+    assert statement["requires_review"] == 1
+    assert any(reason.startswith("1 requirement(s) require review") for reason in statement["reasons"])
+    assert any("1 requires review" in reason for reason in statement["reasons"])
+
+
 def test_status_and_reason_counts():
     rows = [
         row("V1.1.1", "pass"),

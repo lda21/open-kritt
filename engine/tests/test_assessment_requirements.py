@@ -95,6 +95,7 @@ def consolidate(
     reason=None,
     available=True,
     cwe_only=(),
+    advisory=(),
 ):
     return consolidate_requirement(
         requirement,
@@ -105,6 +106,7 @@ def consolidate(
         not_assessed_reason=reason,
         evidence_available=available,
         cwe_mapped_ids=frozenset(cwe_only),
+        advisory_findings=list(advisory),
     )
 
 
@@ -133,18 +135,18 @@ CASES = [
         None,
     ),
     (
-        "confirmed finding named by ASVS id beats a not-applicable section",
+        "confirmed finding named by ASVS id in a not-applicable section requires review",
         {"mapped": [finding(1, "confirmed")], "section": NA_SECTION},
-        "fail",
+        "not_tested",
         "deterministic",
-        None,
+        "requires_review",
     ),
     (
-        "confirmed finding mapped only by CWE keeps a not-applicable section",
+        "confirmed finding mapped only by CWE in a not-applicable section requires review",
         {"mapped": [finding(1, "confirmed")], "section": NA_SECTION, "cwe_only": [1]},
-        "not_applicable",
-        "model+verified-evidence",
-        None,
+        "not_tested",
+        "deterministic",
+        "requires_review",
     ),
     (
         "unresolved finding mapped only by CWE keeps a not-applicable section",
@@ -190,11 +192,11 @@ CASES = [
         None,
     ),
     (
-        "section not applicable but an open finding maps here",
+        "section not applicable but an open finding named by ASVS id maps here",
         {"section": NA_SECTION, "mapped": [finding(1, "needs_runtime")]},
         "not_tested",
         "deterministic",
-        "insufficient_evidence",
+        "requires_review",
     ),
     (
         "section not applicable and only false positives map here",
@@ -447,14 +449,30 @@ def test_consolidate_requirements_covers_every_requirement_at_the_level():
     assert list(by_id) == ["V1.1.1", "V1.2.1", "V2.1.1"]
     assert by_id["V1.1.1"]["status"] == "pass"
     assert by_id["V1.1.1"]["finding_ids"] == [7, 99]
-    # Finding 8 reaches V1.2.1 only through CWE-79; the section was judged not applicable.
+    # Finding 8 reaches V1.2.1 only through CWE-79; the section was judged not applicable: review.
     conflict = by_id["V1.2.1"]
-    assert conflict["status"] == "not_applicable"
-    assert conflict["mapping_conflicts"] == [{"finding_id": 8, "verdict": "confirmed", "cwe": "CWE-79"}]
+    assert (conflict["status"], conflict["reason"]) == ("not_tested", "requires_review")
+    assert conflict["mapping_conflicts"] == [
+        {"finding_id": 8, "verdict": "confirmed", "cwe": "CWE-79", "mapping": "cwe"}
+    ]
     assert conflict["finding_ids"] == [8]
-    assert conflict["needs_human"] is True and "mapping_conflict" in conflict["needs_human_sources"]
-    assert "findings mapped only by CWE conflict with this decision and need review: 8" in conflict["rationale"]
+    assert conflict["needs_human"] is True
+    assert {"mapping_conflict", "applicability_conflict"} <= set(conflict["needs_human_sources"])
+    assert conflict["verification_method"] == "human" and conflict["method_source"] == "engine"
     assert by_id["V2.1.1"]["rationale"] == "not assessed: stage disabled"
+
+    unresolved = consolidate_requirements(
+        CATALOG,
+        level=1,
+        section_decisions={"V1.2": NA_SECTION},
+        model_results={},
+        findings=[finding(10, "needs_runtime", cwe="CWE-79")],
+        not_assessed_reasons={},
+        evidence_available=True,
+    )
+    kept = next(row for row in unresolved if row["requirement_id"] == "V1.2.1")
+    assert kept["status"] == "not_applicable"
+    assert "findings mapped only by CWE conflict with this decision and need review: 10" in kept["rationale"]
 
     explicit = consolidate_requirements(
         CATALOG,
@@ -466,7 +484,46 @@ def test_consolidate_requirements_covers_every_requirement_at_the_level():
         evidence_available=True,
     )
     named = next(row for row in explicit if row["requirement_id"] == "V1.2.1")
-    assert (named["status"], named["mapping_conflicts"]) == ("fail", [])
+    assert (named["status"], named["reason"]) == ("not_tested", "requires_review")
+    assert named["mapping_conflicts"][0]["mapping"] == "explicit"
+
+
+def test_confirmed_finding_without_verified_evidence_does_not_fail_a_requirement():
+    row = consolidate(
+        mapped=[finding(1, "confirmed", evidence_items=[evidence(verified=False)])], model_result=model("pass")
+    )
+    assert row["status"] == "not_tested" and row["reason"] == "insufficient_evidence"
+    assert "unresolved findings map to this requirement: 1" in row["rationale"]
+
+
+def test_confirmed_finding_through_an_advisory_link_requires_review_and_blocks_a_pass():
+    row = consolidate(advisory=[finding(4, "confirmed")], model_result=model("pass"))
+    assert (row["status"], row["reason"]) == ("not_tested", "requires_review")
+    assert "advisory_cwe_link" in row["needs_human_sources"]
+    assert row["finding_ids"] == [4]
+    assert row["verification_method"] == "static" and row["method_source"] == "model"
+    unresolved = consolidate(advisory=[finding(4, "needs_runtime")], model_result=model("pass"))
+    assert unresolved["status"] == "pass", "unresolved findings on a broad link do not block"
+    in_na_section = consolidate(advisory=[finding(4, "confirmed")], section=NA_SECTION)
+    assert in_na_section["status"] == "not_applicable"
+    fails = consolidate(advisory=[finding(4, "confirmed")], mapped=[finding(5, "confirmed")])
+    assert fails["status"] == "fail" and fails["finding_ids"] == [4, 5]
+
+
+def test_every_decided_row_records_its_verification_method():
+    fail = consolidate(mapped=[finding(1, "confirmed")])
+    assert (fail["verification_method"], fail["method_source"]) == ("static", "engine")
+    tool = consolidate(mapped=[{**finding(1, "confirmed"), "source_kind": "tool_finding"}])
+    assert tool["verification_method"] == "tool"
+    not_applicable = consolidate(section=NA_SECTION)
+    assert (not_applicable["verification_method"], not_applicable["method_source"]) == ("static", "engine")
+    modelled = consolidate(model_result=model("not_tested", method="runtime"))
+    assert (modelled["verification_method"], modelled["method_source"]) == ("runtime", "model")
+    documentation = consolidate(KEYWORD, reason="job limit")
+    assert (documentation["verification_method"], documentation["method_source"]) == ("human", "engine")
+    unknown = consolidate(reason="job limit")
+    assert (unknown["verification_method"], unknown["method_source"]) == (None, None)
+    assert fail["link_policy"].startswith("asvs-5.0.0-cwe-links/")
 
 
 # ---------------------------------------------------------------------------

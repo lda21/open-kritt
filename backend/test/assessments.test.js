@@ -35,6 +35,7 @@ import {
   parseRequirementQuery,
   sanitizeToolRaw,
   secretMasker,
+  NOT_TESTED_REASONS,
   serializeAssessment,
   serializeFinding,
   serializeJob,
@@ -739,7 +740,26 @@ test('serializers return string ids, camelCase fields and safe defaults', () => 
   assert.deepEqual(requirement.findingIds, ['5']);
   assert.deepEqual(requirement.needsHumanSources, ['verification_method']);
   assert.equal(requirement.modelStatus, 'pass');
-  assert.deepEqual(requirement.mappingConflicts, [{ findingId: '5', verdict: 'confirmed', cwe: 'CWE-94' }]);
+  assert.deepEqual(requirement.mappingConflicts, [
+    { findingId: '5', verdict: 'confirmed', cwe: 'CWE-94', mapping: null },
+  ]);
+  assert.equal(requirement.verificationMethodSource, null, 'rows stored before method_source stay readable');
+  const reviewed = serializeRequirement({
+    requirementId: 'V1.2.1',
+    status: 'not_tested',
+    reason: 'requires_review',
+    verificationMethod: 'human',
+    details: {
+      method_source: 'engine',
+      link_policy: 'asvs-5.0.0-cwe-links/1',
+      mapping_conflicts: [{ finding_id: 3, verdict: 'confirmed', cwe: 'CWE-79', mapping: 'cwe' }],
+    },
+  });
+  assert.equal(reviewed.reason, 'requires_review');
+  assert.equal(reviewed.verificationMethodSource, 'engine');
+  assert.equal(reviewed.linkPolicy, 'asvs-5.0.0-cwe-links/1');
+  assert.equal(reviewed.mappingConflicts[0].mapping, 'cwe');
+  assert.ok(NOT_TESTED_REASONS.includes('requires_review'));
   assert.deepEqual(serializeRequirement({ requirementId: 'V1.1.1', status: 'pass' }).mappingConflicts, []);
 
   const jobRow = { id: 3n, assessmentId: 4n, runTimeMs: 1200n, promptFilled: 'p', outputJson: { a: 1 } };

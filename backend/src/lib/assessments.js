@@ -90,6 +90,7 @@ export const NOT_TESTED_REASONS = Object.freeze([
   'needs_runtime',
   'needs_human',
   'insufficient_evidence',
+  'requires_review',
 ]);
 export const JOB_STATUSES = Object.freeze(['pending', 'running', 'completed', 'failed', 'skipped']);
 export const JOB_KINDS = Object.freeze(['plan', 'deterministic', 'model']);
@@ -859,6 +860,8 @@ export function serializeRequirement(row) {
     status: row.status,
     reason: row.reason ?? null,
     verificationMethod: row.verificationMethod ?? null,
+    verificationMethodSource: details.method_source ?? null,
+    linkPolicy: details.link_policy ?? null,
     needsRuntime: Boolean(row.needsRuntime),
     needsHuman: Boolean(row.needsHuman),
     needsHumanSources: Array.isArray(details.needs_human_sources) ? details.needs_human_sources : [],
@@ -868,6 +871,7 @@ export function serializeRequirement(row) {
           findingId: item.finding_id == null ? null : idString(item.finding_id),
           verdict: item.verdict ?? null,
           cwe: item.cwe ?? null,
+          mapping: item.mapping ?? null,
         }))
       : [],
     evidence: Array.isArray(row.evidence) ? row.evidence : [],
