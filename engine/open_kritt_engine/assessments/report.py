@@ -355,6 +355,44 @@ def _dedupe_view(record: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def _severity_view(severity: dict[str, Any]) -> dict[str, Any] | None:
+    """The separate severity dimensions of the evidence-based ranker (``None`` for other rankers)."""
+
+    technical = severity.get("technical_severity")
+    if not isinstance(technical, dict):
+        return None
+    cvss = technical.get("cvss") if isinstance(technical.get("cvss"), dict) else None
+    exploitability = severity.get("exploitability") if isinstance(severity.get("exploitability"), dict) else {}
+    confidence = severity.get("confidence") if isinstance(severity.get("confidence"), dict) else {}
+    business = severity.get("business_risk") if isinstance(severity.get("business_risk"), dict) else {}
+    change = technical.get("level_change") if isinstance(technical.get("level_change"), dict) else None
+    return {
+        "model": severity.get("severity_model"),
+        "technical": {
+            "level": technical.get("level"),
+            "computed_level": technical.get("computed_level"),
+            "method": technical.get("method"),
+            "cvss": (
+                {key: cvss.get(key) for key in ("version", "vector", "score", "severity")} if cvss is not None else None
+            ),
+            "cvss_not_applicable": technical.get("cvss_not_applicable"),
+            "rubric_justification": technical.get("rubric_justification"),
+            "level_change": (
+                {key: change.get(key) for key in ("category", "reason", "accepted")} if change is not None else None
+            ),
+            "rated_scenario": technical.get("rated_scenario"),
+            "chain_finding_ids": list(technical.get("chain_finding_ids") or []),
+        },
+        "exploitability": {
+            key: exploitability.get(key)
+            for key in ("attacker_position", "privileges_required", "user_interaction", "preconditions", "maturity")
+        },
+        "confidence": {key: confidence.get(key) for key in ("level", "model_level", "cap_from_validation", "basis")},
+        "business_risk": {key: business.get(key) for key in ("level", "basis", "source")},
+        "review": list(severity.get("review") or []),
+    }
+
+
 def canonical_findings_section(findings: list[dict[str, Any]], tool_runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     tool_names = {
         int(run["id"]): f"{run.get('tool_name') or 'tool'} {run.get('tool_version') or ''}".strip() for run in tool_runs
@@ -385,6 +423,8 @@ def canonical_findings_section(findings: list[dict[str, Any]], tool_runs: list[d
                 "verdict_reasoning": validation.get("verdict_reasoning"),
                 "verdict_reason": validation.get("verdict_reason"),
                 "nature": validation.get("nature"),
+                "model_verdict": validation.get("model_verdict"),
+                "model_verdict_reason": validation.get("model_verdict_reason"),
                 "reachable": validation.get("reachable"),
                 "intent_question": validation.get("intent_question") or None,
                 "downgrade_reason": validation.get("downgrade_reason"),
@@ -397,6 +437,7 @@ def canonical_findings_section(findings: list[dict[str, Any]], tool_runs: list[d
                 "provenance": _provenance(record, members_by_canonical.get(int(record["id"]), []), tool_names),
                 "merged_findings": _merged_findings(members_by_canonical.get(int(record["id"]), []), tool_names),
                 "severity_reasoning": severity.get("reasoning"),
+                "severity": _severity_view(severity),
                 "recommendation": finding.get("recommendation"),
             }
         )

@@ -478,6 +478,90 @@ def finding(identifier, **fields):
     return value
 
 
+EVIDENCE_SEVERITY = {
+    "severity_model": "cvss4_evidence/1",
+    "finding_class": "vulnerability",
+    "technical_severity": {
+        "level": "high",
+        "computed_level": "high",
+        "method": "cvss4",
+        "cvss": {
+            "version": "4.0",
+            "nomenclature": "CVSS-B",
+            "vector": "CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:H/VI:H/VA:N/SC:N/SI:N/SA:N",
+            "score": 8.7,
+            "severity": "High",
+            "macro_vector": "101200",
+            "metrics": {"AV": {"value": "N", "justification": "public route"}},
+        },
+        "cvss_not_applicable": None,
+        "rubric_level": None,
+        "rubric_justification": None,
+        "proposed_level": "high",
+        "level_change": None,
+        "rated_scenario": "single",
+        "chain_finding_ids": [],
+        "rated_member_id": 1,
+        "member_impact_classes": ["data_access"],
+    },
+    "exploitability": {
+        "attacker_position": "network",
+        "privileges_required": "low",
+        "user_interaction": "none",
+        "preconditions": ["a registered account"],
+        "maturity": "unreported",
+    },
+    "confidence": {
+        "level": "medium",
+        "model_level": "high",
+        "cap_from_validation": "medium",
+        "basis": "query built from input",
+        "validation_verdict": "confirmed",
+        "verified_evidence_count": 2,
+    },
+    "business_risk": {"level": "unknown", "basis": "no deployment context was supplied", "source": "none"},
+    "root_bug": "string-built SQL",
+    "summary": "SQL injection",
+    "reasoning": "reasoning text",
+    "guard_notes": [],
+    "review": [],
+}
+
+
+def test_canonical_findings_expose_severity_dimensions_and_the_model_verdict():
+    validation = {
+        "verdict": "inconclusive",
+        "model_verdict": "false_positive",
+        "verdict_reason": "insufficient_evidence",
+        "model_verdict_reason": "input_validated",
+        "nature": "vulnerability",
+        "downgrade_reason": "no verified evidence for the rejection",
+    }
+    section = canonical_findings_section(
+        [
+            finding(1, severity=EVIDENCE_SEVERITY, validation=validation, validation_verdict="inconclusive"),
+            finding(2, severity={"reasoning": "definitions ranker"}),
+        ],
+        [],
+    )
+    view = section[0]["severity"]
+    assert view["technical"]["cvss"] == {
+        "version": "4.0",
+        "vector": "CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:H/VI:H/VA:N/SC:N/SI:N/SA:N",
+        "score": 8.7,
+        "severity": "High",
+    }
+    assert view["technical"]["level"] == "high"
+    assert view["exploitability"]["preconditions"] == ["a registered account"]
+    assert view["confidence"]["level"] == "medium" and view["confidence"]["model_level"] == "high"
+    assert view["business_risk"]["level"] == "unknown"
+    assert section[0]["model_verdict"] == "false_positive"
+    assert section[0]["model_verdict_reason"] == "input_validated"
+    # Rankers that only supply level definitions (and rows stored before 037) have no dimensions.
+    assert section[1]["severity"] is None
+    assert section[1]["model_verdict"] is None
+
+
 def test_canonical_findings_carry_provenance_and_sort_by_rank():
     findings = [
         finding(1, rank=2, impact_level="medium"),
