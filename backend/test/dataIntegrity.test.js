@@ -212,6 +212,7 @@ test('scan cleanup deletes every owned record in dependency order', async () => 
     supplementalPostScriptRun: deletion('supplementalPostScriptRun'),
     stepMetadata: deletion('stepMetadata'),
     postProcessMetadata: deletion('postProcessMetadata'),
+    jobAuditEvent: deletion('jobAuditEvent'),
     stepResult: deletion('stepResult'),
     scan: { delete: async (args) => calls.push({ name: 'scan', args }) },
   };
@@ -227,6 +228,7 @@ test('scan cleanup deletes every owned record in dependency order', async () => 
       'supplementalPostScriptRun',
       'stepMetadata',
       'postProcessMetadata',
+      'jobAuditEvent',
       'vulnerability',
       'stepResult',
       'scan',
@@ -250,6 +252,7 @@ test('scan deletion requires a terminal status and no active engine metadata', a
       deleteMany: async () => mutations.push('supplementalTarget'),
     },
     supplementalPostScriptRun: { deleteMany: async () => mutations.push('supplementalRun') },
+    jobAuditEvent: { deleteMany: async () => mutations.push('jobAuditEvent') },
     stepResult: { deleteMany: async () => mutations.push('stepResult') },
   };
   const nonTerminal = {
@@ -299,6 +302,7 @@ test('scan deletion requires a terminal status and no active engine metadata', a
   };
   assert.deepEqual(await deleteScanIfSafe(paused, 9n), { kind: 'deleted' });
   assert.ok(mutations.includes('scan'));
+  assert.ok(mutations.includes('jobAuditEvent'));
 });
 
 test('runtime scan updates validate the complete prospective model selection', async () => {

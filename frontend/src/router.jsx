@@ -6,6 +6,8 @@ import WorkflowDetail from './pages/WorkflowDetail.jsx';
 import WorkflowBuilder from './pages/WorkflowBuilder.jsx';
 import Scans from './pages/Scans.jsx';
 import ScanDetail from './pages/ScanDetail.jsx';
+import Assessments from './pages/Assessments.jsx';
+import AssessmentDetail from './pages/AssessmentDetail.jsx';
 import VulnerabilityPage from './pages/VulnerabilityPage.jsx';
 import CreateScan from './pages/CreateScan.jsx';
 import PostScripts from './pages/PostScripts.jsx';
@@ -36,6 +38,8 @@ export const router = createBrowserRouter(
         { path: 'scans/new', element: <CreateScan /> },
         { path: 'scans/:id', element: <ScanDetail /> },
         { path: 'scans/:scanId/vulnerabilities/:vulnId', element: <VulnerabilityPage /> },
+        { path: 'assessments', element: <Assessments /> },
+        { path: 'assessments/:id', element: <AssessmentDetail /> },
         { path: 'settings', element: <Settings /> },
         { path: 'accounts', element: <Accounts /> },
         { path: 'post-scripts', element: <PostScripts /> },

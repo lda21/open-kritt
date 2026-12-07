@@ -136,3 +136,37 @@ it('downloads a portable JSON document through the browser', () => {
   expect(link.download).toBe('production-impact.severity-ranker.json');
   expect(events).toEqual(['append', 'click', 'remove', 'revoke:blob:portable-resource']);
 });
+
+describe('severity ranker mode transfer', () => {
+  it('exports and imports the ranker mode', () => {
+    const exported = createResourceExport('severityRanker', {
+      name: 'Neutral',
+      content: '- Low: hardening',
+      mode: 'neutral',
+    });
+
+    expect(exported.severityRanker.mode).toBe('neutral');
+    expect(parseResourceImport('severityRanker', JSON.stringify(exported)).mode).toBe('neutral');
+  });
+
+  it('imports files exported before modes existed as bug bounty rankers', () => {
+    const legacy = {
+      kind: 'open-kritt-severity-ranker',
+      version: RESOURCE_FILE_VERSION,
+      severityRanker: { name: 'Legacy', description: '', content: '- Critical: compromise' },
+    };
+
+    expect(resourcePayloadFromImport('severityRanker', legacy)).toEqual({
+      name: 'Legacy',
+      description: '',
+      content: '- Critical: compromise',
+      mode: 'bug_bounty',
+    });
+  });
+
+  it('rejects an unknown ranker mode', () => {
+    expect(() =>
+      resourcePayloadFromImport('severityRanker', { name: 'Bad', content: 'rules', mode: 'payout' })
+    ).toThrow('Invalid severity ranker file: severityRanker.mode must be one of: bug_bounty, neutral.');
+  });
+});

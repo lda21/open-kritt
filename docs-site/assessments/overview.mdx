@@ -1,0 +1,366 @@
+---
+title: "Security assessments"
+description: "Combine completed scans and deterministic tool output into one verified OWASP ASVS 5.0.0 report."
+---
+
+A **security assessment** takes one or more completed scans of the same repository
+revision, plus any deterministic tool output you import, and turns them into one report:
+
+- a de-duplicated list of findings, each **independently validated** against the code and
+  ranked on one neutral severity scale;
+- a status for every OWASP ASVS 5.0.0 requirement at the selected level (1, 2 or 3:
+  70, 253 or 345 requirements) - `pass`, `fail`, `not_applicable` or `not_tested`;
+- a coverage view of the files no scan or tool looked at;
+- an **assurance statement** that never claims more than the evidence supports.
+
+An assessment only reads its member scans; it never changes them. Everything it produces is
+stored in its own tables. Assessments are created and controlled through the
+[API](/assessments/api-reference); the web UI shows them read-only (see
+[Viewing assessments in the UI](#viewing-assessments-in-the-ui)).
+
+<Note>
+  An assessment is static analysis of one revision. It does not test the running system,
+  its deployment or operational processes. See [limitations](/assessments/limitations).
+</Note>
+
+## Viewing assessments in the UI
+
+The **Assessments** page (under *Operate*, after *Scans*) lists every assessment with its
+target, status, stage, number of member scans, model, ASVS level and dates. It is read-only:
+creating, stopping and resuming an assessment is done through the API.
+
+Open an assessment to see:
+
+- **Summary**: the assurance statement (shown in red while assurance is not established, with
+  the outcome, the reasons and the limitations), requirement status counts, findings by
+  verdict, a per-chapter table, the member scans and imported tool runs, and the model
+  configuration.
+- **Findings**: the ranked findings with filters for verdict, impact level and text. Expand a
+  row for the summary, verdict and severity reasoning, recommendation, location, CWE, which
+  workflows, tools and scans reported it, and the findings merged into it.
+- **Requirements**: every ASVS requirement with filters for status, chapter, follow-up (needs
+  runtime, needs human, mapping conflict) and text. Expand a row for the requirement text,
+  rationale, evidence and linked findings.
+- **Coverage & run**: surface coverage per category with the uncovered files, and job
+  statistics per stage.
+
+While an assessment has no report yet (pending, running, stopped or failed), the page shows its
+status, current stage, job progress and any error, and refreshes automatically. Once the report
+exists, **Download Markdown** saves the same report as `GET /api/assessments/:id/report?format=markdown`.
+
+## Member scans
+
+Every member scan must exist, be `completed`, and target the **same repository and the same
+commit**. One to 50 scans can be combined, for example several workflows that each cover a
+different part of the attack surface. The first member scan's checkout is the code the
+assessment verifies evidence against.
+
+From each member scan, the assessment collects the findings the scan kept after its own
+de-duplication (findings a scan never de-duplicated are collected too).
+
+## Stages
+
+The engine works through fixed stages. Every unit of work is a job row, so a completed job
+is never rerun and an interrupted engine resumes where it stopped.
+
+| Stage | Kind | What happens |
+| --- | --- | --- |
+| `collect` | deterministic | Normalizes the member-scan findings into one contract (title, class, CWE, ASVS ids, locations, preconditions). Re-checks that every member scan is still completed and on the same revision. |
+| `tool_normalize` | deterministic | Parses the imported [tool output](/assessments/deterministic-tools) into findings. Secret-bearing fields are removed again before anything is stored. |
+| `dedupe` | model | Merges findings that share one root cause. An exact pass always merges findings with the same fingerprint (normalized path, 10-line bucket, CWE and class; for tool findings also rule, component and version). Candidate groups of up to 25 findings are then confirmed by the model. See [de-duplication](#de-duplication). |
+| `validation` | model | One job per de-duplicated finding: an independent validator re-derives the issue from the code. Tool advisories for one component in one manifest share a job (up to 8 per job). |
+| `ranking` | model | Ranks validated findings with the [neutral severity ranker](/severity-ranker/neutral-mode), 20 at a time, into one unique, consecutive order. |
+| `applicability` | model | One job: builds a technology profile and decides for every ASVS section whether it applies. |
+| `requirements` | model | One job per applicable (or undecided) ASVS section: a status, verification method, evidence and rationale per requirement. The deterministic [decision rules](#requirement-decision-rules) then set the stored status. |
+| `surface` | deterministic | Classifies every first-party file and marks the files no scan, finding, tool or evidence mentioned. |
+| `report` | deterministic | Builds the JSON report, the Markdown rendering and the assurance statement. |
+
+### Stage switches
+
+`configuration.stages` turns model work off per stage. All switches default to `true`.
+
+| Switch | Effect when `false` |
+| --- | --- |
+| `dedupe` | Only the exact, deterministic pass merges findings. |
+| `validation` | No finding is validated, so findings stay `not_validated` and block `pass` decisions on the requirements they map to. |
+| `ranking` | Findings are not ranked. |
+| `requirements` | Neither `applicability` nor `requirements` runs. Consolidation still runs, so every requirement is `not_tested` with reason `not_assessed` unless a confirmed finding makes it `fail`. |
+
+### Job limit
+
+`jobLimit` (default 300, at most 5,000) caps the number of **model jobs** in the
+assessment. Retries of a job do not count again. When a stage is planned, the engine keeps
+back enough jobs for the later enabled stages (one for applicability, one per ASVS section
+for requirements, and one ranking batch per 20 findings). Work that does not fit is recorded as
+skipped: findings stay `not_validated`, and requirements of skipped sections become
+`not_tested` with reason `not_assessed`. Validation takes the most promising findings
+first: higher confidence, then findings reported by more workflows or tools.
+
+## Statuses
+
+| Status | Meaning |
+| --- | --- |
+| `pending` | Waiting for an engine worker. |
+| `running` | A worker is processing the current `stage`. |
+| `completed` | The report is available. |
+| `failed` | An unrecoverable error stopped the assessment; `error` says why. |
+| `stopped` | Paused by a user, or created with `"autoStart": false`. |
+
+You can change the status with `PATCH`:
+
+| From | To | Effect |
+| --- | --- | --- |
+| `pending`, `running` | `stopped` | The engine stops before the next job. A job that is already running finishes. |
+| `stopped` | `pending` | Resumes from the current stage. |
+| `failed` | `pending` | Retries: the failed jobs of the current stage run again, except jobs the provider blocked under its cyber-safety policy (see below). |
+
+A `completed` assessment cannot change status. Completed, failed and stopped assessments can
+be deleted when none of their jobs is running.
+
+### Failures and retries
+
+Model jobs follow the same retry policy as scan post-processing. Output that is not valid
+JSON or does not match the job's schema is retried with bounded
+[validation feedback](/scan-results/job-audit-logs#validation-feedback-on-retries)
+(`ENGINE_RETRY_COUNT`, default 2). Provider safety blocks are retried only up to
+`ENGINE_CYBER_SAFETY_RETRY_COUNT` (default 0).
+
+Rate limits use the same backoff as scans: a limited job waits one minute, doubling with each
+deferral of that job, up to 10 minutes for rate limits and 30 minutes for quota and subagent
+limits. A provider `retry-after` within that cap is honoured; a longer quota window is
+probed every 30 minutes, because providers can reset a window early. When the limit is on
+the provider account (`rate_limited`, `account_quota_limited`), every other pending model
+job of the assessment waits for the same window, without counting a deferral of its own, so
+jobs do not start only to be limited in turn. A job fails after 400 deferrals, which at the
+quota backoff covers a weekly subscription window. Capacity throttles (`provider_throttled`,
+`subagent_limited`) defer only the job that hit them.
+
+Failures that no other job could avoid fail the whole assessment: missing or changed member
+scans, provider authentication, configuration, quota, model access or model availability
+errors, and errors in a deterministic stage. A model job that fails for another reason is
+marked `failed`; what it would have decided is treated as not assessed.
+
+A provider cyber-safety block, once its retries are used, stops the assessment as it stops
+a scan: the job is recorded as failed, and the assessment fails with the provider's message
+so an operator can review it. Resuming the assessment (`failed` to `pending`) does not
+resend the blocked job; it stays failed and its decision is treated as not assessed, and the
+other jobs continue.
+
+### Checkpoints and resuming
+
+Each job's outcome is stored when the job finishes, so the job is the unit of work that is
+kept. After an engine restart, jobs that were running are requeued and run again; completed
+jobs are never rerun. Stopping and resuming, quota waits and retries after a failure all
+continue from the stored jobs, and the job limit counts every model job created, so a resumed
+assessment does not plan more work than the limit allows. A new assessment over the same
+scans does not reuse another assessment's jobs.
+
+Every model attempt is recorded in the [job audit trail](/scan-results/job-audit-logs) with
+the assessment id.
+
+## De-duplication
+
+Candidate pairs for the model are:
+
+- findings in the same file within 15 lines of each other;
+- findings with the same CWE family in the same file;
+- findings with the same CWE that cite a common file (in their location or evidence), such as
+  a route definition and its handler;
+- `missing_control` findings with the same CWE anywhere in the repository;
+- findings that cite the same advisory id (GitHub advisory or CVE id), in a tool's structured
+  fields or anywhere in an analysis finding's text, so a workflow finding and a tool advisory
+  for the same issue meet;
+- a `vulnerable_component` finding that names a component a tool reported, and that tool's
+  findings for the component.
+
+Findings about two different known components are never candidates. A component is known for
+a tool finding from its structured fields, and for a `vulnerable_component` analysis finding
+when its title or summary names a component that a tool reported. If the model still puts
+different components in one cluster, the answer is sent back as retry feedback; after the
+last attempt that cluster is not merged.
+
+Groups larger than 25 are split into blocks that keep findings with the same CWE together.
+
+The report lists every finding merged into a canonical finding under **Merged duplicates**,
+with its title, CWE, source and location, so an issue named only by a merged finding stays
+visible.
+
+## Finding validation
+
+The validator receives only the **claim**: title, summary, class, CWE, ASVS requirement ids,
+primary location, evidence locations, preconditions and assumptions. It does not see the
+original explanation, attack scenario or trigger flow, so it has to re-derive them from the
+code. It also receives the assessment's `deploymentContext`, if any, as an untrusted
+description of the deployment and of intended behaviour (see
+[operator context](#operator-context)). It returns one verdict:
+
+| Verdict | Meaning |
+| --- | --- |
+| `confirmed` | The issue exists as claimed. Needs at least one evidence item the engine can verify; otherwise it is downgraded to `inconclusive` with the reason recorded. |
+| `false_positive` | The claim does not hold. The finding stays in the report with its verdict but no longer affects requirement decisions, and it is not ranked. |
+| `needs_runtime` | Only a running system can settle it. |
+| `needs_human` | Needs a person, for example to check a process or a deployment fact. |
+| `inconclusive` | The validator could not decide. |
+
+CWE and ASVS ids in the validator's answer are checked against the bundled catalog; invalid
+ids are sent back as retry feedback and dropped after the last attempt.
+
+Tool advisories for one component in one manifest are validated together, up to 8 per job.
+The validator works out once how the application declares and uses the component, then
+returns one result per advisory. Each result is checked like a single answer, and problems
+are sent back as retry feedback prefixed with the finding id. After the last attempt, results
+that pass are kept and advisories without a result are recorded as failed.
+
+### Security impact test
+
+A defect is validated as a security weakness only if untrusted input or an untrusted actor can
+use it to affect confidentiality, integrity, availability or accountability, or if it removes
+or weakens a security control. Correctness or robustness defects that only an operator, the
+build or the environment can trigger (startup ordering, an operator setting a bad value, two
+legitimate requests racing without anyone gaining anything) are `false_positive`. Crashes or
+resource exhaustion that an untrusted actor can trigger pass the test.
+
+### Vulnerable components
+
+For component claims the validator answers two separate questions:
+
+| Field | Values | Question |
+| --- | --- | --- |
+| `component_affected` | `yes`, `no`, `unknown` (`not_applicable` for other claims) | Does the version that ships fall inside the advisory's affected range? |
+| `reachable` | `yes`, `no`, `unknown` | Does attacker-influenced input reach the affected functionality? |
+
+An affected version that ships is a real weakness of the dependency set even when its
+affected functionality is not reached: it is `confirmed` with `reachable: no`, and the ranker
+rates it as component hygiene rather than as an exploitable flaw. `false_positive` is kept for
+claims where the affected version does not ship or the advisory does not concern the
+component. A `false_positive` answer with `component_affected: yes` is sent back as retry
+feedback; after the last attempt the engine records it as `confirmed` (or `inconclusive`
+without verified evidence) and keeps the model's original verdict in `model_verdict`.
+
+### Operator context
+
+`deploymentContext` lets you describe how the application is deployed and how it is meant to
+behave, for example that an interface is served only on an internal network or that a record
+type is shared by design. The validation, ranking, applicability and requirement stages
+receive it. Models treat it as an untrusted description: it can explain why a behaviour is
+intended or why a precondition holds, but a control is only credited when the code shows it.
+Intended behaviour is still a weakness when it lets a user act beyond what the stated design
+allows them.
+
+## Evidence verification
+
+Models cite evidence; the engine checks every item itself against an untouched copy of the
+code that no runner can write to. Unverified evidence never counts.
+
+- **`location`** items cite a repository-relative path, a line range and a snippet. The path
+  must resolve (symlinks included) to a regular, non-binary file inside the checkout, and the
+  whitespace-normalized snippet (at least 8 characters) must occur within three lines of the
+  cited range. `..` segments and paths that escape the checkout are rejected.
+- **`search`** items give a regular expression, a path glob and an expectation (`match` or
+  `no_match`). The engine runs the search itself over first-party files (version control,
+  vendored dependency and build directories, symlinks, binaries and files over 2 MiB are
+  skipped) under a byte budget and a timeout, in a separate process. Patterns are limited to
+  256 characters, with no backreferences and no nested repetition. `match` is verified by at
+  least one matching file; `no_match` only by a complete search that scanned at least one
+  file and matched nothing.
+
+If the engine cannot prepare the evidence copy, every item is `unverifiable`, which counts as
+unverified: nothing can be confirmed, passed or judged not applicable.
+
+## Requirement decision rules
+
+A finding maps to a requirement when the finding names the requirement's ASVS id, or, when
+it names none, when its CWE is linked to the requirement in the ASVS catalog. A finding the
+model related to the requirement in the `requirements` stage counts as well. A finding is
+**open** unless its verdict is `false_positive`; an open finding that is not `confirmed` is
+**unresolved** (`not_validated`, `needs_runtime`, `needs_human` or `inconclusive`).
+
+A CWE link is coarse. In a section that the applicability stage judged not applicable with
+verified `search` evidence, findings that reach a requirement **only through their CWE** do
+not override the section decision. The requirement stays `not_applicable`, the findings are
+listed in the requirement's `mappingConflicts`, its `needsHuman` flag is set with the source
+`mapping_conflict`, and the report lists it under **Mapping conflicts for review**. A finding
+that names the requirement's ASVS id still applies in full.
+
+The stored status is decided in this order; the first rule that applies wins:
+
+1. **`fail`** - a `confirmed` finding maps to the requirement, or the model said `fail` and at
+   least one of its evidence items is verified.
+2. **`not_tested`, reason `evidence_unverifiable`** - the engine could not read the code.
+3. **`not_applicable`** - the applicability stage judged the section not applicable with at
+   least one verified `search` item, or the model said `not_applicable` with a rationale and
+   verified evidence. A requirement that an unresolved finding maps to is never
+   `not_applicable`; it falls through to `not_tested`. Findings mapped only by CWE in a
+   not-applicable section are recorded as mapping conflicts instead (see above).
+4. **`not_tested`, reason `not_assessed`** - the section was not assessed (job limit,
+   requirements stage disabled, or its job failed).
+5. **`pass`** - the model said `pass`, its verification method is `static` or `tool`, at least
+   one evidence item is verified, and no unresolved finding maps to the requirement.
+6. **`not_tested`** with the most specific reason:
+   - `needs_runtime` - the method is `runtime`, or an open finding needs runtime verification;
+   - `needs_human` - the method is `human`, or an open finding needs a person, or the
+     requirement is about documentation, policy, inventory, review or process and nothing
+     else blocked it;
+   - `insufficient_evidence` - everything else, with the details (for example "model status
+     pass had no verified evidence" or the ids of the unresolved findings).
+
+A model's statement on its own never produces `pass` or `not_applicable`. Every requirement
+also carries `needsRuntime` and `needsHuman` flags, the sources of the `needsHuman` flag,
+the model's own status, the mapped finding ids, any `mappingConflicts`, the verified evidence
+and `decidedBy` (`deterministic`, `model` or `model+verified-evidence`).
+
+## Surface coverage
+
+The `surface` stage classifies every first-party file as source, configuration, manifest,
+infrastructure, CI, documentation, test or asset. A file is **covered** when any member-scan
+step result, finding, tool finding, or validation or requirement evidence mentions its path,
+including `path:line` citations, names with a leading dot such as `.dockerignore`, and
+conventional names without an extension such as `Dockerfile` or `Makefile`. A bare file name
+counts only when no other file has the same name. The report lists
+uncovered source, configuration, manifest and infrastructure files, so you can see which
+parts of the code base nothing looked at. It also counts the analysis units each member scan
+recorded, by origin (`inventory` or `completeness_check`), when the scan's workflow records
+them.
+
+The stage also computes a SHA-256 digest over the path, size and content of every file in the
+evidence copy (up to 512 MiB). Local repositories are scanned as snapshots without a commit,
+so the report identifies them by this digest, for example "local snapshot (content SHA-256
+3f2a…)". Scans of a Git repository carry their commit.
+
+## The assurance statement
+
+The report says that the assessed requirements are fully covered **only** when all of these
+hold:
+
+- the engine could read the code;
+- every applicable requirement at the selected level is `pass` or `fail`, and none is
+  `not_tested`;
+- every `pass` and `fail` decision has verified evidence;
+- at least one requirement is applicable.
+
+Otherwise it states: "Comprehensive assurance is NOT established for OWASP ASVS 5.0.0 level
+N on revision R." and lists every reason, such as the number of `not_tested` requirements
+per reason. Even when established, the statement is limited to static analysis of that
+revision.
+
+Full coverage is not conformance. An **outcome** line follows the statement in every report:
+
+| Case | Outcome |
+| --- | --- |
+| Any applicable requirement fails | "F applicable requirement(s) fail with verified evidence, so the application does not meet OWASP ASVS 5.0.0 level N." |
+| Coverage complete and nothing fails | The application meets the assessed requirements, within the limits of static analysis. |
+| Nothing fails, coverage incomplete | Conformance is not shown. |
+
+The JSON report carries the same information in `assurance.failing_requirements`,
+`assurance.meets_level` and `assurance.outcome`.
+
+## Engine settings
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `ENGINE_ASSESSMENT_WORKERS` | `1` | How many engine worker threads may run assessment work at the same time (0 disables assessments). Also the **Assessment workers** setting, applied live. Assessment jobs run on the scan worker pool, alternating with scan work, so they share its capacity and admission checks: the effective concurrency is at most the engine worker count and what memory admission allows. Ranking always runs one job at a time. More workers shorten an assessment without changing the total work or quota it uses; they raise the rate at which a subscription is used. |
+| `ENGINE_RETRY_COUNT` | `2` | Retries of a model job after invalid output. |
+| `ENGINE_CYBER_SAFETY_RETRY_COUNT` | `0` | Retries after a provider safety block. |
+| `ENGINE_CWE_CATALOG_PATH` | unset | Optional MITRE CWE XML or CSV export; CWE ids found in it are reported as known instead of unverified. |
+
+Next: [API reference](/assessments/api-reference).

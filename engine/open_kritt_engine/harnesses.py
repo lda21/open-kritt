@@ -1451,11 +1451,13 @@ def _collect_json_text_candidates(value: Any) -> list[str]:
     return candidates
 
 
-def _extract_json_from_cursor_json(stdout: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
+def _extract_json_from_cursor_json(
+    stdout: str, schema: dict[str, Any] | None = None
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
     try:
         wrapper = json.loads(stdout)
     except json.JSONDecodeError:
-        return _parse_json_text(stdout), None
+        return _parse_json_text(stdout, schema), None
     usage = None
     if isinstance(wrapper, dict):
         usage = {
@@ -1464,12 +1466,12 @@ def _extract_json_from_cursor_json(stdout: str) -> tuple[dict[str, Any], dict[st
             if wrapper.get(key) is not None
         } or None
     try:
-        return _extract_json(wrapper), usage
+        return _extract_json(wrapper, schema), usage
     except HarnessError as exc:
         last_error: Exception = exc
         for candidate in reversed(_collect_json_text_candidates(wrapper)):
             try:
-                return _parse_json_text(candidate), usage
+                return _parse_json_text(candidate, schema), usage
             except (HarnessError, json.JSONDecodeError) as parse_exc:
                 last_error = parse_exc
         if last_error is exc:
@@ -2084,7 +2086,7 @@ class ClaudeHarness:
                 output_artifact=process_output,
             )
         try:
-            payload = _extract_json(wrapper)
+            payload = _extract_json(wrapper, schema)
         except (HarnessError, json.JSONDecodeError) as exc:
             raise HarnessError(
                 "Claude did not return a usable structured response.",
@@ -2191,7 +2193,7 @@ class CursorHarness:
         proc = _run_process(cmd, prompt, repo_dir, self.timeout_seconds, env=actual_env)
         process_output = _process_output(proc)
         try:
-            payload, usage = _extract_json_from_cursor_json(proc.stdout)
+            payload, usage = _extract_json_from_cursor_json(proc.stdout, schema)
         except (HarnessError, json.JSONDecodeError) as exc:
             raise HarnessError(
                 "Cursor did not return a usable structured response.",
@@ -2235,11 +2237,13 @@ def _grok_json_schema(schema: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in schema.items() if key != "$schema"}
 
 
-def _extract_json_from_grok_json(stdout: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
+def _extract_json_from_grok_json(
+    stdout: str, schema: dict[str, Any] | None = None
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
     try:
         wrapper = json.loads(stdout)
     except json.JSONDecodeError:
-        return _parse_json_text(stdout), None
+        return _parse_json_text(stdout, schema), None
     if isinstance(wrapper, dict) and wrapper.get("type") == "error":
         raise _classified_harness_error(
             json.dumps(wrapper),
@@ -2254,12 +2258,12 @@ def _extract_json_from_grok_json(stdout: str) -> tuple[dict[str, Any], dict[str,
             if wrapper.get(key) is not None
         } or None
     try:
-        return _extract_json(wrapper), usage
+        return _extract_json(wrapper, schema), usage
     except HarnessError as exc:
         last_error: Exception = exc
         for candidate in reversed(_collect_json_text_candidates(wrapper)):
             try:
-                return _parse_json_text(candidate), usage
+                return _parse_json_text(candidate, schema), usage
             except (HarnessError, json.JSONDecodeError) as parse_exc:
                 last_error = parse_exc
         raise HarnessError(
@@ -2372,7 +2376,7 @@ class GrokBuildHarness:
                 },
             )
             try:
-                payload, usage = _extract_json_from_grok_json(proc.stdout)
+                payload, usage = _extract_json_from_grok_json(proc.stdout, schema)
             except HarnessError as exc:
                 raise _harness_error_with_output(exc, process_output) from exc
             except json.JSONDecodeError as exc:

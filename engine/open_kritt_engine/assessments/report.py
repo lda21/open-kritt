@@ -1,0 +1,745 @@
+"""Assessment report: JSON document plus Markdown rendering, and the assurance statement.
+
+The assurance statement may say that the assessed requirements are fully
+covered only when every applicable requirement at the selected level is
+``pass`` or ``fail`` with verified evidence and none is ``not_tested``.
+Otherwise it says that comprehensive assurance is NOT established and lists
+why. Separately, the outcome says how many applicable requirements fail: the
+application meets the level only when coverage is complete and none fails. It
+never claims more than the consolidated statuses support.
+
+The revision is the scanned commit. Local snapshots carry no commit, so the
+report identifies them by the content digest the surface stage computed.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from typing import Any
+
+from ..repository import LOCAL_SNAPSHOT_REVISION
+from .catalog import AsvsCatalog
+from .evidence import verified_count
+from .normalize import bounded_text
+from .requirements import NOT_TESTED_REASONS, REQUIREMENT_STATUSES
+
+REPORT_VERSION = 1
+IMPACT_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "informational": 4}
+NOT_TESTED_LABELS = {
+    "needs_runtime": "Needs runtime verification",
+    "needs_human": "Needs human verification",
+    "not_assessed": "Not assessed",
+    "insufficient_evidence": "Insufficient evidence",
+    "evidence_unverifiable": "Evidence unverifiable",
+}
+STATIC_LIMITATIONS = (
+    "Static analysis of one repository revision; the running system, its deployment and operational processes "
+    "were not tested.",
+    "Findings and requirement decisions come from automated analysis with deterministic evidence checks; a pass "
+    "means verified evidence of the control was found, not that the control is free of defects.",
+)
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _has_verified_evidence(row: dict[str, Any]) -> bool:
+    return verified_count(row.get("evidence") or []) > 0
+
+
+def status_counts(requirements: list[dict[str, Any]]) -> dict[str, int]:
+    counts = Counter(row.get("status") for row in requirements)
+    return {status: counts.get(status, 0) for status in REQUIREMENT_STATUSES}
+
+
+def not_tested_counts(requirements: list[dict[str, Any]]) -> dict[str, int]:
+    counts = Counter(row.get("reason") for row in requirements if row.get("status") == "not_tested")
+    return {reason: counts.get(reason, 0) for reason in NOT_TESTED_REASONS}
+
+
+def _usage_tokens(usage: Any) -> dict[str, int]:
+    totals: Counter[str] = Counter()
+    if not isinstance(usage, dict):
+        return {}
+    sources = [usage]
+    if isinstance(usage.get("usage"), dict):
+        sources.append(usage["usage"])
+    for source in sources:
+        for key, value in source.items():
+            if "token" in str(key) and isinstance(value, int | float) and not isinstance(value, bool):
+                totals[str(key)] += int(value)
+    return dict(totals)
+
+
+def job_statistics(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Per-stage job counts, attempts, run time and token totals (plan rows excluded)."""
+
+    stages: dict[str, dict[str, Any]] = {}
+    for job in jobs:
+        if job.get("kind") == "plan":
+            continue
+        stage = str(job.get("stage"))
+        stats = stages.setdefault(
+            stage,
+            {
+                "stage": stage,
+                "jobs": 0,
+                "by_status": Counter(),
+                "model_jobs": 0,
+                "attempts": 0,
+                "run_time_ms": 0,
+                "tokens": Counter(),
+            },
+        )
+        stats["jobs"] += 1
+        stats["by_status"][str(job.get("status"))] += 1
+        if job.get("kind") == "model":
+            stats["model_jobs"] += 1
+        stats["attempts"] += int(job.get("attempts") or 0)
+        stats["run_time_ms"] += int(job.get("run_time_ms") or 0)
+        stats["tokens"].update(_usage_tokens(job.get("raw_token_usage")))
+    out = []
+    for stats in stages.values():
+        out.append({**stats, "by_status": dict(stats["by_status"]), "tokens": dict(stats["tokens"])})
+    return out
+
+
+def assurance_statement(
+    requirements: list[dict[str, Any]],
+    *,
+    level: int,
+    evidence_available: bool,
+    revision: str,
+) -> dict[str, Any]:
+    """Decide and word the assurance statement. Pure."""
+
+    counts = status_counts(requirements)
+    applicable = [row for row in requirements if row.get("status") != "not_applicable"]
+    not_tested = [row for row in applicable if row.get("status") == "not_tested"]
+    unsupported = [
+        row for row in applicable if row.get("status") in ("pass", "fail") and not _has_verified_evidence(row)
+    ]
+    reasons: list[str] = []
+    if not requirements:
+        reasons.append(f"no ASVS level {level} requirement was consolidated")
+    if not evidence_available:
+        reasons.append("the engine could not read the workspace, so no evidence could be verified")
+    if not_tested:
+        by_reason = not_tested_counts(requirements)
+        detail = ", ".join(
+            f"{count} {NOT_TESTED_LABELS[reason].lower()}" for reason, count in by_reason.items() if count
+        )
+        reasons.append(f"{len(not_tested)} applicable requirement(s) are not tested ({detail})")
+    if unsupported:
+        reasons.append(f"{len(unsupported)} requirement decision(s) lack verified evidence")
+    if requirements and not applicable:
+        reasons.append("every requirement was judged not applicable; nothing was verified")
+    established = not reasons
+    scope = f"OWASP ASVS 5.0.0 level {level}"
+    failing = sum(1 for row in applicable if row.get("status") == "fail")
+    meets_level = established and failing == 0
+    if failing:
+        outcome = (
+            f"{failing} applicable requirement(s) fail with verified evidence, so the application does not meet "
+            f"{scope}."
+        )
+    elif meets_level:
+        outcome = (
+            f"No applicable requirement fails; within the limits of static analysis, the application meets the "
+            f"assessed {scope} requirements."
+        )
+    else:
+        outcome = (
+            f"No applicable requirement fails, but not every applicable requirement was decided, so conformance "
+            f"with {scope} is not shown."
+        )
+    if established:
+        statement = (
+            f"All {len(applicable)} applicable {scope} requirements were decided as pass or fail with verified "
+            f"evidence ({counts['pass']} pass, {counts['fail']} fail; {counts['not_applicable']} not applicable "
+            f"with verified evidence). Within the limits of static analysis of revision {revision}, the assessed "
+            "requirements are fully covered."
+        )
+    else:
+        statement = f"Comprehensive assurance is NOT established for {scope} on revision {revision}."
+    return {
+        "established": established,
+        "statement": statement,
+        "reasons": reasons,
+        "scope": scope,
+        "failing_requirements": failing,
+        "meets_level": meets_level,
+        "outcome": outcome,
+    }
+
+
+def report_revision(commit_sha: Any, surface: dict[str, Any] | None) -> str:
+    """The scanned commit, or the content digest of a local snapshot when no commit is known."""
+
+    commit = str(commit_sha or "").strip()
+    if commit and commit != LOCAL_SNAPSHOT_REVISION:
+        return commit
+    snapshot = (surface or {}).get("snapshot") if isinstance(surface, dict) else None
+    if isinstance(snapshot, dict) and snapshot.get("sha256"):
+        partial = "" if snapshot.get("complete") else ", partial"
+        return f"local snapshot (content SHA-256 {str(snapshot['sha256'])[:16]}{partial})"
+    return commit or "HEAD"
+
+
+def _finding_location(finding: dict[str, Any]) -> str:
+    path = str(finding.get("file_path") or "")
+    line = int(finding.get("line") or 0)
+    return f"{path}:{line}" if path and line > 0 else path
+
+
+def _provenance(record: dict[str, Any], members: list[dict[str, Any]], tool_names: dict[int, str]) -> dict[str, Any]:
+    workflows: set[str] = set()
+    tools: set[str] = set()
+    scans: set[int] = set()
+    for member in [record, *members]:
+        if member.get("source_kind") == "tool_finding":
+            tool_run_id = member.get("source_tool_run_id")
+            tools.add(tool_names.get(int(tool_run_id), "tool") if tool_run_id is not None else "tool")
+        else:
+            if member.get("source_workflow_name"):
+                workflows.add(str(member["source_workflow_name"]))
+            if member.get("source_scan_id") is not None:
+                scans.add(int(member["source_scan_id"]))
+    return {
+        "workflows": sorted(workflows),
+        "tools": sorted(tools),
+        "scan_ids": sorted(scans),
+        "member_finding_ids": sorted(int(member["id"]) for member in members),
+    }
+
+
+def _merged_findings(members: list[dict[str, Any]], tool_names: dict[int, str]) -> list[dict[str, Any]]:
+    """Members merged into a canonical finding, so a reader can see every issue the cluster names."""
+
+    out = []
+    for member in sorted(members, key=lambda item: int(item["id"])):
+        finding = member.get("finding") if isinstance(member.get("finding"), dict) else {}
+        if member.get("source_kind") == "tool_finding":
+            tool_run_id = member.get("source_tool_run_id")
+            source = tool_names.get(int(tool_run_id), "tool") if tool_run_id is not None else "tool"
+        else:
+            source = member.get("source_workflow_name") or "scan"
+        out.append(
+            {
+                "id": int(member["id"]),
+                "title": finding.get("title"),
+                "cwe": member.get("cwe"),
+                "location": _finding_location(finding),
+                "source": source,
+            }
+        )
+    return out
+
+
+def canonical_findings_section(findings: list[dict[str, Any]], tool_runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    tool_names = {
+        int(run["id"]): f"{run.get('tool_name') or 'tool'} {run.get('tool_version') or ''}".strip() for run in tool_runs
+    }
+    members_by_canonical: dict[int, list[dict[str, Any]]] = {}
+    for record in findings:
+        if record.get("is_canonical") is False and record.get("canonical_id") is not None:
+            members_by_canonical.setdefault(int(record["canonical_id"]), []).append(record)
+    out: list[dict[str, Any]] = []
+    for record in findings:
+        if record.get("is_canonical") is False:
+            continue
+        finding = record.get("finding") if isinstance(record.get("finding"), dict) else {}
+        validation = record.get("validation") if isinstance(record.get("validation"), dict) else {}
+        severity = record.get("severity") if isinstance(record.get("severity"), dict) else {}
+        out.append(
+            {
+                "id": int(record["id"]),
+                "rank": record.get("rank"),
+                "impact_level": record.get("impact_level"),
+                "title": finding.get("title"),
+                "summary": validation.get("summary") or finding.get("summary"),
+                "finding_class": record.get("finding_class"),
+                "cwe": record.get("cwe"),
+                "cwe_status": record.get("cwe_status"),
+                "asvs_requirements": list(record.get("asvs_requirements") or []),
+                "verdict": record.get("validation_verdict") or "not_validated",
+                "verdict_reasoning": validation.get("verdict_reasoning"),
+                "verified_evidence_count": validation.get("verified_evidence_count", 0),
+                "location": _finding_location(finding),
+                "evidence_locations": list(finding.get("evidence_locations") or [])[:10],
+                "dedupe_method": record.get("dedupe_method"),
+                "provenance": _provenance(record, members_by_canonical.get(int(record["id"]), []), tool_names),
+                "merged_findings": _merged_findings(members_by_canonical.get(int(record["id"]), []), tool_names),
+                "severity_reasoning": severity.get("reasoning"),
+                "recommendation": finding.get("recommendation"),
+            }
+        )
+    out.sort(
+        key=lambda item: (
+            item["rank"] is None,
+            item["rank"] if item["rank"] is not None else 0,
+            IMPACT_ORDER.get(str(item["impact_level"]), 5),
+            item["id"],
+        )
+    )
+    return out
+
+
+def _chapter_counts(requirements: list[dict[str, Any]], catalog: AsvsCatalog, level: int) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for chapter in catalog.chapters(level):
+        chapter_rows = [row for row in requirements if row.get("chapter_id") == chapter["chapter_id"]]
+        rows.append({**chapter, "total": len(chapter_rows), **status_counts(chapter_rows)})
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# Report
+# ---------------------------------------------------------------------------
+
+
+def build_report(
+    *,
+    assessment: dict[str, Any],
+    member_scans: list[dict[str, Any]],
+    tool_runs: list[dict[str, Any]],
+    findings: list[dict[str, Any]],
+    requirements: list[dict[str, Any]],
+    catalog: AsvsCatalog,
+    surface: dict[str, Any] | None,
+    jobs: list[dict[str, Any]],
+    stage_notes: dict[str, Any],
+    technology_profile: dict[str, Any] | None,
+    evidence_available: bool,
+    generated_at: str,
+) -> dict[str, Any]:
+    level = int(assessment.get("asvs_level") or 2)
+    revision = report_revision(assessment.get("commit_sha"), surface)
+    requirement_text = {requirement.id: requirement for requirement in catalog.requirements(level)}
+    requirement_rows = []
+    for row in requirements:
+        requirement = requirement_text.get(row.get("requirement_id"))
+        requirement_rows.append(
+            {
+                **row,
+                "text": requirement.text if requirement else None,
+                "section_name": requirement.section_name if requirement else None,
+                "chapter_name": requirement.chapter_name if requirement else None,
+            }
+        )
+    canonical = canonical_findings_section(findings, tool_runs)
+    verdicts = Counter(item["verdict"] for item in canonical)
+    return {
+        "report_version": REPORT_VERSION,
+        "generated_at": generated_at,
+        "assessment": {
+            "id": assessment.get("id"),
+            "name": assessment.get("name"),
+            "status": assessment.get("status"),
+            "created_at": str(assessment.get("created_at") or "") or None,
+            "started_at": str(assessment.get("started_at") or "") or None,
+        },
+        "target": {
+            "repo_full": assessment.get("repo_full"),
+            "commit_sha": assessment.get("commit_sha"),
+            "revision": revision,
+            "snapshot": (surface or {}).get("snapshot") if isinstance(surface, dict) else None,
+        },
+        "standard": {**catalog.attribution, "level": level},
+        "model_selection": {
+            "model_provider": assessment.get("model_provider"),
+            "model": assessment.get("model"),
+            "harness": assessment.get("harness"),
+            "thinking_effort": assessment.get("thinking_effort"),
+        },
+        "configuration": assessment.get("configuration") or {},
+        "member_scans": member_scans,
+        "tool_runs": [
+            {
+                "id": run.get("id"),
+                "tool_name": run.get("tool_name"),
+                "tool_version": run.get("tool_version"),
+                "category": run.get("category"),
+                "input_format": run.get("input_format"),
+                "target_description": run.get("target_description"),
+                "status": run.get("status"),
+                "finding_count": run.get("finding_count"),
+                "error": run.get("error"),
+                "summary": run.get("summary") or {},
+            }
+            for run in tool_runs
+        ],
+        "technology_profile": technology_profile,
+        "assurance": assurance_statement(
+            requirement_rows, level=level, evidence_available=evidence_available, revision=revision
+        ),
+        "requirement_counts": {
+            "total": len(requirement_rows),
+            "mapping_conflicts": sum(1 for row in requirement_rows if row.get("mapping_conflicts")),
+            **status_counts(requirement_rows),
+            "not_tested_by_reason": not_tested_counts(requirement_rows),
+            "needs_runtime": sum(1 for row in requirement_rows if row.get("needs_runtime")),
+            "needs_human": sum(1 for row in requirement_rows if row.get("needs_human")),
+        },
+        "chapters": _chapter_counts(requirement_rows, catalog, level),
+        "requirements": requirement_rows,
+        "findings": {
+            "canonical_count": len(canonical),
+            "total_count": len(findings),
+            "by_verdict": dict(sorted(verdicts.items())),
+            "items": canonical,
+        },
+        "surface": surface,
+        "jobs": job_statistics(jobs),
+        "stage_notes": stage_notes,
+        "evidence_available": evidence_available,
+        "limitations": list(STATIC_LIMITATIONS),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Markdown
+# ---------------------------------------------------------------------------
+
+
+def md_cell(value: Any, limit: int = 300) -> str:
+    text = bounded_text(value, limit) if not isinstance(value, list) else ", ".join(str(item) for item in value)
+    text = text.replace("\r", " ").replace("\n", " ").replace("|", "\\|").replace("<", "&lt;").replace(">", "&gt;")
+    return bounded_text(text, limit) or "-"
+
+
+def _table(headers: list[str], rows: list[list[Any]]) -> list[str]:
+    if not rows:
+        return ["_None._", ""]
+    lines = ["| " + " | ".join(headers) + " |", "|" + "|".join("---" for _ in headers) + "|"]
+    lines.extend("| " + " | ".join(md_cell(cell) for cell in row) + " |" for row in rows)
+    lines.append("")
+    return lines
+
+
+def _evidence_paths(row: dict[str, Any], limit: int = 4) -> str:
+    out: list[str] = []
+    for item in row.get("evidence") or []:
+        if not isinstance(item, dict) or item.get("verified") is not True:
+            continue
+        if item.get("kind") == "location":
+            out.append(f"{item.get('path')}:{item.get('line_start')}")
+        else:
+            expectation = item.get("expectation")
+            out.append(f"search {expectation} `{str(item.get('pattern'))[:60]}` in {item.get('path_glob') or '**'}")
+        if len(out) >= limit:
+            break
+    return "; ".join(out)
+
+
+def render_markdown(report: dict[str, Any]) -> str:
+    assessment = report["assessment"]
+    target = report["target"]
+    standard = report["standard"]
+    selection = report["model_selection"]
+    counts = report["requirement_counts"]
+    assurance = report["assurance"]
+    lines: list[str] = [
+        f"# Security assessment: {md_cell(assessment.get('name'), 200)}",
+        "",
+        f"- Target: `{md_cell(target.get('repo_full'), 200)}` at "
+        f"`{md_cell(target.get('revision') or target.get('commit_sha'), 120)}`",
+        f"- Standard: OWASP ASVS {standard.get('version')} level {standard.get('level')}",
+        f"- Model: {md_cell(selection.get('model_provider'))} / {md_cell(selection.get('model'))} via "
+        f"{md_cell(selection.get('harness'))} (effort {md_cell(selection.get('thinking_effort'))})",
+        f"- Generated: {report.get('generated_at')}",
+        "",
+        "## Assurance statement",
+        "",
+        f"**{assurance['statement']}**",
+        "",
+    ]
+    if assurance.get("outcome"):
+        lines.extend([f"Outcome: {assurance['outcome']}", ""])
+    if assurance["reasons"]:
+        lines.append("Reasons:")
+        lines.append("")
+        lines.extend(f"- {reason}" for reason in assurance["reasons"])
+        lines.append("")
+    lines.extend(["Limitations:", ""])
+    lines.extend(f"- {item}" for item in report.get("limitations") or [])
+    lines.append("")
+
+    lines.extend(["## Requirement status", ""])
+    lines.extend(
+        _table(
+            ["Total", "Pass", "Fail", "Not applicable", "Not tested", "Needs runtime", "Needs human"],
+            [
+                [
+                    counts["total"],
+                    counts["pass"],
+                    counts["fail"],
+                    counts["not_applicable"],
+                    counts["not_tested"],
+                    counts["needs_runtime"],
+                    counts["needs_human"],
+                ]
+            ],
+        )
+    )
+    lines.extend(["### By chapter", ""])
+    lines.extend(
+        _table(
+            ["Chapter", "Total", "Pass", "Fail", "N/A", "Not tested"],
+            [
+                [
+                    f"{row['chapter_id']} {row['chapter_name']}",
+                    row["total"],
+                    row["pass"],
+                    row["fail"],
+                    row["not_applicable"],
+                    row["not_tested"],
+                ]
+                for row in report["chapters"]
+            ],
+        )
+    )
+
+    requirements = report["requirements"]
+    lines.extend(["## Failing requirements", ""])
+    lines.extend(
+        _table(
+            ["Requirement", "Text", "Findings", "Decided by", "Rationale"],
+            [
+                [
+                    row["requirement_id"],
+                    row.get("text"),
+                    row.get("finding_ids"),
+                    row.get("decided_by"),
+                    row.get("rationale"),
+                ]
+                for row in requirements
+                if row.get("status") == "fail"
+            ],
+        )
+    )
+    lines.extend(["## Passing requirements (verified evidence)", ""])
+    lines.extend(
+        _table(
+            ["Requirement", "Text", "Verified evidence", "Rationale"],
+            [
+                [row["requirement_id"], row.get("text"), _evidence_paths(row), row.get("rationale")]
+                for row in requirements
+                if row.get("status") == "pass"
+            ],
+        )
+    )
+    lines.extend(["## Not applicable", ""])
+    lines.extend(
+        _table(
+            ["Requirement", "Text", "Verified evidence", "Rationale"],
+            [
+                [row["requirement_id"], row.get("text"), _evidence_paths(row), row.get("rationale")]
+                for row in requirements
+                if row.get("status") == "not_applicable"
+            ],
+        )
+    )
+    conflicts = [row for row in requirements if row.get("mapping_conflicts")]
+    if conflicts:
+        lines.extend(
+            [
+                f"### Mapping conflicts for review ({len(conflicts)})",
+                "",
+                "Findings that reach these requirements only through their CWE, in sections judged not applicable. "
+                "The section decision stands; check whether the finding belongs to the requirement.",
+                "",
+            ]
+        )
+        lines.extend(
+            _table(
+                ["Requirement", "Status", "Findings (verdict, CWE)"],
+                [
+                    [
+                        row["requirement_id"],
+                        row.get("status"),
+                        "; ".join(
+                            f"#{item.get('finding_id')} ({item.get('verdict')}, {item.get('cwe')})"
+                            for item in row["mapping_conflicts"]
+                        ),
+                    ]
+                    for row in conflicts
+                ],
+            )
+        )
+    lines.extend(["## Not tested", ""])
+    for reason in NOT_TESTED_REASONS:
+        rows = [row for row in requirements if row.get("status") == "not_tested" and row.get("reason") == reason]
+        lines.extend([f"### {NOT_TESTED_LABELS[reason]} ({len(rows)})", ""])
+        lines.extend(
+            _table(
+                ["Requirement", "Text", "Detail"],
+                [[row["requirement_id"], row.get("text"), row.get("rationale")] for row in rows],
+            )
+        )
+
+    findings = report["findings"]
+    lines.extend(
+        [
+            "## Findings",
+            "",
+            f"{findings['canonical_count']} canonical finding(s) from {findings['total_count']} collected; "
+            "verdicts: " + (", ".join(f"{key} {value}" for key, value in findings["by_verdict"].items()) or "none"),
+            "",
+        ]
+    )
+    lines.extend(
+        _table(
+            ["Rank", "Severity", "Title", "Class", "CWE", "ASVS", "Verdict", "Found by", "Location"],
+            [
+                [
+                    item.get("rank"),
+                    item.get("impact_level") or "not ranked",
+                    item.get("title"),
+                    item.get("finding_class"),
+                    item.get("cwe"),
+                    item.get("asvs_requirements"),
+                    item.get("verdict"),
+                    item["provenance"]["workflows"] + item["provenance"]["tools"],
+                    item.get("location"),
+                ]
+                for item in findings["items"]
+            ],
+        )
+    )
+    merged = [item for item in findings["items"] if item.get("merged_findings")]
+    if merged:
+        lines.extend(
+            [
+                "### Merged duplicates",
+                "",
+                "Findings merged into a canonical finding. Check them when a cluster may hold more than one issue.",
+                "",
+            ]
+        )
+        lines.extend(
+            _table(
+                ["Canonical", "Merged finding", "CWE", "Found by", "Location"],
+                [
+                    [
+                        f"#{item['id']} {item.get('title') or ''}",
+                        member.get("title"),
+                        member.get("cwe"),
+                        member.get("source"),
+                        member.get("location"),
+                    ]
+                    for item in merged
+                    for member in item["merged_findings"]
+                ],
+            )
+        )
+
+    lines.extend(["## Deterministic tool runs", ""])
+    lines.extend(
+        _table(
+            ["Tool", "Version", "Category", "Format", "Status", "Findings", "Error"],
+            [
+                [
+                    run.get("tool_name"),
+                    run.get("tool_version"),
+                    run.get("category"),
+                    run.get("input_format"),
+                    run.get("status"),
+                    run.get("finding_count"),
+                    run.get("error"),
+                ]
+                for run in report["tool_runs"]
+            ],
+        )
+    )
+    lines.extend(["## Member scans", ""])
+    lines.extend(
+        _table(
+            ["Scan", "Workflows", "Collected findings"],
+            [
+                [scan.get("id"), scan.get("workflow_names"), scan.get("finding_count")]
+                for scan in report["member_scans"]
+            ],
+        )
+    )
+
+    surface = report.get("surface") or {}
+    lines.extend(["## Surface coverage", ""])
+    if surface.get("available"):
+        lines.append(
+            f"{surface['files_covered']} of {surface['files_total']} first-party files are referenced by the member "
+            "scans, findings, evidence or tool results."
+        )
+        lines.append("")
+        lines.extend(
+            _table(
+                ["Category", "Files", "Covered", "Coverage %"],
+                [
+                    [category, stats["total"], stats["covered"], stats.get("coverage_percent")]
+                    for category, stats in surface["by_category"].items()
+                ],
+            )
+        )
+        for category, paths in surface.get("uncovered", {}).items():
+            if paths:
+                total = surface.get("uncovered_counts", {}).get(category, len(paths))
+                lines.append(
+                    f"Uncovered {category} files ({total}): " + ", ".join(f"`{md_cell(p, 200)}`" for p in paths[:50])
+                )
+                lines.append("")
+    else:
+        lines.extend([f"Surface coverage unavailable: {md_cell(surface.get('reason'))}", ""])
+    inventory = surface.get("inventory") or []
+    if inventory:
+        lines.extend(["### Inventory units per member scan", ""])
+        lines.extend(
+            _table(
+                ["Scan", "Inventory units", "Units after completeness check", "Added by completeness check"],
+                [
+                    [
+                        row["scan_id"],
+                        row["inventory_units"],
+                        row["completeness_units"],
+                        row["added_by_completeness_check"],
+                    ]
+                    for row in inventory
+                ],
+            )
+        )
+
+    lines.extend(["## Jobs", ""])
+    lines.extend(
+        _table(
+            ["Stage", "Jobs", "Status", "Attempts", "Run time (s)", "Tokens"],
+            [
+                [
+                    row["stage"],
+                    row["jobs"],
+                    ", ".join(f"{key} {value}" for key, value in sorted(row["by_status"].items())),
+                    row["attempts"],
+                    round(row["run_time_ms"] / 1000, 1),
+                    ", ".join(f"{key} {value}" for key, value in sorted(row["tokens"].items())),
+                ]
+                for row in report["jobs"]
+            ],
+        )
+    )
+    notes = report.get("stage_notes") or {}
+    if notes:
+        lines.extend(["Stage notes:", ""])
+        for stage, note in notes.items():
+            lines.append(f"- {stage}: {md_cell(note, 500)}")
+        lines.append("")
+
+    lines.extend(
+        [
+            "## Attribution",
+            "",
+            f"Requirement text: {standard.get('standard')} {standard.get('version')} "
+            f"({(standard.get('source') or {}).get('repository', '')}), licensed {standard.get('license')}",
+            "",
+        ]
+    )
+    return "\n".join(lines)

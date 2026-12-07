@@ -18,6 +18,7 @@ import modelProvidersRouter from './routes/modelProviders.js';
 import generationsRouter from './routes/generations.js';
 import accountsRouter from './routes/accounts.js';
 import settingsRouter from './routes/settings.js';
+import assessmentsRouter, { ASSESSMENT_TOOL_RUNS_PATH, assessmentToolRunBodyParser } from './routes/assessments.js';
 import { ValidationError } from './lib/validation.js';
 
 export const JSON_BODY_LIMIT_BYTES = 8 * 1024 * 1024;
@@ -69,6 +70,8 @@ export function createApp({ env = process.env } = {}) {
   const app = express();
 
   app.use(cors(corsOptions(env)));
+  // Security assessments hook: tool-output uploads have their own (10 MiB content) limit.
+  app.use(ASSESSMENT_TOOL_RUNS_PATH, assessmentToolRunBodyParser);
   app.use(express.json({ limit: JSON_BODY_LIMIT_BYTES }));
   app.use(
     pinoHttp({
@@ -98,6 +101,7 @@ export function createApp({ env = process.env } = {}) {
   app.use('/api/generations', generationsRouter);
   app.use('/api/accounts', accountsRouter);
   app.use('/api/settings', settingsRouter);
+  app.use('/api/assessments', assessmentsRouter);
 
   // 404 for unknown API routes.
   app.use('/api', (req, res) => res.status(404).json({ error: 'Not found.' }));
