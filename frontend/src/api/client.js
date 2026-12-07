@@ -151,7 +151,20 @@ export const api = {
   scanVulnerabilities: (id) => request(`/scans/${id}/vulnerabilities`),
   exportScanFindings: (id) => download(`/scans/${id}/export`, `scan-${id}-findings.zip`),
   createScan: (body) => request('/scans', { method: 'POST', body }),
-  // security assessments (read-only)
+  // remote repository branches/tags and ref -> commit resolution
+  listRepositoryRefs: (repository) => request('/repositories/refs', { method: 'POST', body: { repository } }),
+  resolveRepositoryRef: (repository, ref, kind) =>
+    request('/repositories/resolve-ref', { method: 'POST', body: { repository, ref, ...(kind ? { kind } : {}) } }),
+  // security assessments
+  createAssessment: (body) => request('/assessments', { method: 'POST', body }),
+  launchAssessment: (body) => request('/assessments/launch', { method: 'POST', body }),
+  assessmentAction: (id, action, scanId) =>
+    request(`/assessments/${encodeURIComponent(id)}/actions`, {
+      method: 'POST',
+      body: { action, ...(scanId ? { scanId } : {}) },
+    }),
+  addAssessmentToolRun: (id, body) =>
+    request(`/assessments/${encodeURIComponent(id)}/tool-runs`, { method: 'POST', body }),
   assessments: ({ page = 1, pageSize = 12 } = {}) =>
     request(`/assessments?${new URLSearchParams({ page: String(page), pageSize: String(pageSize) })}`),
   assessment: (id) => request(`/assessments/${encodeURIComponent(id)}`),

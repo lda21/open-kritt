@@ -8,6 +8,7 @@ import Scans from './pages/Scans.jsx';
 import ScanDetail from './pages/ScanDetail.jsx';
 import Assessments from './pages/Assessments.jsx';
 import AssessmentDetail from './pages/AssessmentDetail.jsx';
+import NewAssessment from './pages/NewAssessment.jsx';
 import VulnerabilityPage from './pages/VulnerabilityPage.jsx';
 import CreateScan from './pages/CreateScan.jsx';
 import PostScripts from './pages/PostScripts.jsx';
@@ -39,6 +40,7 @@ export const router = createBrowserRouter(
         { path: 'scans/:id', element: <ScanDetail /> },
         { path: 'scans/:scanId/vulnerabilities/:vulnId', element: <VulnerabilityPage /> },
         { path: 'assessments', element: <Assessments /> },
+        { path: 'assessments/new', element: <NewAssessment /> },
         { path: 'assessments/:id', element: <AssessmentDetail /> },
         { path: 'settings', element: <Settings /> },
         { path: 'accounts', element: <Accounts /> },

@@ -108,6 +108,14 @@ export function statusMeta(status, reasoning) {
     },
     failed: { label: 'Failed', color: 'var(--fail)', bg: 'var(--fail-bg)', pulse: 'none' },
     stopped: { label: 'Stopped', color: 'var(--stop)', bg: 'var(--stop-bg)', pulse: 'none' },
+    // Security assessments launched with their scans.
+    waiting_for_scans: {
+      label: 'Waiting for scans',
+      color: 'var(--run)',
+      bg: 'var(--run-bg)',
+      pulse: 'okpulse 1.8s ease-in-out infinite',
+    },
+    needs_decision: { label: 'Needs decision', color: 'var(--fail)', bg: 'var(--fail-bg)', pulse: 'none' },
   };
   return map[status] || { label: status, color: 'var(--text-3)', bg: 'var(--surface-2)', pulse: 'none' };
 }

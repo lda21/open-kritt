@@ -3,7 +3,7 @@ import { useState } from 'react';
 import { api } from '../api/client.js';
 import { useFetch } from '../lib/useFetch.js';
 import { usePageChrome } from '../context/ui.jsx';
-import { Spinner, ErrorState, EmptyState, StatusBadge } from '../components/ui.jsx';
+import { Spinner, ErrorState, EmptyState, StatusBadge, Button } from '../components/ui.jsx';
 import Pagination from '../components/Pagination.jsx';
 import { formatDateTime, stageLabel } from '../lib/assessments.js';
 
@@ -27,12 +27,12 @@ export function AssessmentsEmpty() {
       title="No security assessments yet"
       sub={
         <>
-          A security assessment combines completed scans and imported tool output into one verified OWASP ASVS report.
-          Assessments are created through the API; this area shows them read-only. See{' '}
+          A security assessment scans one repository revision with the assessment portfolio and combines the scans and
+          imported tool output into one verified OWASP ASVS report. Start one with <strong>New assessment</strong>. See{' '}
           <a href={DOCS_URL} target="_blank" rel="noreferrer" style={{ color: 'var(--accent)' }}>
             Security assessments
           </a>{' '}
-          in the documentation for how to create one.
+          in the documentation.
         </>
       }
     />
@@ -91,7 +91,7 @@ export function AssessmentsTable({ items }) {
 
 export default function Assessments() {
   const [page, setPage] = useState(1);
-  usePageChrome([{ label: 'Assessments', active: true }], null, []);
+  usePageChrome([{ label: 'Assessments', active: true }], { label: '+ New assessment', to: '/assessments/new' }, []);
   const { data, loading, error, reload } = useFetch(() => api.assessments({ page, pageSize: PAGE_SIZE }), [page], {
     pollMs: 5000,
   });
@@ -99,12 +99,29 @@ export default function Assessments() {
 
   return (
     <div className="assessments-page" style={{ padding: '30px 32px', maxWidth: 1180 }}>
-      <div style={{ marginBottom: 18 }}>
-        <div style={{ fontSize: 27, fontWeight: 600, letterSpacing: '-0.02em' }}>Assessments</div>
-        <div style={{ fontSize: 14, color: 'var(--text-2)', marginTop: 3 }}>
-          {data
-            ? `${data.totalItems} security assessment${data.totalItems === 1 ? '' : 's'} · read-only`
-            : 'Verified OWASP ASVS reports combining several scans.'}
+      <div
+        style={{
+          marginBottom: 18,
+          display: 'flex',
+          alignItems: 'flex-end',
+          justifyContent: 'space-between',
+          gap: 12,
+          flexWrap: 'wrap',
+        }}
+      >
+        <div>
+          <div style={{ fontSize: 27, fontWeight: 600, letterSpacing: '-0.02em' }}>Assessments</div>
+          <div style={{ fontSize: 14, color: 'var(--text-2)', marginTop: 3 }}>
+            {data
+              ? `${data.totalItems} security assessment${data.totalItems === 1 ? '' : 's'}`
+              : 'Verified OWASP ASVS reports combining several scans.'}
+          </div>
+        </div>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <Button variant="ghost" to="/assessments/new?source=existing">
+            From existing scans
+          </Button>
+          <Button to="/assessments/new">New assessment</Button>
         </div>
       </div>
       {loading && !data && <Spinner />}
