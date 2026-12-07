@@ -32,6 +32,7 @@ NON_RETRYABLE_HARNESS_FAILURES = frozenset(
         "auth_failed",
         "configuration_error",
         "cyber_safety_blocked",
+        "input_too_large",
         "invalid_output_schema",
         "invalid_request",
         "model_access_denied",
@@ -62,6 +63,10 @@ HARNESS_FAILURE_MESSAGES = {
         "Use an account with approved cyber access or another provider/model."
     ),
     "harness_failed": "The model process exited without returning a structured result. Review its saved output.",
+    "input_too_large": (
+        "The prompt is longer than the model provider accepts for one request. "
+        "Sending the same prompt again cannot succeed, so it was not retried."
+    ),
     "invalid_output": "The model returned no usable structured draft. Try again or choose another model.",
     "invalid_output_schema": (
         "The model provider rejected open-kritt's generated-output schema. "
@@ -460,6 +465,12 @@ def _classify_harness_output(output: str, *, provider: str | None = None) -> str
         )
     ):
         return "cyber_safety_blocked"
+    # The request itself is too long (Codex: "Input exceeds the maximum length of 1048576
+    # characters", input_error_code input_too_large). An identical retry cannot succeed.
+    if re.search(r'"input_error_code"\s*:\s*"input_too_large"', normalized) or (
+        "input exceeds the maximum length" in normalized
+    ):
+        return "input_too_large"
     if any(
         value in normalized
         for value in (

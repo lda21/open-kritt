@@ -3373,7 +3373,7 @@ def test_post_processing_marks_rate_limited_batch_interrupted(monkeypatch):
     fake_db = FakePostDb()
     processor = PostProcessor(SimpleNamespace(data_dir="/tmp", github_token=None), fake_db)
     monkeypatch.setattr(post_processing_module, "dedupe_batch", lambda _rows: ([], [{"id": 11}]))
-    monkeypatch.setattr(post_processing_module, "build_dedupe_prompt", lambda *_args: "dedupe")
+    monkeypatch.setattr(post_processing_module, "build_dedupe_prompt", lambda *_args, **_kwargs: "dedupe")
     processor._run_harness_with_retries = lambda **_kwargs: (_ for _ in ()).throw(
         PostProcessRateLimited("provider rate limit", retry_after_seconds=25.0)
     )
