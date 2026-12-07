@@ -1,0 +1,47 @@
+{
+  "SchemaVersion": 2,
+  "CreatedAt": "2026-01-02T03:04:05.000000000Z",
+  "ArtifactName": "example/api:1.0.0",
+  "ArtifactType": "container_image",
+  "Metadata": {"OS": {"Family": "debian", "Name": "12.5"}, "ImageID": "sha256:0000000000000000000000000000000000000000000000000000000000000000"},
+  "Results": [
+    {
+      "Target": "example/api:1.0.0 (debian 12.5)",
+      "Class": "os-pkgs",
+      "Type": "debian",
+      "Vulnerabilities": [
+        {
+          "VulnerabilityID": "CVE-2024-0001",
+          "VendorIDs": ["DSA-0000-1"],
+          "PkgID": "libexample1@1.2.3-1",
+          "PkgName": "libexample1",
+          "PkgIdentifier": {"PURL": "pkg:deb/debian/libexample1@1.2.3-1?arch=amd64&distro=debian-12.5"},
+          "InstalledVersion": "1.2.3-1",
+          "FixedVersion": "1.2.3-2",
+          "Status": "fixed",
+          "Title": "libexample: buffer overflow",
+          "Description": "A buffer overflow in libexample.",
+          "Severity": "HIGH",
+          "CweIDs": ["CWE-120"],
+          "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2024-0001"
+        }
+      ]
+    },
+    {
+      "Target": "app/Api.deps.json",
+      "Class": "lang-pkgs",
+      "Type": "dotnet-core",
+      "Vulnerabilities": [
+        {
+          "VulnerabilityID": "GHSA-5crp-9r3c-p9vr",
+          "PkgName": "Newtonsoft.Json",
+          "InstalledVersion": "12.0.1",
+          "FixedVersion": "13.0.1",
+          "Severity": "HIGH",
+          "Title": "Newtonsoft.Json: Improper Handling of Exceptional Conditions",
+          "PrimaryURL": "https://github.com/advisories/GHSA-5crp-9r3c-p9vr"
+        }
+      ]
+    }
+  ]
+}

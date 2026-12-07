@@ -49,8 +49,11 @@ export const TOOL_INPUT_FORMATS = Object.freeze([
   'gitleaks',
   'trivy',
   'npm-audit',
+  'semgrep',
+  'dotnet-vulnerable',
+  'checkov',
 ]);
-export const TOOL_CATEGORIES = Object.freeze(['sca', 'secrets', 'iac', 'sast', 'other']);
+export const TOOL_CATEGORIES = Object.freeze(['sca', 'secrets', 'iac', 'sast', 'container', 'other']);
 export const DEFAULT_TOOL_CATEGORY = Object.freeze({
   sarif: 'other',
   cyclonedx: 'sca',
@@ -58,6 +61,9 @@ export const DEFAULT_TOOL_CATEGORY = Object.freeze({
   gitleaks: 'secrets',
   trivy: 'other',
   'npm-audit': 'sca',
+  semgrep: 'sast',
+  'dotnet-vulnerable': 'sca',
+  checkov: 'iac',
 });
 export const MAX_TOOL_CONTENT_BYTES = 10 * 1024 * 1024;
 // The request may carry the content as an escaped JSON string, which can be up
@@ -458,6 +464,19 @@ export function toolContentShapeError(inputFormat, content) {
       return isObject(content) && content.auditReportVersion === 2 && isObject(content.vulnerabilities)
         ? null
         : 'npm audit content must be `npm audit --json` output with auditReportVersion 2.';
+    case 'semgrep':
+      return isObject(content) && Array.isArray(content.results)
+        ? null
+        : 'Semgrep content must be `semgrep --json` output with a results array.';
+    case 'dotnet-vulnerable':
+      return isObject(content) && Array.isArray(content.projects)
+        ? null
+        : 'dotnet list package content must be `--format json` output with a projects array.';
+    case 'checkov':
+      return (Array.isArray(content) && content.every((item) => isObject(item) && has(item, 'check_type'))) ||
+        (isObject(content) && has(content, 'check_type') && isObject(content.results))
+        ? null
+        : 'Checkov content must be `checkov -o json` output (check_type and results).';
     default:
       return 'Unsupported format.';
   }
@@ -510,6 +529,99 @@ function dropSarifSecretMessages(value, removed) {
     out[key] = dropSarifSecretMessages(item, removed);
   }
   return out;
+}
+
+// Semgrep and Checkov: code-bearing fields, mirrored from the engine (tool_imports.py).
+const SEMGREP_CODE_KEYS = new Set([
+  'lines',
+  'metavars',
+  'dataflow_trace',
+  'fix',
+  'fix_regex',
+  'fixed_lines',
+  'rendered_fix',
+  'extra_extra',
+]);
+const SEMGREP_SECRET_KEYS = new Set(['message', 'fingerprint', 'secret_hash', 'validation_state', 'historical_info']);
+const SEMGREP_COLLECTED_KEYS = ['lines', 'message', 'metavars', 'fix', 'fixed_lines', 'rendered_fix'];
+const SEMGREP_ERROR_DROP = new Set(['message', 'long_msg', 'short_msg', 'spans', 'help']);
+const SEMGREP_SECRET_RULE = /secret|hard-?coded|password|passwd|credential|api-?key|private-?key|token/i;
+const SECRET_CWES = new Set(['CWE-798', 'CWE-259', 'CWE-321']);
+const CHECKOV_CODE_KEYS = new Set(['code_block', 'fixed_definition', 'evaluations', 'entity_tags', 'connected_node']);
+const CHECKOV_SECRET_KEYS = new Set(['details', 'resource', 'resource_address', 'bc_check_id']);
+
+function semgrepCwes(metadata) {
+  const values = Array.isArray(metadata.cwe) ? metadata.cwe : [metadata.cwe];
+  return values.flatMap((value) => {
+    const match = /(?:^|[^0-9])(?:cwe[-_ ]?)?0*(\d{1,5})(?!\d)/i.exec(typeof value === 'string' ? value : '');
+    return match ? [`CWE-${Number(match[1])}`] : [];
+  });
+}
+
+function semgrepSecretLike(result, category) {
+  if (category === 'secrets') return true;
+  const extra = isObject(result.extra) ? result.extra : {};
+  const metadata = isObject(extra.metadata) ? extra.metadata : {};
+  const subcategory = Array.isArray(metadata.subcategory) ? metadata.subcategory : [metadata.subcategory];
+  if (String(metadata.category || '').toLowerCase() === 'secrets') return true;
+  if (subcategory.some((item) => ['secrets', 'secret'].includes(String(item || '').toLowerCase()))) return true;
+  if (SEMGREP_SECRET_RULE.test(String(result.check_id || ''))) return true;
+  return semgrepCwes(metadata).some((cwe) => SECRET_CWES.has(cwe));
+}
+
+function sanitizeSemgrep(raw, category, removed) {
+  if (!isObject(raw)) return raw;
+  const out = { ...raw };
+  if (Array.isArray(raw.results)) {
+    out.results = raw.results.map((result) => {
+      if (!isObject(result) || !isObject(result.extra)) return result;
+      const secretLike = semgrepSecretLike(result, category);
+      if (secretLike) {
+        for (const key of SEMGREP_COLLECTED_KEYS) {
+          if (key in result.extra) collectStrings(result.extra[key], removed);
+        }
+      }
+      const keys = secretLike ? new Set([...SEMGREP_CODE_KEYS, ...SEMGREP_SECRET_KEYS]) : SEMGREP_CODE_KEYS;
+      const extra = dropKeys(result.extra, keys, new Set());
+      if (secretLike) extra.message = SECRET_MESSAGE;
+      return { ...result, extra };
+    });
+  }
+  if (Array.isArray(raw.errors)) {
+    out.errors = raw.errors.map((error) => (isObject(error) ? dropKeys(error, SEMGREP_ERROR_DROP, new Set()) : error));
+  }
+  // Semgrep's placeholder for fields that need a login is not a secret.
+  removed.delete('requires login');
+  return out;
+}
+
+function sanitizeCheckov(raw, removed) {
+  const cleanReport = (report) => {
+    if (!isObject(report) || !isObject(report.results)) return report;
+    const secrets = String(report.check_type || '').toLowerCase() === 'secrets';
+    const results = {};
+    for (const [bucket, records] of Object.entries(report.results)) {
+      if (!Array.isArray(records)) {
+        results[bucket] = records;
+        continue;
+      }
+      results[bucket] = records.map((record) => {
+        if (!isObject(record)) return record;
+        if (secrets) {
+          for (const key of [...CHECKOV_CODE_KEYS, ...CHECKOV_SECRET_KEYS]) {
+            if (key in record) collectStrings(record[key], removed);
+          }
+        }
+        const keys = secrets ? new Set([...CHECKOV_CODE_KEYS, ...CHECKOV_SECRET_KEYS]) : CHECKOV_CODE_KEYS;
+        const row = dropKeys(record, keys, new Set());
+        // The resource of a secrets check embeds a hash of the secret.
+        if (secrets) row.resource = '';
+        return row;
+      });
+    }
+    return { ...report, results };
+  };
+  return Array.isArray(raw) ? raw.map(cleanReport) : cleanReport(raw);
 }
 
 /**
@@ -574,6 +686,10 @@ export function sanitizeToolRaw(inputFormat, raw, { category = null } = {}) {
     value = dropKeys(value, GITLEAKS_SECRET_KEYS, removed);
   } else if (inputFormat === 'trivy') {
     value = dropKeys(value, TRIVY_SECRET_KEYS, removed);
+  } else if (inputFormat === 'semgrep') {
+    value = sanitizeSemgrep(value, category, removed);
+  } else if (inputFormat === 'checkov') {
+    value = sanitizeCheckov(value, removed);
   } else if (inputFormat === 'sarif') {
     value = dropKeys(value, SARIF_ALWAYS_DROP, new Set());
     if (category === 'secrets') {

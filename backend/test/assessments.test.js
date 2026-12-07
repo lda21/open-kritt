@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 import { createApp } from '../src/app.js';
@@ -533,6 +534,91 @@ test('SARIF uploads always lose snippets; secrets-category SARIF also loses mess
   assert.notEqual(result.message.text, sastResult.message.text);
   assert.equal(result.properties.note, REDACTED);
   assert.ok(!JSON.stringify(secrets.sanitized).includes(PLACEHOLDER_SECRET));
+});
+
+const TOOL_FIXTURES = new URL('../../engine/tests/fixtures/assessments/tools/', import.meta.url);
+const toolFixture = (name) => JSON.parse(readFileSync(new URL(name, TOOL_FIXTURES), 'utf8'));
+const FIXTURE_SECRET = 'placeholder-credential-value-0000';
+const SECRET_TRACES = [FIXTURE_SECRET, 'placeholder-metavar-value', 'placeholdersecrethash', 'dev@example.invalid'];
+
+test('semgrep, dotnet-vulnerable and checkov are accepted formats with default categories', () => {
+  assert.deepEqual(
+    ['semgrep', 'dotnet-vulnerable', 'checkov'].map((format) => DEFAULT_TOOL_CATEGORY[format]),
+    ['sast', 'sca', 'iac']
+  );
+  for (const [format, name, category] of [
+    ['semgrep', 'semgrep.json', 'sast'],
+    ['dotnet-vulnerable', 'dotnet-list-vulnerable.json', 'sca'],
+    ['checkov', 'checkov.json', 'iac'],
+  ]) {
+    const input = validateToolRunInput({ toolName: format, format, content: toolFixture(name) });
+    assert.equal(input.inputFormat, format);
+    assert.equal(input.category, category);
+  }
+  const container = validateToolRunInput({
+    toolName: 'trivy',
+    format: 'trivy',
+    category: 'container',
+    content: toolFixture('trivy-image.json'),
+  });
+  assert.equal(container.category, 'container');
+  for (const [format, content] of [
+    ['semgrep', { results: 'x' }],
+    ['dotnet-vulnerable', []],
+    ['checkov', { results: {} }],
+    ['checkov', [{ nope: 1 }]],
+  ]) {
+    assert.throws(() => validateToolRunInput({ toolName: 'x', format, content }), ValidationError, format);
+  }
+});
+
+test('semgrep uploads lose matched lines, metavariables and secret-rule messages', () => {
+  const raw = toolFixture('semgrep.json');
+  const before = structuredClone(raw);
+  const { sanitized, removedCount } = sanitizeToolRaw('semgrep', raw, { category: 'sast' });
+  assert.deepEqual(raw, before, 'the upload is not mutated');
+  assert.ok(removedCount >= 1);
+  const text = JSON.stringify(sanitized);
+  for (const trace of SECRET_TRACES) assert.ok(!text.includes(trace), trace);
+  for (const result of sanitized.results) {
+    assert.ok(!('lines' in result.extra) && !('metavars' in result.extra));
+  }
+  const [sqli, , secret] = sanitized.results;
+  assert.equal(sqli.extra.message, before.results[0].extra.message, 'non-secret messages are kept');
+  assert.equal(sqli.extra.severity, 'ERROR');
+  assert.equal(secret.extra.message, 'Secret detection result; message removed at import.');
+  assert.equal(secret.check_id, before.results[2].check_id);
+  assert.equal(sanitized.results[1].extra.fingerprint, 'requires login', 'unrelated fields are not masked');
+  assert.ok(!('message' in sanitized.errors[0]) && !('spans' in sanitized.errors[0]));
+
+  const asSecrets = sanitizeToolRaw('semgrep', raw, { category: 'secrets' });
+  for (const result of asSecrets.sanitized.results) {
+    assert.equal(result.extra.message, 'Secret detection result; message removed at import.');
+  }
+});
+
+test('checkov uploads lose code blocks and everything that quotes a secret', () => {
+  const raw = toolFixture('checkov.json');
+  const { sanitized, removedCount } = sanitizeToolRaw('checkov', raw);
+  assert.ok(removedCount >= 1);
+  const text = JSON.stringify(sanitized);
+  assert.ok(!text.includes(FIXTURE_SECRET));
+  assert.ok(!text.includes('f1e2d3c4b5a69788'), 'the secret-hash resource is dropped');
+  assert.ok(!text.includes('public-read'), 'code blocks are dropped for every framework');
+  assert.equal(sanitized[0].results.failed_checks[0].check_id, 'CKV_AWS_20');
+  assert.equal(sanitized[0].results.failed_checks[0].resource, 'aws_s3_bucket.logs');
+  assert.equal(sanitized[2].results.failed_checks[0].resource, '');
+  assert.equal(sanitized[2].results.failed_checks[0].file_path, '/infra/vars.tf');
+  const single = sanitizeToolRaw('checkov', raw[2]);
+  assert.ok(!JSON.stringify(single.sanitized).includes(FIXTURE_SECRET));
+});
+
+test('gitleaks SARIF uploads lose snippets, fingerprints and messages', () => {
+  const { sanitized } = sanitizeToolRaw('sarif', toolFixture('gitleaks.sarif'), { category: 'secrets' });
+  const text = JSON.stringify(sanitized);
+  for (const trace of SECRET_TRACES) assert.ok(!text.includes(trace), trace);
+  assert.ok(!text.includes('0123456789abcdef0123456789abcdef01234567'));
+  assert.equal(sanitized.runs[0].results[0].ruleId, 'generic-api-key');
 });
 
 test('other formats are stored unchanged', () => {

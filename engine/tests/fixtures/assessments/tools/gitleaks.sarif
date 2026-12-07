@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "gitleaks",
+          "semanticVersion": "v8.30.1",
+          "informationUri": "https://github.com/gitleaks/gitleaks",
+          "rules": [
+            {"id": "generic-api-key", "name": "Generic API Key", "shortDescription": {"text": "Detected a Generic API Key, potentially exposing access to various services and sensitive operations."}}
+          ]
+        }
+      },
+      "results": [
+        {
+          "ruleId": "generic-api-key",
+          "message": {"text": "generic-api-key has detected secret for file src/Api/appsettings.json."},
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {"uri": "src/Api/appsettings.json"},
+                "region": {"startLine": 9, "startColumn": 5, "endLine": 9, "endColumn": 60, "snippet": {"text": "\"ApiKey\": \"placeholder-credential-value-0000\""}}
+              }
+            }
+          ],
+          "partialFingerprints": {"commitSha": "0123456789abcdef0123456789abcdef01234567", "email": "dev@example.invalid", "author": "Example Dev", "date": "2025-01-02T03:04:05Z", "commitMessage": "add placeholder-credential-value-0000"},
+          "properties": {"tags": ["key", "API", "generic"]}
+        }
+      ]
+    }
+  ]
+}

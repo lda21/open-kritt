@@ -774,6 +774,70 @@ def test_malformed_tool_run_is_marked_failed_and_assessment_continues(repo, tmp_
     assert store.assessments[1]["status"] == "completed"
 
 
+def test_failed_tool_run_error_never_quotes_uploaded_content(repo, tmp_path):
+    store = make_store()
+    secret = "placeholder-credential-value-0000"
+    for run_id, input_format, raw in (
+        (902, "gitleaks", {"findings": secret}),
+        (903, "semgrep", {"results": secret}),
+        (904, "checkov", {"check_type": secret}),
+        (905, "dotnet-vulnerable", {"projects": [secret], "version": 1, "parameters": f"--vulnerable {secret}"}),
+    ):
+        store.tool_runs.append(
+            {
+                "id": run_id,
+                "assessment_id": 1,
+                "tool_name": input_format,
+                "tool_version": None,
+                "category": "secrets" if input_format == "gitleaks" else "other",
+                "input_format": input_format,
+                "target_description": None,
+                "status": "pending",
+                "error": None,
+                "finding_count": 0,
+                "summary": {},
+                "raw": raw,
+            }
+        )
+    processor, _ = make_processor(store, repo, tmp_path)
+    run_until_idle(processor, store, default_harness())
+    statuses = {run["id"]: run["status"] for run in store.tool_runs if run["id"] >= 902}
+    assert statuses == {902: "failed", 903: "failed", 904: "failed", 905: "normalized"}
+    for run in store.tool_runs:
+        assert secret not in json.dumps([run["error"], run["summary"]])
+    assert store.assessments[1]["status"] == "completed"
+
+
+def test_semgrep_tool_run_is_normalized_with_a_stable_fingerprint(repo, tmp_path):
+    store = make_store()
+    raw = json.loads(
+        (Path(__file__).parent / "fixtures" / "assessments" / "tools" / "semgrep.json").read_text(encoding="utf-8")
+    )
+    store.tool_runs.append(
+        {
+            "id": 910,
+            "assessment_id": 1,
+            "tool_name": "semgrep",
+            "tool_version": None,
+            "category": "sast",
+            "input_format": "semgrep",
+            "target_description": "/work/monorepo",
+            "status": "pending",
+            "error": None,
+            "finding_count": 0,
+            "summary": {},
+            "raw": raw,
+        }
+    )
+    processor, _ = make_processor(store, repo, tmp_path)
+    run_until_idle(processor, store, default_harness())
+    run = store.tool_runs[0]
+    assert run["status"] == "normalized" and run["finding_count"] == 3
+    rows = [row for row in store.findings if row.get("source_tool_run_id") == 910]
+    assert len(rows) == 3 and all(row["fingerprint"] for row in rows)
+    assert "placeholder-credential-value-0000" not in json.dumps([rows, run["summary"]], default=str)
+
+
 def test_configuration_defaults_and_bounds():
     config = assessment_configuration({"configuration": {"job_limit": 999999, "stages": {"ranking": False}}})
     assert config["job_limit"] == processor_module.MAX_JOB_LIMIT

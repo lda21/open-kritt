@@ -935,13 +935,16 @@ class AssessmentProcessor:
                         known_cwe_ids=known,
                         target=run.get("target_description"),
                     )
-                except (ToolImportError, ValueError, TypeError, KeyError) as exc:
+                except Exception as exc:  # noqa: BLE001 - one bad upload must not stop the assessment
                     failed_runs += 1
+                    # Only ToolImportError messages are written by the importer and never quote content;
+                    # the text of any other exception may, so only its type is recorded.
+                    reason = str(exc) if isinstance(exc, ToolImportError) else "the content does not match the format"
                     self.store.update_tool_run(
                         conn,
                         int(run["id"]),
                         status="failed",
-                        error=sanitize_error(f"{type(exc).__name__}: {exc}", 1000),
+                        error=sanitize_error(f"{type(exc).__name__}: {reason}", 1000),
                         finding_count=0,
                         summary={"tool": run.get("tool_name"), "input_format": run.get("input_format")},
                     )
