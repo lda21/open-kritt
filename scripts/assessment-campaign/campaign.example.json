@@ -1,0 +1,90 @@
+{
+  "$comment": "Example campaign file. Replace every REPLACE_ value. Relative paths are resolved against this file's directory. Schema: docs-site/assessments/campaign-runner.mdx",
+  "campaignVersion": 1,
+  "name": "REPLACE_service internal security assessment",
+  "api": {
+    "baseUrl": "http://127.0.0.1:3002",
+    "tokenEnv": null,
+    "requestTimeoutSeconds": 60
+  },
+  "outputDir": "./campaign-output/REPLACE_service",
+  "snapshot": {
+    "folder": "REPLACE_service@0123456789ab",
+    "manifest": "../../local_repos/REPLACE_service@0123456789ab.snapshot.json",
+    "localPath": "../../local_repos/REPLACE_service@0123456789ab"
+  },
+  "workflows": [
+    "external-flow-analysis",
+    "security-coverage-authn-authz",
+    "security-coverage-business-logic",
+    "security-coverage-config-secrets",
+    "security-coverage-dependencies",
+    "security-coverage-cryptography",
+    "security-coverage-availability",
+    "security-coverage-controls-logging",
+    "security-coverage-infrastructure",
+    "security-coverage-cross-component"
+  ],
+  "scopes": ["full repository"],
+  "model": {
+    "provider": "REPLACE_provider",
+    "harness": "REPLACE_harness",
+    "model": "REPLACE_model_id_from_api_model_catalog",
+    "thinkingEffort": "high",
+    "accessProgram": null,
+    "account": null,
+    "requireSoleActiveAccount": false
+  },
+  "preset": {
+    "severityRanker": "Neutral application security severity",
+    "postScript": "Triage note"
+  },
+  "scans": {
+    "jobLimit": 400,
+    "maxConcurrent": 2,
+    "launchPolicy": "immediate",
+    "scaConfigFile": null,
+    "scaWorkflows": ["security-coverage-dependencies"]
+  },
+  "context": {
+    "deployment": {
+      "environment": "REPLACE: production environment name and how it is selected",
+      "tls": "REPLACE: where TLS terminates",
+      "gateway": "REPLACE: gateway or WAF in front of the service, if any",
+      "identity_provider": "REPLACE: identity provider",
+      "local_only_files": "REPLACE: settings files that are never deployed"
+    },
+    "deploymentText": "",
+    "attackerModel": "REPLACE: who the attacker is, for example unauthenticated internet users and self-registered accounts; operators trusted"
+  },
+  "assessment": {
+    "name": "REPLACE_service security assessment",
+    "asvsLevel": 2,
+    "jobLimit": 300,
+    "severityRanker": null,
+    "stages": { "dedupe": true, "validation": true, "ranking": true, "requirements": true },
+    "model": null
+  },
+  "tools": {
+    "outputDir": "./tool-output/REPLACE_service",
+    "required": false
+  },
+  "estimate": null,
+  "requiredSettings": {
+    "disableScanWebTools": true,
+    "cyberSafetyRetryCount": 0
+  },
+  "limits": {
+    "maxRateLimitWaitSeconds": 21600,
+    "maxStallSeconds": null,
+    "resumeTransientFailures": false,
+    "maxResumesPerScan": 1,
+    "maxAssessmentResumes": 1,
+    "onPolicyBlock": "continue"
+  },
+  "polling": {
+    "initialSeconds": 15,
+    "maxSeconds": 300,
+    "factor": 1.5
+  }
+}
