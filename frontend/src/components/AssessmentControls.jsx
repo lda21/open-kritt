@@ -212,64 +212,72 @@ export function MemberScans({ assessment, onAsk }) {
   }
   if (!members?.length) return null;
   const deciding = assessment.status === 'needs_decision';
+  // Shown below the table, so the choice stays visible on narrow screens.
+  const blocking = deciding
+    ? members.filter((member) => !member.excluded && ['failed', 'stopped'].includes(member.status))
+    : [];
   return (
-    <div style={{ overflowX: 'auto' }}>
-      <table style={{ width: '100%', minWidth: 560, borderCollapse: 'collapse' }}>
-        <thead>
-          <tr>
-            <th style={thStyle}>Scan</th>
-            <th style={thStyle}>Workflow</th>
-            <th style={thStyle}>Status</th>
-            <th style={thStyle}>Progress</th>
-            {deciding && <th style={thStyle}>Decision</th>}
-          </tr>
-        </thead>
-        <tbody>
-          {members.map((member) => {
-            const blocking = deciding && !member.excluded && ['failed', 'stopped'].includes(member.status);
-            return (
-              <tr key={member.id} style={member.excluded ? { opacity: 0.6 } : undefined}>
-                <td style={tdStyle}>
-                  <Link
-                    to={`/scans/${encodeURIComponent(member.id)}`}
-                    className="mono"
-                    style={{ color: 'var(--accent)' }}
-                  >
-                    #{member.id}
-                  </Link>
-                </td>
-                <td className="mono" style={{ ...tdStyle, overflowWrap: 'anywhere' }}>
-                  {member.workflowName || '—'}
-                  {member.excluded && (
-                    <div style={{ fontFamily: 'inherit', fontSize: 11.5, color: 'var(--text-3)' }}>
-                      left out · reported as not analysed
-                    </div>
-                  )}
-                </td>
-                <td style={tdStyle}>
-                  <StatusBadge status={member.status} size="sm" />
-                </td>
-                <td style={{ ...tdStyle, color: 'var(--text-2)' }}>{memberProgress(member)}</td>
-                {deciding && (
+    <>
+      <div style={{ overflowX: 'auto' }}>
+        <table style={{ width: '100%', minWidth: 520, borderCollapse: 'collapse' }}>
+          <thead>
+            <tr>
+              <th style={thStyle}>Scan</th>
+              <th style={thStyle}>Workflow</th>
+              <th style={thStyle}>Status</th>
+              <th style={thStyle}>Progress</th>
+            </tr>
+          </thead>
+          <tbody>
+            {members.map((member) => {
+              return (
+                <tr key={member.id} style={member.excluded ? { opacity: 0.6 } : undefined}>
                   <td style={tdStyle}>
-                    {blocking && (
-                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                        <Button variant="ghost" onClick={() => onAsk('retry_scan', member)}>
-                          Retry
-                        </Button>
-                        <Button variant="ghost" onClick={() => onAsk('proceed_without', member)}>
-                          Proceed without
-                        </Button>
+                    <Link
+                      to={`/scans/${encodeURIComponent(member.id)}`}
+                      className="mono"
+                      style={{ color: 'var(--accent)' }}
+                    >
+                      #{member.id}
+                    </Link>
+                  </td>
+                  <td className="mono" style={{ ...tdStyle, overflowWrap: 'anywhere' }}>
+                    {member.workflowName || '—'}
+                    {member.excluded && (
+                      <div style={{ fontFamily: 'inherit', fontSize: 11.5, color: 'var(--text-3)' }}>
+                        left out · reported as not analysed
                       </div>
                     )}
                   </td>
-                )}
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
-    </div>
+                  <td style={tdStyle}>
+                    <StatusBadge status={member.status} size="sm" />
+                  </td>
+                  <td style={{ ...tdStyle, color: 'var(--text-2)' }}>{memberProgress(member)}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      {blocking.map((member) => (
+        <div
+          key={member.id}
+          role="group"
+          aria-label={`Decision for scan ${member.id}`}
+          style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 12, fontSize: 13 }}
+        >
+          <span style={{ flex: '1 1 220px', minWidth: 0, overflowWrap: 'anywhere' }}>
+            Scan <span className="mono">#{member.id}</span> ({member.workflowName || 'workflow'}) {member.status}:
+          </span>
+          <Button variant="ghost" onClick={() => onAsk('retry_scan', member)}>
+            Retry
+          </Button>
+          <Button variant="ghost" onClick={() => onAsk('proceed_without', member)}>
+            Proceed without
+          </Button>
+        </div>
+      ))}
+    </>
   );
 }
 
@@ -281,6 +289,9 @@ function statusExplanation(assessment) {
       return 'A member scan failed or was stopped. Retry it, or proceed without it; the report then lists that workflow as not analysed.';
     case 'stopped':
       if (isCancelled(assessment)) return 'Cancelled. Completed work is kept; resume to continue or delete it.';
+      if (assessmentControls(assessment).resumeLabel === 'Start assessment') {
+        return 'Not started yet. Import tool results if you have any, then click Start assessment.';
+      }
       return assessmentPhase(assessment) === 'scanning'
         ? 'Paused while scanning. Resume queues the paused and stopped member scans again.'
         : 'Paused. Resume continues from the last completed job.';
