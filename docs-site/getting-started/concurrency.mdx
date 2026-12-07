@@ -123,8 +123,10 @@ data directory. The API serves it read-only:
 curl http://localhost:3002/api/settings/concurrency
 ```
 
-The response has `available`, `stale` (older than 10 minutes), `ageSeconds` and `status`,
-which contains:
+The response has `available`, `stale` (older than three reporting intervals, at least
+30 seconds; 10 minutes when the interval is unknown), `ageSeconds`, `staleAfterSeconds` and
+`status`. The API passes only the known sections through and drops anything that names an
+account, a credential or a file system location. `status` contains:
 
 - `pools.runners` and `pools.assessment`: `mode`, `state` (`fixed`, `starting`, `growing`,
   `steady`, `holding`, `pressure`, `throttle_backoff`, `fallback_no_metrics`, `disabled`),
@@ -137,7 +139,12 @@ which contains:
 - `engine_running_units`: running units per scan and per assessment;
 - `queue`: scans by status, running step and post-processing jobs per scan, and pending
   and running assessment jobs per assessment and stage;
-- `database_connections`: open connections and `max_connections`.
+- `database_connections`: open connections and `max_connections`;
+- `provider_accounts`, `limits`, `progress`, `scan_work`, `bottleneck`, `estimates` and
+  `history`: the figures behind the [Operations page](/getting-started/operations), which
+  explains them.
+
+The [Operations page](/getting-started/operations) in the web UI shows all of this live.
 
 ## Workload estimate before a scan
 

@@ -23,7 +23,8 @@
           "getting-started/installation-and-setup",
           "getting-started/headless-cli",
           "getting-started/settings",
-        "getting-started/concurrency"
+        "getting-started/concurrency",
+          "getting-started/operations"
         ]
       },
       {

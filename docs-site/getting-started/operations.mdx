@@ -1,0 +1,110 @@
+---
+title: "Operations page"
+description: "The live view of engine concurrency: what runs, what limits it, and how long the running work should take."
+---
+
+**Operations** (under *Operate* in the sidebar, or search "Operations") shows what the
+engine is doing right now. It reads `GET /api/operations`, which returns the
+[concurrency metrics](/getting-started/concurrency#metrics) plus the names of the scans
+and assessments they refer to. The page refreshes every 5 seconds while its tab is visible
+and pauses while it is hidden.
+
+The engine writes a new report every `ENGINE_CONCURRENCY_METRICS_INTERVAL_SECONDS`
+(default `60`). Refreshing the page more often than that shows the same report again, so
+for a livelier view set it to `10` or `15`. Each report also writes one log line.
+
+## Freshness
+
+- **Updated N s ago** is when the browser last fetched; **engine report N s ago** is when
+  the engine wrote the figures.
+- **Stale figures** appears once the report is older than three intervals (at least 30
+  seconds). The engine may be stopped, restarting or too busy to report; the values shown
+  are from the last report.
+- **The engine is not reporting** means no report exists yet: the engine is offline, has
+  just started, or metrics are turned off (`0`).
+- **Refresh failed** means the API did not answer; the last figures stay on screen.
+
+## Tiles
+
+| Tile | Meaning |
+| --- | --- |
+| Bottleneck | The one limit holding work back now, and the setting and value that applies (see below) |
+| Active runners | Units running now (scan, post-processing and assessment jobs) out of the current target |
+| Queued jobs | Jobs the engine has enumerated and not started: per scan from its last scheduling pass, per assessment for its current stage. `+` means some work is not enumerated yet. Also lists scans waiting to start and jobs waiting for a provider account slot |
+| Effective concurrency | The runner target against the maximum (`ENGINE_WORKER_COUNT` after the memory budget), the mode (fixed or adaptive) and the controller state |
+| Throughput | Jobs finished per minute over the last 10 minutes |
+| Job duration | Average and p95 run time of scan, post-processing and assessment model jobs finished in the last 10 minutes. With both kinds, p95 is the larger of the two p95 values |
+| Estimated completion | Time until all running scans and assessments finish their known work, or *Unknown* with the reason |
+
+The **Running work** tables list each running scan and assessment with its phase or stage,
+running, queued and done jobs, failures, its **share of runners** (its running units as a
+share of all busy runners, so a scan that gets none is visible), its **incomplete** jobs
+(queued plus running, when known) and its estimate. Names link to the scan or assessment.
+
+**Host and engine** shows host CPU busy, memory used, free disk against
+`ENGINE_MIN_FREE_STORAGE_GB`, I/O stall pressure (Linux PSI), the engine container's memory
+against its limit and its stall pressure, and database connections against
+`max_connections`. Every gauge has a text level (OK, High, Critical) next to its value;
+the High and Critical marks follow the adaptive thresholds. **Provider throttling** shows
+throttle events by kind, an active backoff with its countdown, the per-account limit,
+accounts in use and jobs waiting for an account slot, and recent against baseline job
+latency. **Trends** draws the last 120 reports (2 hours at the default interval): running
+units against the target, throughput, and host memory used. The history is kept in the
+status file, so it survives an engine restart.
+
+A scan's page shows a compact chip with the same data while the scan is active.
+
+## How the bottleneck is chosen
+
+The engine checks these in order and reports the first that applies:
+
+1. **No queued work**: nothing runs or waits. **No queued work beyond the running jobs**:
+   jobs run, but later workflow depths and post-processing only appear when they finish.
+2. **Provider throttling**: a throttle backoff is active (`ENGINE_ADAPTIVE_THROTTLE_COOLDOWN_SECONDS`),
+   or scans wait for their rate-limit retry time.
+3. **Per-account provider limit reached**: jobs wait inside their runner for a provider
+   account slot (`ENGINE_WORKERS_PER_ACCOUNT`). Adding runners does not help here; add
+   accounts or raise the limit.
+4. **Host memory, host CPU, disk I/O pressure, engine container limit, free disk close to
+   the floor, database connections, job latency rising**: the adaptive controller is
+   lowering or holding the target for that reason; the setting with its value is shown.
+5. **Host metrics unavailable**: adaptive mode falls back to the maximum.
+6. **Configured maximum reached**: every runner is busy. When the memory budget lowers
+   `ENGINE_WORKER_COUNT`, it names the memory budget.
+7. **Ramping up**: adaptive mode is still growing one step per interval.
+8. **Assessment worker cap reached** (`ENGINE_ASSESSMENT_WORKERS`), **per-scan worker cap
+   reached** (`ENGINE_MAX_WORKERS_PER_SCAN`), **concurrent-scan limit reached**
+   (`ENGINE_MAX_CONCURRENT_SCANS`).
+9. **No limit is holding work back**: free runners pick up waiting work on their next poll.
+
+In fixed mode the controller does not count waiting units, so demand comes from the queued
+jobs above. The reason is computed when the engine writes its report, so it is as old as the
+report.
+
+## How estimates are computed
+
+An estimate is **remaining jobs ÷ jobs finished in the last 10 minutes**, per scan, per
+assessment and overall (sums of both). The window is shorter for work that started less
+than 10 minutes ago, but never under one minute. The range treats the number of finished
+jobs as a count with a relative error of about 1/√n, so few finished jobs give a wide range.
+Each estimate states its basis, for example *60 jobs remaining ÷ 2.40 jobs/min over the last
+10 min*.
+
+An estimate says **Unknown**, and gives no time, when:
+
+- fewer than 3 jobs finished in the window (or none: no division by zero);
+- a scan still has jobs at an earlier workflow depth: later depths are built from their
+  results, so their size is not known yet;
+- a scan uses repeat runs, which are claimed one after another;
+- a scan is in post-processing: its jobs are generated as earlier batches finish;
+- an assessment is in a stage before the report: later stages are planned when the current
+  one finishes;
+- the engine restarted and has not scheduled the scan yet.
+
+Where some of the work is known, the page shows *Known jobs alone: at least …*, the time for
+the enumerated jobs only. A scan whose remaining work is known is estimated for its
+**workflow phase**; post-processing follows and is not included. The overall estimate is
+known only when every running scan and assessment is.
+
+Estimates assume throughput stays as it was. A provider throttle, a new scan sharing the
+runners, or slower jobs at a later depth change it; treat them as a guide, not a deadline.
