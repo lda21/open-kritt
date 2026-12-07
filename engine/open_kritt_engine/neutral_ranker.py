@@ -42,6 +42,7 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 
+from .input_budget import TRUNCATION_MARKER, FittedPrompt, compact_item, fit_anchor_target_prompt
 from .prompting import scan_context, scan_revision
 from .schema import EXTRACTOR_HELPER_FIELD, OutputValidationError
 
@@ -203,17 +204,19 @@ def _limited(value: Any, max_chars: int) -> Any:
     return value
 
 
-def _finding_item(row: dict[str, Any]) -> dict[str, Any]:
+def _finding_item(row: dict[str, Any], field_chars: int | None = None) -> dict[str, Any]:
+    # ``field_chars`` is only set by the input budget: every field is then cut to that
+    # length with an explicit truncation marker.
     answer = row.get("json_answer")
     source = answer if isinstance(answer, dict) else row
     item: dict[str, Any] = {"id": _row_id(row)}
     for key in _FINDING_FIELDS:
         limit = _EXPLANATION_LIMIT if key == "explanation" else _TEXT_LIMIT
         item[key] = _limited(source.get(key), limit)
-    return {key: value for key, value in item.items() if value not in (None, "", [], {})}
+    return compact_item({key: value for key, value in item.items() if value not in (None, "", [], {})}, field_chars)
 
 
-def _anchor_item(row: dict[str, Any], position: int) -> dict[str, Any]:
+def _anchor_item(row: dict[str, Any], position: int, field_chars: int | None = None) -> dict[str, Any]:
     item = _finding_item(row)
     response = row.get("bounty_rank_response") if isinstance(row.get("bounty_rank_response"), dict) else {}
     current = {
@@ -223,7 +226,7 @@ def _anchor_item(row: dict[str, Any], position: int) -> dict[str, Any]:
         "current_root_bug": _limited(row.get("rank_root_bug") or row.get("root_bug"), _TEXT_LIMIT),
     }
     item.update({key: value for key, value in current.items() if value not in (None, "")})
-    return item
+    return compact_item(item, field_chars)
 
 
 def _compact_json(value: Any) -> str:
@@ -236,12 +239,20 @@ def build_neutral_ranker_prompt(
     ranker_text: str,
     anchors: list[dict[str, Any]],
     targets: list[dict[str, Any]],
+    anchors_total: int | None = None,
+    anchor_field_chars: int | None = None,
+    target_field_chars: int | None = None,
 ) -> str:
     """Build the neutral assessor prompt for one anchored ranking batch.
 
     ``anchors`` must be in their current rank order (highest priority first).
     ``ranker_text`` is the operator's severity ranker and is inserted verbatim
     as the authoritative level definitions.
+
+    The last three arguments are only set by the input budget (see
+    :func:`fit_neutral_ranker_prompt`): ``anchors`` is then a sample of the
+    ``anchors_total`` ranked findings, or fields are cut to the given length.
+    Positions and the rank range always refer to the anchors shown.
     """
 
     anchor_count = len(anchors)
@@ -260,8 +271,20 @@ def build_neutral_ranker_prompt(
         )
     else:
         placement_rule = f"- Full rerank: use unique consecutive integer ranks 1..{target_count} for the targets.\n"
-    anchor_items = [_anchor_item(row, position) for position, row in enumerate(anchors, start=1)]
-    target_items = [_finding_item(row) for row in targets]
+    if anchors_total is not None and anchors_total > anchor_count:
+        placement_rule += (
+            f"- Only {anchor_count} of the {anchors_total} ranked findings are shown as anchors, evenly sampled "
+            "across the current order, to keep this prompt within its size limit. Place targets relative to the "
+            "shown anchors only.\n"
+        )
+    if anchor_field_chars is not None or target_field_chars is not None:
+        placement_rule += (
+            f"- Text ending in `{TRUNCATION_MARKER}` was shortened by the engine to keep this prompt within its "
+            "size limit. The finding itself is complete; read the cited code in the repository for the full "
+            "detail.\n"
+        )
+    anchor_items = [_anchor_item(row, position, anchor_field_chars) for position, row in enumerate(anchors, start=1)]
+    target_items = [_finding_item(row, target_field_chars) for row in targets]
     return (
         "You are an independent application-security assessor rating canonical security findings for one "
         "assessment target.\n"
@@ -500,6 +523,38 @@ def merge_neutral_ranking(
     return merged
 
 
+def merge_neutral_ranking_with_hidden_anchors(
+    rankings: list[dict[str, Any]],
+    *,
+    shown_anchors: list[dict[str, Any]],
+    anchors: list[dict[str, Any]],
+) -> list[tuple[int, dict[str, Any] | None]]:
+    """Merge targets ranked against a sample of the anchors into all anchors.
+
+    ``shown_anchors`` is the sample the model saw, a subsequence of ``anchors``.
+    Target ranks are positions among the shown anchors and targets. In the full
+    order every anchor keeps its place, and a target that follows a shown anchor
+    is placed directly after it, ahead of the anchors that were not shown.
+    """
+
+    merged_shown = merge_neutral_ranking(rankings, anchors=shown_anchors)
+    queue = [_row_id(row) for row in anchors]
+    index = 0
+    merged: list[tuple[int, dict[str, Any] | None]] = []
+    for row_id, item in merged_shown:
+        if item is not None:
+            merged.append((row_id, item))
+            continue
+        while index < len(queue) and queue[index] != row_id:
+            merged.append((queue[index], None))
+            index += 1
+        if index < len(queue):
+            merged.append((row_id, None))
+            index += 1
+    merged.extend((row_id, None) for row_id in queue[index:])
+    return merged
+
+
 def neutral_rank_updates_from_payload(
     payload: dict[str, Any],
     *,
@@ -508,6 +563,7 @@ def neutral_rank_updates_from_payload(
     rank_run_id: int,
     model: str,
     prompt_filled: str,
+    shown_anchors: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Map a neutral response to ``Database.apply_rank_updates`` rows.
 
@@ -517,8 +573,13 @@ def neutral_rank_updates_from_payload(
     ``missing_from_prompt`` values are ``None`` so those columns stay NULL.
     """
 
-    rankings = neutral_ranker_validator(anchors=anchors, targets=targets)(payload)
-    merged = merge_neutral_ranking(rankings, anchors=anchors)
+    if shown_anchors is not None and len(shown_anchors) != len(anchors):
+        # Input budget: the model ranked against a sample of the anchors.
+        rankings = neutral_ranker_validator(anchors=shown_anchors, targets=targets)(payload)
+        merged = merge_neutral_ranking_with_hidden_anchors(rankings, shown_anchors=shown_anchors, anchors=anchors)
+    else:
+        rankings = neutral_ranker_validator(anchors=anchors, targets=targets)(payload)
+        merged = merge_neutral_ranking(rankings, anchors=anchors)
     now = datetime.now(timezone.utc)
     total = len(merged)
     updates: list[dict[str, Any]] = []
@@ -601,9 +662,13 @@ class NeutralRankerBatch:
     targets: list[dict[str, Any]]
     schema: dict[str, Any] = field(default_factory=neutral_ranker_schema)
     prompt_template: str = NEUTRAL_RANKER_PROMPT_TEMPLATE
+    # Input budget: the anchors the prompt shows (``None``: all of them) and what was reduced.
+    shown_anchors: list[dict[str, Any]] | None = None
+    input_fit: dict[str, Any] | None = None
 
     def validate(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
-        return neutral_ranker_validator(anchors=self.anchors, targets=self.targets)(payload)
+        shown = self.anchors if self.shown_anchors is None else self.shown_anchors
+        return neutral_ranker_validator(anchors=shown, targets=self.targets)(payload)
 
     def updates(self, payload: dict[str, Any], *, rank_run_id: int, model: str) -> list[dict[str, Any]]:
         return neutral_rank_updates_from_payload(
@@ -613,6 +678,7 @@ class NeutralRankerBatch:
             rank_run_id=rank_run_id,
             model=model,
             prompt_filled=self.prompt,
+            shown_anchors=self.shown_anchors,
         )
 
 
@@ -627,16 +693,66 @@ def ranker_batch_size_for_scan(scan: dict[str, Any], default: int) -> int:
     return default
 
 
+def fit_neutral_ranker_prompt(
+    scan: dict[str, Any],
+    anchors: list[dict[str, Any]],
+    targets: list[dict[str, Any]],
+    *,
+    budget: int,
+    allow_split: bool = True,
+) -> FittedPrompt:
+    """The neutral ranker prompt for a batch, reduced only as far as the input budget requires.
+
+    Every ranked finding is an anchor of the next batch, so the prompt grows with the scan.
+    """
+
+    target_context = scan_target_context(scan)
+    ranker_text = str(scan.get("severity_ranker") or "")
+
+    def render(shown, batch, anchor_field_chars, target_field_chars):
+        return build_neutral_ranker_prompt(
+            target_context=target_context,
+            ranker_text=ranker_text,
+            anchors=shown,
+            targets=batch,
+            anchors_total=len(anchors),
+            anchor_field_chars=anchor_field_chars,
+            target_field_chars=target_field_chars,
+        )
+
+    return fit_anchor_target_prompt(render, anchors=anchors, targets=targets, budget=budget, allow_split=allow_split)
+
+
 def neutral_ranker_batch_for_scan(
-    scan: dict[str, Any], anchors: list[dict[str, Any]], targets: list[dict[str, Any]]
+    scan: dict[str, Any],
+    anchors: list[dict[str, Any]],
+    targets: list[dict[str, Any]],
+    *,
+    max_prompt_chars: int | None = None,
+    allow_split: bool = True,
 ) -> NeutralRankerBatch | None:
     """Return the neutral batch plan for a scan, or ``None`` in bug bounty mode.
 
-    Raises :class:`RankerConfigurationError` for an unknown mode.
+    With ``max_prompt_chars`` the prompt is kept within that input budget: the batch may
+    then hold only the first targets (unless ``allow_split`` is false) and show a sample
+    of the anchors; ``NeutralRankerBatch.input_fit`` describes what was reduced.
+
+    Raises :class:`RankerConfigurationError` for an unknown mode and
+    :class:`~open_kritt_engine.input_budget.InputBudgetExceeded` when the prompt's fixed
+    text alone exceeds ``max_prompt_chars``.
     """
 
     if severity_ranker_mode(scan) != NEUTRAL_RANKER_MODE:
         return None
+    if max_prompt_chars is not None:
+        fitted = fit_neutral_ranker_prompt(scan, anchors, targets, budget=max_prompt_chars, allow_split=allow_split)
+        return NeutralRankerBatch(
+            prompt=fitted.prompt,
+            anchors=list(anchors),
+            targets=fitted.targets,
+            shown_anchors=fitted.anchors if fitted.report else None,
+            input_fit=fitted.report,
+        )
     prompt = build_neutral_ranker_prompt(
         target_context=scan_target_context(scan),
         ranker_text=str(scan.get("severity_ranker") or ""),

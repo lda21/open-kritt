@@ -18,6 +18,7 @@ JSON payload.
 | --- | --- | --- |
 | `attempt_started` | Before each model call | Model, provider, harness, thinking effort, SHA-256 and length of the prompt, runner image, isolation profile |
 | `retry_feedback_applied` | Before an attempt that carries validation feedback | The bounded list of errors sent back to the model |
+| `input_budget_applied` | When a dedupe, ranker or post-script prompt was reduced to stay within `ENGINE_POST_PROCESS_MAX_INPUT_CHARS` | Budget and prompt sizes, anchors shown out of all anchors, targets kept in the batch and left for later batches, field limits, ids of targets whose fields were cut |
 | `attempt_finished` | After each model call | Outcome, duration, error code and message, validation errors, token and web-tool usage, tool-use summary |
 | `job_finished` | Once per job | Final status (`completed`, `failed`, or `interrupted`) and the number of attempts |
 

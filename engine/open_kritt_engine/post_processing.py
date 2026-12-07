@@ -14,11 +14,31 @@ from .harnesses import (
     harness_failure_retry_count,
     normalize_harness_name,
 )
+from .input_budget import (
+    EVENT_INPUT_BUDGET_APPLIED,
+    INPUT_TOO_LARGE_CODE,
+    PROMPT_WRAPPER_RESERVE_CHARS,
+    RETRY_FEEDBACK_RESERVE_CHARS,
+    TRUNCATION_MARKER,
+    FittedPrompt,
+    InputBudgetExceeded,
+    compact_item,
+    fit_anchor_target_prompt,
+    max_input_chars,
+    prompt_size,
+    shrink_context_to_fit,
+)
 from .job_audit import JobAuditTrail, post_process_job_kind
 from .job_transcripts import redact_json_secrets, redact_secrets
 from .model_output_artifacts import record_model_error_output
 from .models import post_processing_model_selection
-from .neutral_ranker import neutral_ranker_batch_for_scan, ranker_batch_size_for_scan
+from .neutral_ranker import (
+    NEUTRAL_RANKER_MODE,
+    neutral_ranker_batch_for_scan,
+    neutral_ranker_schema,
+    ranker_batch_size_for_scan,
+    severity_ranker_mode,
+)
 from .prompting import (
     NO_SECRETS_RULE,
     append_schema_prompt,
@@ -75,6 +95,16 @@ class PostProcessRateLimited(PostProcessExecutionError):
         self.provider = provider
         self.account_home = account_home
         self.limit_kind = limit_kind
+
+
+class PostProcessInputTooLarge(PostProcessExecutionError):
+    """The prompt cannot be brought under the input budget; the model is not called."""
+
+    code = INPUT_TOO_LARGE_CODE
+
+    def __init__(self, message: str):
+        super().__init__(message)
+        self.public_message = message
 
 
 def dedupe_schema() -> dict[str, Any]:
@@ -154,7 +184,15 @@ def _json_text(value: Any, max_chars: int = 4000) -> str:
     return text[: max_chars - 3] + "..."
 
 
-def _vuln_item(row: dict[str, Any], *, include_rank: bool = False, explanation_chars: int = 4000) -> dict[str, Any]:
+def _vuln_item(
+    row: dict[str, Any],
+    *,
+    include_rank: bool = False,
+    explanation_chars: int = 4000,
+    field_chars: int | None = None,
+) -> dict[str, Any]:
+    # ``field_chars`` is only set by the input budget: every field is then cut to that
+    # length with an explicit truncation marker.
     answer = row.get("json_answer") if isinstance(row.get("json_answer"), dict) else {}
     item: dict[str, Any] = {
         "id": _int(row["id"]),
@@ -185,7 +223,13 @@ def _vuln_item(row: dict[str, Any], *, include_rank: bool = False, explanation_c
                 "root_bug": row.get("rank_root_bug"),
             }
         )
-    return {k: v for k, v in item.items() if v not in (None, "", [])}
+    return compact_item({k: v for k, v in item.items() if v not in (None, "", [])}, field_chars)
+
+
+INPUT_BUDGET_TRUNCATION_NOTE = (
+    f"- Text ending in `{TRUNCATION_MARKER}` was shortened by the engine to keep this prompt within its size "
+    "limit. The finding itself is complete; read the cited code in the repository for the full detail.\n"
+)
 
 
 def dedupe_batch(
@@ -249,17 +293,29 @@ def build_dedupe_prompt(
     anchors: list[dict[str, Any]],
     targets: list[dict[str, Any]],
     omitted_anchors: int = 0,
+    *,
+    anchor_field_chars: int | None = None,
+    target_field_chars: int | None = None,
+    budget_limited_anchors: bool = False,
 ) -> str:
+    # The keyword arguments are only set by the input budget (see fit_dedupe_prompt).
     anchor_chars = DEDUPE_CAPPED_ANCHOR_EXPLANATION_CHARS if omitted_anchors else 4000
-    anchor_items = [_vuln_item(row, explanation_chars=anchor_chars) for row in anchors]
-    target_items = [_vuln_item(row) for row in targets]
+    anchor_items = [_vuln_item(row, explanation_chars=anchor_chars, field_chars=anchor_field_chars) for row in anchors]
+    target_items = [_vuln_item(row, field_chars=target_field_chars) for row in targets]
+    omitted_reason = (
+        "to keep this prompt within its size limit; the ones most related to these targets (same file, then same "
+        "vulnerability type) are shown"
+        if budget_limited_anchors
+        else "because they share neither a file nor a vulnerability type with these targets"
+    )
     omitted_note = (
-        f"- {omitted_anchors} further canonical findings of this scan are not shown because they share neither a "
-        "file nor a vulnerability type with these targets. Treat a target as new unless it duplicates a shown "
-        "anchor or another target.\n"
+        f"- {omitted_anchors} further canonical findings of this scan are not shown {omitted_reason}. "
+        "Treat a target as new unless it duplicates a shown anchor or another target.\n"
         if omitted_anchors
         else ""
     )
+    if anchor_field_chars is not None or target_field_chars is not None:
+        omitted_note += INPUT_BUDGET_TRUNCATION_NOTE
     return (
         "You are a senior security engineer doing semantic deduplication for one scan.\n"
         f"Repository: {scan['repo_full']}\n"
@@ -279,7 +335,62 @@ def build_dedupe_prompt(
     )
 
 
-def build_ranker_prompt(scan: dict[str, Any], anchors: list[dict[str, Any]], targets: list[dict[str, Any]]) -> str:
+def fit_dedupe_prompt(
+    scan: dict[str, Any],
+    anchors: list[dict[str, Any]],
+    targets: list[dict[str, Any]],
+    *,
+    canonical_count: int,
+    budget: int,
+    allow_split: bool = True,
+) -> FittedPrompt:
+    """The dedupe prompt for a batch, reduced only as far as the input budget requires.
+
+    ``anchors`` are the anchors :func:`dedupe_batch` selected. When they do not all fit, the
+    ones most related to the batch's targets are kept (:func:`select_dedupe_anchors`).
+    """
+
+    def render(shown, batch, anchor_field_chars, target_field_chars):
+        return build_dedupe_prompt(
+            scan,
+            shown,
+            batch,
+            max(0, canonical_count - len(shown)),
+            anchor_field_chars=anchor_field_chars,
+            target_field_chars=target_field_chars,
+            budget_limited_anchors=len(shown) < len(anchors),
+        )
+
+    return fit_anchor_target_prompt(
+        render,
+        anchors=anchors,
+        targets=targets,
+        budget=budget,
+        allow_split=allow_split,
+        select_anchors=lambda rows, count, batch: select_dedupe_anchors(rows, batch, count) if count else [],
+    )
+
+
+def build_ranker_prompt(
+    scan: dict[str, Any],
+    anchors: list[dict[str, Any]],
+    targets: list[dict[str, Any]],
+    *,
+    anchors_total: int | None = None,
+    anchor_field_chars: int | None = None,
+    target_field_chars: int | None = None,
+) -> str:
+    # The keyword arguments are only set by the input budget (see fit_ranker_prompt);
+    # without them the prompt is the historical one.
+    budget_note = ""
+    if anchors_total is not None and anchors_total > len(anchors):
+        budget_note += (
+            f"- Only {len(anchors)} of the {anchors_total} ranked anchors are shown, evenly sampled across the "
+            "existing ranking, to keep this prompt within its size limit. Their `bounty_rank` values are their "
+            "real positions, so the anchor scale has gaps: place each target relative to the shown anchors.\n"
+        )
+    if anchor_field_chars is not None or target_field_chars is not None:
+        budget_note += INPUT_BUDGET_TRUNCATION_NOTE
     mode = "append_unranked_to_ranked_anchors" if anchors else "full_rerank"
     severity_ranker = str(scan.get("severity_ranker") or "").strip()
     configured_rules = severity_ranker or "No additional scan-specific ranking rules were configured."
@@ -300,12 +411,41 @@ def build_ranker_prompt(scan: dict[str, Any], anchors: list[dict[str, Any]], tar
         "- Return every target id exactly once. Do not return anchor ids.\n"
         "- In append mode, `rank` is an insertion position on the existing anchor scale: use decimals to place targets between anchors.\n"
         "- In full rerank mode, use unique consecutive ranks 1..N for the target findings.\n"
-        "- If a finding is likely duplicate, non-payable, out of scope, or weakly evidenced, reflect that in impact and reward.\n\n"
+        "- If a finding is likely duplicate, non-payable, out of scope, or weakly evidenced, reflect that in impact and reward.\n"
+        f"{budget_note}\n"
         "Return only minified JSON matching the provided schema.\n\n"
         f"Scan context JSON:\n{json.dumps(scan_context(scan), ensure_ascii=False, separators=(',', ':'))}\n\n"
-        f"Ranked anchors JSON:\n{json.dumps([_vuln_item(row, include_rank=True) for row in anchors], ensure_ascii=False, separators=(',', ':'))}\n\n"
-        f"Target findings JSON:\n{json.dumps([_vuln_item(row, include_rank=True) for row in targets], ensure_ascii=False, separators=(',', ':'))}"
+        f"Ranked anchors JSON:\n{json.dumps([_vuln_item(row, include_rank=True, field_chars=anchor_field_chars) for row in anchors], ensure_ascii=False, separators=(',', ':'))}\n\n"
+        f"Target findings JSON:\n{json.dumps([_vuln_item(row, include_rank=True, field_chars=target_field_chars) for row in targets], ensure_ascii=False, separators=(',', ':'))}"
     )
+
+
+def fit_ranker_prompt(
+    scan: dict[str, Any],
+    anchors: list[dict[str, Any]],
+    targets: list[dict[str, Any]],
+    *,
+    budget: int,
+    allow_split: bool = True,
+) -> FittedPrompt:
+    """The bug bounty ranker prompt for a batch, reduced only as far as the input budget requires.
+
+    Every ranked finding is an anchor of the next batch, so the prompt grows with the scan.
+    ``FittedPrompt.anchors`` are the anchors shown; rank updates still use all anchors, and
+    a target placed after a shown anchor lands directly after it in the full ranking.
+    """
+
+    def render(shown, batch, anchor_field_chars, target_field_chars):
+        return build_ranker_prompt(
+            scan,
+            shown,
+            batch,
+            anchors_total=len(anchors),
+            anchor_field_chars=anchor_field_chars,
+            target_field_chars=target_field_chars,
+        )
+
+    return fit_anchor_target_prompt(render, anchors=anchors, targets=targets, budget=budget, allow_split=allow_split)
 
 
 def validate_dedupe_payload(
@@ -565,6 +705,20 @@ class PostProcessor:
             maximum=10,
         )
 
+    def _max_input_chars(self) -> int:
+        return max_input_chars(getattr(self.config, "data_dir", None))
+
+    def _prompt_body_budget(self, schema: dict[str, Any]) -> int:
+        """Budget for a dedupe or ranker prompt before its job is claimed.
+
+        The schema instructions are counted exactly; the parts that only exist once the job
+        workspace is prepared are estimated. ``_run_harness_with_retries`` checks the
+        assembled prompt against the exact budget again.
+        """
+
+        wrapper = prompt_size(append_schema_prompt(NO_SECRETS_RULE, schema)) + PROMPT_WRAPPER_RESERVE_CHARS
+        return self._max_input_chars() - RETRY_FEEDBACK_RESERVE_CHARS - wrapper
+
     def _prepare_workspace(
         self, metadata_id: int, scan: dict[str, Any], agent_skills: list[dict[str, Any]] | None = None
     ):
@@ -587,6 +741,20 @@ class PostProcessor:
         with self.workspace_setup_slots:
             return prepare()
 
+    def _post_script_prompt_context(
+        self, prepared, scan: dict[str, Any], prompt_template: str, prompt_context: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        context = {**(prompt_context or {}), **workspace_context(prepared)}
+        if "{{patched_since_history}}" in prompt_template:
+            context["patched_since_history"] = patched_since_workspace_history_context(
+                getattr(prepared, "source_repo_dir", None) or prepared.repo_dir,
+                prepared.manifest,
+                scan,
+                context.get("file_path"),
+                github_token=getattr(self.config, "github_token", None),
+            )
+        return context
+
     def _run_harness_with_retries(
         self,
         *,
@@ -600,7 +768,20 @@ class PostProcessor:
         prompt_context: dict[str, Any] | None = None,
         multi_output: bool = False,
         kind: str = "post_process",
+        input_fit: dict[str, Any] | None = None,
+        refit=None,
     ) -> tuple[dict[str, Any], dict[str, Any] | None, str | None, str]:
+        """Run one post-processing model job.
+
+        Input budget: the assembled prompt never exceeds ``ENGINE_POST_PROCESS_MAX_INPUT_CHARS``.
+        ``input_fit`` is the caller's report of what it already reduced to build ``prompt``.
+        ``refit(body_budget)`` returns ``(prompt, report)`` for the same targets within a
+        smaller budget; it is called when the parts added here make the prompt too long. A
+        post-script template has its long context values cut instead. Every reduction is
+        recorded as an ``input_budget_applied`` audit event; a prompt that still does not
+        fit fails with ``input_too_large`` without calling the model.
+        """
+
         prepared = None
         # Job audit hook: best-effort per-attempt events (never raises into the job path).
         audit = JobAuditTrail(
@@ -622,26 +803,58 @@ class PostProcessor:
             agent_skills = self._agent_skills(scan)
             prepared = self._prepare_workspace(metadata_id, scan, agent_skills=agent_skills)
             checked_out_commit = prepared.checked_out_commit
-            if prompt_template is not None:
-                context = {**(prompt_context or {}), **workspace_context(prepared)}
-                if "{{patched_since_history}}" in prompt_template:
-                    context["patched_since_history"] = patched_since_workspace_history_context(
-                        getattr(prepared, "source_repo_dir", None) or prepared.repo_dir,
-                        prepared.manifest,
-                        scan,
-                        context.get("file_path"),
-                        github_token=getattr(self.config, "github_token", None),
-                    )
-                rendered = render_prompt(prompt_template, context)
-                prompt_body = harness_prompt(rendered, multi_output=multi_output, schema=schema)
-            else:
-                prompt_body = append_schema_prompt(f"{prompt.rstrip()}\n\n{NO_SECRETS_RULE}", schema)
-            prompt_parts = [
+            input_budget = self._max_input_chars()
+            # A retry may append bounded validation feedback, so the prompt leaves room for it.
+            prompt_budget = input_budget - RETRY_FEEDBACK_RESERVE_CHARS
+            wrapper_parts = [
                 native_agent_skills_prompt(agent_skills, normalize_harness_name(selection.harness)),
                 workspace_prompt_context(prepared.layout, prepared.manifest_json),
-                prompt_body,
             ]
-            final_prompt = "\n\n".join(part for part in prompt_parts if part)
+
+            def assemble(prompt_body: str) -> str:
+                return "\n\n".join(part for part in [*wrapper_parts, prompt_body] if part)
+
+            try:
+                if prompt_template is not None:
+                    context = self._post_script_prompt_context(prepared, scan, prompt_template, prompt_context)
+                    _, final_prompt, context_fit = shrink_context_to_fit(
+                        context,
+                        lambda values: assemble(
+                            harness_prompt(
+                                render_prompt(prompt_template, values), multi_output=multi_output, schema=schema
+                            )
+                        ),
+                        budget=prompt_budget,
+                    )
+                    input_fit = context_fit or input_fit
+                else:
+
+                    def with_schema(body: str) -> str:
+                        return assemble(append_schema_prompt(f"{body.rstrip()}\n\n{NO_SECRETS_RULE}", schema))
+
+                    final_prompt = with_schema(prompt)
+                    if prompt_size(final_prompt) > prompt_budget and refit is not None:
+                        wrapper_chars = prompt_size(with_schema(""))
+                        prompt, refit_report = refit(prompt_budget - wrapper_chars)
+                        input_fit = refit_report or input_fit
+                        final_prompt = with_schema(prompt)
+                    if prompt_size(final_prompt) > prompt_budget:
+                        raise InputBudgetExceeded(size=prompt_size(final_prompt), budget=prompt_budget)
+            except InputBudgetExceeded as exc:
+                raise PostProcessInputTooLarge(
+                    f"The {kind} prompt cannot be brought within the input budget "
+                    f"(ENGINE_POST_PROCESS_MAX_INPUT_CHARS={input_budget}): {exc} "
+                    f"The model was not called. Diagnostic: {INPUT_TOO_LARGE_CODE}."
+                ) from exc
+            if input_fit:
+                LOGGER.warning(
+                    "scan %s %s job %s: prompt reduced to fit the input budget: %s",
+                    scan.get("id"),
+                    kind,
+                    metadata_id,
+                    json.dumps(input_fit, sort_keys=True),
+                )
+                audit.record(EVENT_INPUT_BUDGET_APPLIED, input_fit)
             thinking_effort = selection.thinking_effort
             with self.db.connect() as conn:
                 self.db.update_post_process_metadata(
@@ -695,6 +908,9 @@ class PostProcessor:
                         harness_arguments["prompt"] = audit.start_attempt(
                             attempt, prompt=final_prompt, feedback_errors=feedback_errors, runner_image=runner_image
                         )
+                        if prompt_size(harness_arguments["prompt"]) > input_budget:
+                            # Never reached with the bounded feedback; the budget still wins.
+                            harness_arguments["prompt"] = final_prompt
                         result = harness.run(
                             **harness_arguments,
                         )
@@ -832,6 +1048,21 @@ class PostProcessor:
             if not targets:
                 return False
             canonical_count = sum(1 for row in vulnerabilities if row.get("dedupe_is_canonical") is True)
+            # Input budget: an oversized batch is split (the other targets stay pending for the
+            # next batch) and anchors are shortened or reduced; no target is dropped.
+            selected_anchors = anchors
+            try:
+                fitted = fit_dedupe_prompt(
+                    current,
+                    selected_anchors,
+                    targets,
+                    canonical_count=canonical_count,
+                    budget=self._prompt_body_budget(dedupe_schema()),
+                )
+            except InputBudgetExceeded as exc:
+                raise PostProcessInputTooLarge(f"The dedupe prompt cannot be built: {exc}") from exc
+            anchors, targets = fitted.anchors, fitted.targets
+            batch = {"prompt": fitted.prompt, "anchors": anchors}
             omitted_anchors = max(0, canonical_count - len(anchors))
             if omitted_anchors:
                 LOGGER.info(
@@ -841,7 +1072,6 @@ class PostProcessor:
                     canonical_count,
                     omitted_anchors,
                 )
-            prompt = build_dedupe_prompt(current, anchors, targets, omitted_anchors)
             batch_index = self.db.next_post_process_batch_index(conn, scan_id, "dedupe")
             started = now_utc()
             selection = post_processing_model_selection(current)
@@ -865,7 +1095,15 @@ class PostProcessor:
             return False
 
         def validator(payload):
-            return validate_dedupe_payload(payload, anchors=anchors, targets=targets)
+            return validate_dedupe_payload(payload, anchors=batch["anchors"], targets=targets)
+
+        def refit(budget: int):
+            # Same targets, smaller budget: only anchors and field lengths may change.
+            refitted = fit_dedupe_prompt(
+                current, selected_anchors, targets, canonical_count=canonical_count, budget=budget, allow_split=False
+            )
+            batch.update(prompt=refitted.prompt, anchors=refitted.anchors)
+            return refitted.prompt, refitted.report
 
         started = now_utc()
         try:
@@ -873,11 +1111,14 @@ class PostProcessor:
                 metadata_id=metadata_id,
                 scan=current,
                 harness=harness,
-                prompt=prompt,
+                prompt=batch["prompt"],
                 schema=dedupe_schema(),
                 validator=validator,
                 kind="dedupe",
+                input_fit=fitted.report,
+                refit=refit,
             )
+            anchors = batch["anchors"]
             clusters = validate_dedupe_payload(payload, anchors=anchors, targets=targets)
             mapping = dedupe_mapping_from_clusters(clusters, scan_id=scan_id, anchors=anchors, targets=targets)
             run_time_ms = int((now_utc() - started).total_seconds() * 1000)
@@ -932,8 +1173,36 @@ class PostProcessor:
                 return False
             # Severity ranker mode hook: None keeps the bug bounty ranker; a
             # neutral plan supplies its own prompt, schema, validator and updates.
-            neutral = neutral_ranker_batch_for_scan(current, anchors, targets)
-            prompt = neutral.prompt if neutral else build_ranker_prompt(current, anchors, targets)
+            # Input budget: every ranked finding is an anchor of the next batch, so the prompt
+            # grows with the scan. An oversized batch is split (the other targets stay unranked
+            # for the next batch) and anchors are shortened or sampled; no target is dropped.
+            # Rank updates always use all anchors.
+            offered_targets = targets
+
+            def fit_batch(budget: int, *, allow_split: bool) -> dict[str, Any]:
+                batch_targets = offered_targets if allow_split else targets
+                plan = neutral_ranker_batch_for_scan(
+                    current, anchors, batch_targets, max_prompt_chars=budget, allow_split=allow_split
+                )
+                if plan:
+                    return {"neutral": plan, "prompt": plan.prompt, "targets": plan.targets, "fit": plan.input_fit}
+                fitted = fit_ranker_prompt(current, anchors, batch_targets, budget=budget, allow_split=allow_split)
+                return {"neutral": None, "prompt": fitted.prompt, "targets": fitted.targets, "fit": fitted.report}
+
+            try:
+                batch = fit_batch(
+                    self._prompt_body_budget(
+                        neutral_ranker_schema()
+                        if severity_ranker_mode(current) == NEUTRAL_RANKER_MODE
+                        else ranker_schema()
+                    ),
+                    allow_split=True,
+                )
+            except InputBudgetExceeded as exc:
+                raise PostProcessInputTooLarge(f"The ranker prompt cannot be built: {exc}") from exc
+            targets = batch["targets"]
+            neutral = batch["neutral"]
+            initial_fit = batch["fit"]
             batch_index = self.db.next_post_process_batch_index(conn, scan_id, "ranker")
             started = now_utc()
             selection = post_processing_model_selection(current)
@@ -957,9 +1226,14 @@ class PostProcessor:
             return False
 
         def validator(payload):
-            if neutral:
-                return neutral.validate(payload)
+            if batch["neutral"]:
+                return batch["neutral"].validate(payload)
             return validate_ranker_payload(payload, targets=targets)
+
+        def refit(budget: int):
+            # Same targets, smaller budget: only anchors and field lengths may change.
+            batch.update(fit_batch(budget, allow_split=False))
+            return batch["prompt"], batch["fit"]
 
         started = now_utc()
         try:
@@ -967,11 +1241,15 @@ class PostProcessor:
                 metadata_id=metadata_id,
                 scan=current,
                 harness=harness,
-                prompt=prompt,
+                prompt=batch["prompt"],
                 schema=neutral.schema if neutral else ranker_schema(),
                 validator=validator,
                 kind="ranker",
+                input_fit=initial_fit,
+                refit=refit,
             )
+            neutral = batch["neutral"]
+            prompt = batch["prompt"]
             # Ranking reasoning is stored and shown to users: mask secret values first.
             payload = redact_json_secrets(payload)
             if neutral:
