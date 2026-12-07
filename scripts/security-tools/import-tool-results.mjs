@@ -30,8 +30,11 @@ export const TOOL_INPUT_FORMATS = Object.freeze([
   'gitleaks',
   'trivy',
   'npm-audit',
+  'semgrep',
+  'dotnet-vulnerable',
+  'checkov',
 ]);
-export const TOOL_CATEGORIES = Object.freeze(['sca', 'secrets', 'iac', 'sast', 'other']);
+export const TOOL_CATEGORIES = Object.freeze(['sca', 'secrets', 'iac', 'sast', 'container', 'other']);
 export const MAX_TOOL_CONTENT_BYTES = 10 * 1024 * 1024;
 export const DEFAULT_API_URL = 'http://localhost:3002';
 const REQUEST_TIMEOUT_MS = 120_000;
@@ -72,7 +75,7 @@ export function manifestEntries(manifest, dir) {
   if (!manifest || typeof manifest !== 'object' || !Array.isArray(manifest.tools)) {
     throw new ImportUsageError('manifest.json must contain a tools array.');
   }
-  const target = typeof manifest.target_name === 'string' ? manifest.target_name.slice(0, 1000) : null;
+  const defaultTarget = typeof manifest.target_name === 'string' ? manifest.target_name.slice(0, 1000) : null;
   return manifest.tools
     .filter((entry) => entry && typeof entry === 'object' && entry.status === 'ok')
     .map((entry) => {
@@ -86,7 +89,10 @@ export function manifestEntries(manifest, dir) {
         toolVersion: entry.version ? String(entry.version) : null,
         format: String(entry.format || ''),
         category: entry.category ? String(entry.category) : null,
-        target: target || null,
+        // The runner records, per output, the root that absolute paths in it lie under, or the
+        // project directory for npm audit; older manifests only have the name of the tree.
+        target:
+          (typeof entry.target === 'string' && entry.target ? entry.target.slice(0, 1000) : defaultTarget) || null,
         sha256: typeof entry.sha256 === 'string' ? entry.sha256.toLowerCase() : null,
         fromManifest: true,
       };
