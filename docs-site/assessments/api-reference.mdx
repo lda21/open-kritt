@@ -145,8 +145,8 @@ Item lists (findings, requirements, jobs) default to 50 per page, at most 200, a
 | --- | --- | --- |
 | `toolName` | Yes | Up to 100 characters, for example `osv-scanner`. |
 | `toolVersion` | No | Up to 100 characters. |
-| `format` | Yes | `sarif`, `cyclonedx`, `osv-scanner`, `gitleaks`, `trivy` or `npm-audit`. |
-| `category` | No | `sca`, `secrets`, `iac`, `sast` or `other`. Defaults by format: `sca` for CycloneDX, OSV-Scanner and npm audit, `secrets` for gitleaks, `other` for SARIF and Trivy. |
+| `format` | Yes | `sarif`, `cyclonedx`, `osv-scanner`, `gitleaks`, `trivy`, `npm-audit`, `semgrep`, `dotnet-vulnerable` or `checkov`. |
+| `category` | No | `sca`, `secrets`, `iac`, `sast`, `container` or `other`. Defaults by format: `sca` for CycloneDX, OSV-Scanner, npm audit and dotnet-vulnerable, `secrets` for gitleaks, `sast` for Semgrep, `iac` for Checkov, `other` for SARIF and Trivy. |
 | `target` | No | Up to 1,000 characters describing what was scanned. |
 | `content` | Yes | The tool's JSON output, as a JSON value or as a string. At most 10 MiB; larger content returns `413`. |
 
