@@ -329,6 +329,8 @@ def _looks_secret_bearing(value: str) -> bool:
 
 
 _WINDOWS_ROOT_RE = re.compile(r"^[A-Za-z]:/")
+_LABEL_PREFIX = "@label:"
+_PATH_FORMATS = frozenset({"sarif", "semgrep", "gitleaks", "osv-scanner", "trivy", "checkov", "dotnet-vulnerable"})
 
 
 def _is_absolute_root(root: str) -> bool:
@@ -346,7 +348,14 @@ def _relative(path: Any, target_root: str | None) -> str:
         if re.match(r"^/[A-Za-z]:/", text):
             text = text[1:]
     root = (target_root or "").strip().replace("\\", "/").rstrip("/")
-    if root and _is_absolute_root(root):
+    if root.startswith(_LABEL_PREFIX):
+        # A label (the tree's directory name) instead of a host path: absolute paths in the output are
+        # cut after the first directory of that name.
+        marker = f"/{root[len(_LABEL_PREFIX) :]}/"
+        index = f"/{text.lstrip('/')}".find(marker) if _is_absolute_root(text) else -1
+        if index != -1:
+            text = f"/{text.lstrip('/')}"[index + len(marker) :]
+    elif root and _is_absolute_root(root):
         # Windows drive paths compare case-insensitively.
         windows = bool(_WINDOWS_ROOT_RE.match(root))
         head = text[: len(root) + 1]
@@ -970,7 +979,10 @@ def _parse_gitleaks(raw: Any, *, tool_name: str, tool_version: str, target_root:
                 severity="high",
                 extra={
                     "commit": bounded_text(leak.get("Commit"), 64),
-                    "fingerprint": bounded_text(leak.get("Fingerprint"), 300),
+                    # gitleaks builds its fingerprint from the file path it scanned, which is a host path.
+                    "fingerprint": bounded_text(
+                        str(leak.get("Fingerprint") or "").replace(str(leak.get("File") or "\0"), path), 300
+                    ),
                 },
             )
         )
@@ -1001,6 +1013,9 @@ def _parse_trivy(raw: Any, *, tool_name: str, tool_version: str, target_root: st
         "container" if category == "container" or raw.get("ArtifactType") == "container_image" else "sca"
     )
     artifact_name = bounded_text(raw.get("ArtifactName"), 300)
+    if _is_absolute_root(artifact_name.replace("\\", "/")):
+        # A scanned directory: keep its name, not the host path.
+        artifact_name = posixpath.basename(artifact_name.replace("\\", "/").rstrip("/"))
     for result in raw.get("Results") or []:
         if not isinstance(result, dict):
             continue
@@ -1105,6 +1120,9 @@ def _parse_trivy(raw: Any, *, tool_name: str, tool_version: str, target_root: st
         "schema_version": raw.get("SchemaVersion"),
         "artifact_name": artifact_name or None,
         "artifact_type": bounded_text(raw.get("ArtifactType"), 40) or None,
+        "reported_tool_version": bounded_text((raw.get("Trivy") or {}).get("Version"), 100) or None
+        if isinstance(raw.get("Trivy"), dict)
+        else None,
     }
     return findings, summary
 
@@ -1643,6 +1661,10 @@ def parse_tool_output(
     tool_name = bounded_text(tool_name, 100)
     tool_version = bounded_text(tool_version, 100)
     target_root = target if isinstance(target, str) and _is_absolute_root(target.strip().replace("\\", "/")) else None
+    if target_root is None and input_format in _PATH_FORMATS and isinstance(target, str):
+        label = target.strip().strip("/")
+        if label and label != "." and "/" not in label and "\\" not in label:
+            target_root = _LABEL_PREFIX + label
     sanitized, removed = sanitize_tool_raw(input_format, raw, category=category)
     common = {"tool_name": tool_name, "tool_version": tool_version, "target_root": target_root}
     if input_format == "sarif":

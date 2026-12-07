@@ -620,7 +620,8 @@ function monorepo(dir) {
 
 function preparedData(dir) {
   const data = path.join(dir, 'data');
-  mkdirSync(path.join(data, 'osv/osv-scanner'), { recursive: true });
+  mkdirSync(path.join(data, 'osv/osv-scalibr/npm'), { recursive: true });
+  writeFileSync(path.join(data, 'osv/osv-scalibr/npm/all.zip'), 'x');
   mkdirSync(path.join(data, 'trivy/db'), { recursive: true });
   writeFileSync(path.join(data, 'trivy/db/trivy.db'), 'x');
   mkdirSync(path.join(data, 'semgrep-rules/csharp'), { recursive: true });
@@ -654,7 +655,7 @@ test('by default the runner is offline: tools that need the network or data are 
   assert.equal(entries.gitleaks.pin, `${pins.GITLEAKS_VERSION}:match`);
   assert.match(entries.gitleaks.command, /--redact/);
   assert.deepEqual(entries.gitleaks.notes, ['the checkout has its own .gitleaks.toml, which gitleaks applies']);
-  assert.equal(entries.gitleaks.target, fsRealpath(target));
+  assert.equal(entries.gitleaks.target, 'monorepo', 'a label, never a host path');
   assert.match(entries['osv-scanner'].skipped_reason, /offline vulnerability database not found/);
   assert.match(entries['trivy-fs'].skipped_reason, /offline Trivy database not found/);
   assert.match(entries['trivy-image'].skipped_reason, /no built image archive/);
@@ -666,7 +667,7 @@ test('by default the runner is offline: tools that need the network or data are 
     assert.equal(skipped.file, null);
   }
   // The trivy config scan ran offline against pinned, local checks only.
-  assert.match(entries['trivy-config'].command, /--skip-db-update/);
+  assert.match(entries['trivy-config'].command, /--disable-telemetry/);
   assert.match(entries['trivy-config'].command, /--skip-check-update/);
   assert.match(entries.checkov.command, /--skip-download/);
   assert.match(entries.checkov.command, /--skip-framework secrets sca_package sca_image/);
@@ -714,7 +715,7 @@ test('with data and network allowed the runner runs every applicable tool once p
   assert.equal(files['npm-audit-admin.json'].target, 'admin');
   assert.equal(files['npm-audit-web.json'].format, 'npm-audit');
   // Tools whose output holds absolute paths record the root to strip.
-  assert.equal(files['osv-scanner.json'].target, fsRealpath(target));
+  assert.equal(files['osv-scanner.json'].target, 'monorepo');
   assert.equal(files['semgrep.json'].format, 'semgrep');
   assert.equal(files['semgrep.json'].category, 'sast');
   assert.equal(files['trivy-image-1.json'].category, 'container');
@@ -722,7 +723,12 @@ test('with data and network allowed the runner runs every applicable tool once p
   const dotnet = files['dotnet-vulnerable-src_Api_Api.csproj.json'];
   assert.equal(dotnet.format, 'dotnet-vulnerable');
   assert.equal(dotnet.version, '8.0.404');
-  assert.match(dotnet.target, /dotnet-src$/, 'dotnet ran on a copy, not on the checkout');
+  assert.equal(dotnet.target, 'monorepo');
+  assert.match(
+    dotnet.command,
+    /\/dotnet\/monorepo\/src\/Api\/Api\.csproj/,
+    'dotnet ran on a copy, not on the checkout'
+  );
   assert.match(dotnet.command, /package --vulnerable --include-transitive --format json/);
   assert.equal(files['roslyn-src_Api_Api.csproj.sarif'].format, 'sarif');
   assert.equal(files['roslyn-src_Api_Api.csproj.sarif'].category, 'sast');
@@ -742,6 +748,10 @@ test('with data and network allowed the runner runs every applicable tool once p
     if (tool === 'semgrep') assert.equal(environment.trim(), 'off unset 1');
   }
   assert.equal(manifest.target_files_modified, 0);
+  assert.ok(
+    manifest.tools.every((entry) => !entry.target || !path.isAbsolute(entry.target)),
+    'no manifest target is a host path'
+  );
   assert.ok(!existsSync(path.join(target, 'src/Api/obj')), 'nothing was restored in the checkout');
   // The scratch directory is gone: the output directory holds the outputs and the manifest only.
   assert.ok(!readdirSync(outdir).some((name) => name.startsWith('.work-')));
@@ -928,7 +938,7 @@ test('manifest entries carry a per-output target that the importer sends', (t) =
   const entries = manifestEntries(readManifest(outdir), outdir);
   const targets = Object.fromEntries(entries.map((entry) => [entry.name, entry.target]));
   assert.equal(targets['npm-audit-web.json'], 'web');
-  assert.equal(targets['gitleaks.json'], fsRealpath(target));
+  assert.equal(targets['gitleaks.json'], 'monorepo');
   assert.deepEqual([...new Set(entries.map((entry) => entry.format))].sort(), ['gitleaks', 'npm-audit']);
   // Manifests written before targets were recorded fall back to the tree name.
   const legacy = manifestEntries(
@@ -1011,7 +1021,7 @@ test('fetch-tools.sh refuses semgrep and checkov without a hash lock', (t) => {
   const dir = tempDir(t);
   stubBin(dir);
   const install = path.join(dir, 'install');
-  const result = runScript(FETCH_TOOLS, dir, [install, 'semgrep']);
+  const result = runScript(FETCH_TOOLS, dir, [install, 'semgrep'], { OPENKRITT_LOCKS_DIR: path.join(dir, 'no-locks') });
   assert.equal(result.status, 2);
   assert.match(
     result.stderr,

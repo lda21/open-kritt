@@ -1,0 +1,22 @@
+[
+ {
+  "RuleID": "github-pat",
+  "Description": "Uncovered a GitHub Personal Access Token, potentially leading to unauthorized repository access and sensitive content exposure.",
+  "StartLine": 3,
+  "EndLine": 3,
+  "StartColumn": 26,
+  "EndColumn": 65,
+  "Match": "REDACTED",
+  "Secret": "REDACTED",
+  "File": "/work/monorepo/src/Api/appsettings.json",
+  "SymlinkFile": "",
+  "Commit": "",
+  "Entropy": 4.734184,
+  "Author": "",
+  "Email": "",
+  "Date": "",
+  "Message": "",
+  "Tags": [],
+  "Fingerprint": "/work/monorepo/src/Api/appsettings.json:github-pat:3"
+ }
+]

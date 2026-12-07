@@ -62,15 +62,20 @@ cd -- "$DATA"
 TRIVY=$(find_tool trivy)
 if [ -n "$TRIVY" ]; then
   printf 'fetching the Trivy vulnerability database and Java index\n' >&2
-  "$TRIVY" --cache-dir "$DATA/trivy" image --quiet --download-db-only
-  "$TRIVY" --cache-dir "$DATA/trivy" image --quiet --download-java-db-only
+  "$TRIVY" --disable-telemetry --skip-version-check --cache-dir "$DATA/trivy" image --quiet --download-db-only
+  "$TRIVY" --disable-telemetry --skip-version-check --cache-dir "$DATA/trivy" image --quiet --download-java-db-only
   # `trivy config` downloads the checks bundle into the cache on first use; scan an empty directory.
   empty=$(mktemp -d "$DATA/.empty-XXXXXX")
-  "$TRIVY" --cache-dir "$DATA/trivy" config --quiet --format json --output /dev/null "$empty"
+  "$TRIVY" --disable-telemetry --skip-version-check --cache-dir "$DATA/trivy" config --quiet --format json --output /dev/null "$empty"
   rmdir -- "$empty"
 else
   printf 'skipped Trivy data: trivy not found (run fetch-tools.sh)\n' >&2
 fi
+
+# osv-scanner 2.x renamed --output to --output-file.
+osv_output_flag() {
+  if "$1" scan source --help 2>&1 | grep -q -- '--output-file'; then printf -- '--output-file'; else printf -- '--output'; fi
+}
 
 OSV=$(find_tool osv-scanner)
 if [ -z "$OSV" ]; then
@@ -81,7 +86,7 @@ else
   printf 'fetching the OSV databases for the ecosystems found in %s\n' "$REPO" >&2
   mkdir -p -- "$DATA/osv"
   OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY="$DATA/osv" "$OSV" scan source --offline --download-offline-databases \
-    --format json --output /dev/null --recursive "$REPO" || [ "$?" -eq 1 ]
+    --format json "$(osv_output_flag "$OSV")" /dev/null --recursive "$REPO" || [ "$?" -eq 1 ]
 fi
 
 if command -v git >/dev/null 2>&1; then
