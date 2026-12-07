@@ -53,7 +53,7 @@ const inputStyle = {
   borderRadius: 7,
   background: 'var(--surface)',
   color: 'var(--text)',
-  font: 'inherit',
+  fontFamily: 'inherit',
   fontSize: 12.5,
 };
 
@@ -77,7 +77,7 @@ export function Pill({ meta, children }) {
 
 function Card({ title, children, style }) {
   return (
-    <section style={{ ...cardStyle, ...style }}>
+    <section style={{ ...cardStyle, overflowX: 'auto', ...style }}>
       {title && <SectionLabel style={{ marginBottom: 10 }}>{title}</SectionLabel>}
       {children}
     </section>
@@ -208,7 +208,9 @@ export function AssuranceCard({ assurance }) {
       <div className="mono" style={{ fontSize: 11, letterSpacing: '0.07em', color }}>
         {established ? 'ASSURANCE ESTABLISHED' : 'ASSURANCE NOT ESTABLISHED'}
       </div>
-      <div style={{ fontSize: 17, fontWeight: 600, marginTop: 6, lineHeight: 1.45 }}>{assurance.statement}</div>
+      <div style={{ fontSize: 17, fontWeight: 600, marginTop: 6, lineHeight: 1.45, overflowWrap: 'anywhere' }}>
+        {assurance.statement}
+      </div>
       {assurance.outcome && (
         <div style={{ fontSize: 14, marginTop: 10, lineHeight: 1.5 }}>
           <strong>Outcome: </strong>
@@ -492,7 +494,7 @@ export function FindingsTab({ findings, initialExpanded = [] }) {
         <div style={{ fontSize: 13, color: 'var(--text-2)' }}>No findings match the filters.</div>
       ) : (
         <div style={{ overflowX: 'auto' }}>
-          <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+          <table style={{ width: '100%', minWidth: 760, borderCollapse: 'collapse' }}>
             <thead>
               <tr>
                 <th style={{ ...thStyle, width: 24 }} />
@@ -516,14 +518,14 @@ export function FindingsTab({ findings, initialExpanded = [] }) {
                     <td style={{ ...tdStyle, color: sevColor(finding.impact_level), fontWeight: 500 }}>
                       {humanize(finding.impact_level) || '—'}
                     </td>
-                    <td style={{ ...tdStyle, wordBreak: 'break-word' }}>
+                    <td style={{ ...tdStyle, wordBreak: 'break-word', minWidth: 200 }}>
                       {displayText(finding.title) || `Finding #${finding.id}`}
                     </td>
                     <td style={tdStyle}>
                       <Pill meta={verdictMeta(finding.verdict)} />
                     </td>
-                    <td style={tdStyle}>{displayText(finding.cwe) || '—'}</td>
-                    <td className="mono" style={{ ...tdStyle, fontSize: 12, wordBreak: 'break-all' }}>
+                    <td style={{ ...tdStyle, whiteSpace: 'nowrap' }}>{displayText(finding.cwe) || '—'}</td>
+                    <td className="mono" style={{ ...tdStyle, fontSize: 12, overflowWrap: 'anywhere', minWidth: 180 }}>
                       {displayText(finding.location) || '—'}
                     </td>
                   </tr>,
@@ -635,7 +637,7 @@ export function RequirementsTab({ requirements, initialExpanded = [] }) {
         <div style={{ fontSize: 13, color: 'var(--text-2)' }}>No requirements match the filters.</div>
       ) : (
         <div style={{ overflowX: 'auto' }}>
-          <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+          <table style={{ width: '100%', minWidth: 640, borderCollapse: 'collapse' }}>
             <thead>
               <tr>
                 <th style={{ ...thStyle, width: 24 }} />
@@ -668,7 +670,7 @@ export function RequirementsTab({ requirements, initialExpanded = [] }) {
                     <td style={tdStyle}>
                       <Pill meta={requirementStatusMeta(row.status)} />
                     </td>
-                    <td style={{ ...tdStyle, wordBreak: 'break-word' }}>
+                    <td style={{ ...tdStyle, wordBreak: 'break-word', minWidth: 220 }}>
                       {displayText(row.text) || displayText(row.section_name)}
                     </td>
                     <td style={{ ...tdStyle, color: 'var(--text-2)' }}>{followUps.join(', ') || '—'}</td>

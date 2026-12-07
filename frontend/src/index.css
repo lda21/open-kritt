@@ -1807,3 +1807,14 @@ a {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+@media (max-width: 700px) {
+  .assessments-page {
+    padding: 22px 16px 48px !important;
+  }
+
+  .assessment-heading {
+    flex-direction: column;
+    align-items: flex-start !important;
+  }
+}

@@ -44,7 +44,7 @@ export function AssessmentsTable({ items }) {
     <div
       style={{ overflowX: 'auto', border: '1px solid var(--border)', borderRadius: 12, background: 'var(--surface)' }}
     >
-      <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+      <table style={{ width: '100%', minWidth: 880, borderCollapse: 'collapse' }}>
         <thead>
           <tr>
             <th style={thStyle}>Name</th>
@@ -69,7 +69,7 @@ export function AssessmentsTable({ items }) {
                   {assessment.name || `Assessment #${assessment.id}`}
                 </Link>
               </td>
-              <td className="mono" style={{ ...tdStyle, fontSize: 12, wordBreak: 'break-all' }}>
+              <td className="mono" style={{ ...tdStyle, fontSize: 12, overflowWrap: 'anywhere', minWidth: 150 }}>
                 {assessment.repoFull || '—'}
               </td>
               <td style={tdStyle}>
@@ -98,7 +98,7 @@ export default function Assessments() {
   const items = data?.items || [];
 
   return (
-    <div style={{ padding: '30px 32px', maxWidth: 1180 }}>
+    <div className="assessments-page" style={{ padding: '30px 32px', maxWidth: 1180 }}>
       <div style={{ marginBottom: 18 }}>
         <div style={{ fontSize: 27, fontWeight: 600, letterSpacing: '-0.02em' }}>Assessments</div>
         <div style={{ fontSize: 14, color: 'var(--text-2)', marginTop: 3 }}>
