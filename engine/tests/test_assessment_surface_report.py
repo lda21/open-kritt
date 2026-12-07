@@ -480,6 +480,84 @@ def test_report_shows_control_gap_groups_related_links_locations_and_review_flag
     assert "src/views/v1.py:10, src/views/v1.py:40" in markdown
 
 
+def test_report_keeps_rejected_unreachable_unvalidated_and_human_findings_visible():
+    findings = [
+        finding(
+            1,
+            validation_verdict="false_positive",
+            validation={
+                "verdict_reason": "control_present",
+                "nature": "vulnerability",
+                "verified_evidence_count": 2,
+                "verdict_reasoning": "a parameterized query is used",
+                "reachable": "yes",
+            },
+        ),
+        finding(
+            2,
+            validation_verdict="confirmed",
+            finding_class="vulnerable_component",
+            validation={"verdict_reason": "evidence_verified", "nature": "affected_component", "reachable": "no"},
+        ),
+        finding(
+            3,
+            validation_verdict="needs_human",
+            validation={"verdict_reason": "intent_undocumented", "intent_question": "Is public read access intended?"},
+        ),
+        finding(
+            4,
+            validation_verdict="inconclusive",
+            validation={"verdict_reason": "insufficient_evidence", "downgrade_reason": "no verified evidence"},
+        ),
+        finding(5, validation_verdict=None, validation={"status": "failed", "error": "model timed out"}),
+        finding(6, validation_verdict=None, validation=None),
+        finding(7, validation_verdict="confirmed", validation={"summary": "stored before verdict reasons"}),
+    ]
+    jobs = [{"stage": "validation", "kind": "plan", "status": "completed", "output_json": {"skipped_finding_ids": [6]}}]
+    report = build_report(
+        assessment={"id": 1, "name": "x", "status": "completed", "asvs_level": 1},
+        member_scans=[],
+        tool_runs=[],
+        findings=findings,
+        requirements=[],
+        catalog=CATALOG,
+        surface=None,
+        jobs=jobs,
+        stage_notes={},
+        technology_profile=None,
+        evidence_available=True,
+        generated_at="2026-01-01T00:00:00Z",
+    )
+    by_id = {item["id"]: item for item in report["findings"]["items"]}
+    assert by_id[5]["not_validated_reason"] == "validation_failed: model timed out"
+    assert by_id[6]["not_validated_reason"].startswith("job_limit")
+    assert by_id[7]["verdict_reason"] is None
+    assert report["findings"]["by_verdict_reason"]["control_present"] == 1
+    markdown = render_markdown(report)
+    assert "### Rejected as false positives" in markdown
+    assert "| #1 Finding 1 \\| pipe | control_present | vulnerability | 2 | src/app.py:5 |" in markdown
+    assert "### Unreachable findings" in markdown
+    assert "| #2 Finding 2 \\| pipe | confirmed | evidence_verified | affected_component |" in markdown
+    assert "| #3 Finding 3 \\| pipe | intent_undocumented | Is public read access intended? |" in markdown
+    assert "| #4 Finding 4 \\| pipe | inconclusive | insufficient_evidence | no verified evidence |" in markdown
+    assert "### Not validated" in markdown
+    disabled = build_report(
+        assessment={"id": 1, "asvs_level": 1, "configuration": {"stages": {"validation": False}}},
+        member_scans=[],
+        tool_runs=[],
+        findings=[finding(8, validation_verdict=None, validation=None)],
+        requirements=[],
+        catalog=CATALOG,
+        surface=None,
+        jobs=[],
+        stage_notes={},
+        technology_profile=None,
+        evidence_available=True,
+        generated_at="2026-01-01T00:00:00Z",
+    )
+    assert disabled["findings"]["items"][0]["not_validated_reason"].startswith("stage_disabled")
+
+
 def test_md_cell_escapes_table_breaking_characters():
     assert md_cell("a|b\nc<d>") == "a\\|b c&lt;d&gt;"
     assert md_cell(None) == "-"

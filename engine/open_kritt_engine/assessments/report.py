@@ -293,6 +293,12 @@ def canonical_findings_section(findings: list[dict[str, Any]], tool_runs: list[d
                 "asvs_requirements": list(record.get("asvs_requirements") or []),
                 "verdict": record.get("validation_verdict") or "not_validated",
                 "verdict_reasoning": validation.get("verdict_reasoning"),
+                "verdict_reason": validation.get("verdict_reason"),
+                "nature": validation.get("nature"),
+                "reachable": validation.get("reachable"),
+                "intent_question": validation.get("intent_question") or None,
+                "downgrade_reason": validation.get("downgrade_reason"),
+                "validation_error": validation.get("error") if validation.get("status") == "failed" else None,
                 "verified_evidence_count": validation.get("verified_evidence_count", 0),
                 "location": _finding_location(finding),
                 "evidence_locations": list(finding.get("evidence_locations") or [])[:10],
@@ -312,6 +318,39 @@ def canonical_findings_section(findings: list[dict[str, Any]], tool_runs: list[d
             item["id"],
         )
     )
+    return out
+
+
+def not_validated_reasons(
+    items: list[dict[str, Any]], *, assessment: dict[str, Any], jobs: list[dict[str, Any]]
+) -> dict[int, str]:
+    """Why each canonical finding without a verdict was not validated."""
+
+    configuration = assessment.get("configuration") if isinstance(assessment.get("configuration"), dict) else {}
+    stages = configuration.get("stages") if isinstance(configuration.get("stages"), dict) else {}
+    disabled = stages.get("validation") is False
+    skipped: set[int] = set()
+    planned = False
+    for job in jobs:
+        if job.get("stage") != "validation":
+            continue
+        planned = True
+        if job.get("kind") == "plan" and isinstance(job.get("output_json"), dict):
+            skipped.update(int(value) for value in job["output_json"].get("skipped_finding_ids") or [])
+    out: dict[int, str] = {}
+    for item in items:
+        if item["verdict"] != "not_validated":
+            continue
+        if item.get("validation_error"):
+            out[item["id"]] = f"validation_failed: {bounded_text(item['validation_error'], 300)}"
+        elif disabled:
+            out[item["id"]] = "stage_disabled: the validation stage was switched off for this assessment"
+        elif item["id"] in skipped:
+            out[item["id"]] = "job_limit: the assessment's job limit was reached before this finding was validated"
+        elif planned:
+            out[item["id"]] = "not_run: no validation result was recorded for this finding"
+        else:
+            out[item["id"]] = "pending: the validation stage has not run yet"
     return out
 
 
@@ -358,6 +397,9 @@ def build_report(
             }
         )
     canonical = canonical_findings_section(findings, tool_runs)
+    reasons = not_validated_reasons(canonical, assessment=assessment, jobs=jobs)
+    for item in canonical:
+        item["not_validated_reason"] = reasons.get(item["id"])
     verdicts = Counter(item["verdict"] for item in canonical)
     return {
         "report_version": REPORT_VERSION,
@@ -417,6 +459,9 @@ def build_report(
             "canonical_count": len(canonical),
             "total_count": len(findings),
             "by_verdict": dict(sorted(verdicts.items())),
+            "by_verdict_reason": dict(
+                sorted(Counter(item["verdict_reason"] for item in canonical if item.get("verdict_reason")).items())
+            ),
             "items": canonical,
         },
         "surface": surface,
@@ -460,6 +505,114 @@ def _evidence_paths(row: dict[str, Any], limit: int = 4) -> str:
         if len(out) >= limit:
             break
     return "; ".join(out)
+
+
+def _finding_label(item: dict[str, Any]) -> str:
+    return f"#{item['id']} {item.get('title') or ''}".strip()
+
+
+def _verdict_sections(items: list[dict[str, Any]]) -> list[str]:
+    """Findings that are not confirmed stay visible, each with the reason it was not confirmed."""
+
+    lines: list[str] = []
+    rejected = [item for item in items if item.get("verdict") == "false_positive"]
+    if rejected:
+        lines.extend(
+            [
+                "### Rejected as false positives",
+                "",
+                "The validator rejected these claims with verified evidence. They do not affect requirement "
+                "decisions; check the reason and the evidence before dismissing them.",
+                "",
+            ]
+        )
+        lines.extend(
+            _table(
+                ["Finding", "Reason", "Nature", "Verified evidence", "Location", "Reasoning"],
+                [
+                    [
+                        _finding_label(item),
+                        item.get("verdict_reason") or "not recorded",
+                        item.get("nature") or "-",
+                        item.get("verified_evidence_count", 0),
+                        item.get("location"),
+                        item.get("verdict_reasoning"),
+                    ]
+                    for item in rejected
+                ],
+            )
+        )
+    unreachable = [
+        item
+        for item in items
+        if item.get("reachable") == "no"
+        or item.get("nature") == "unreachable_functionality"
+        or item.get("verdict_reason") == "not_reachable"
+    ]
+    if unreachable:
+        lines.extend(
+            [
+                "### Unreachable findings",
+                "",
+                "Weaknesses whose affected code or functionality the validator found not to be reached by "
+                "untrusted input. An affected component that ships stays a finding (component hygiene).",
+                "",
+            ]
+        )
+        lines.extend(
+            _table(
+                ["Finding", "Verdict", "Reason", "Nature", "Location"],
+                [
+                    [
+                        _finding_label(item),
+                        item.get("verdict"),
+                        item.get("verdict_reason") or "-",
+                        item.get("nature") or "-",
+                        item.get("location"),
+                    ]
+                    for item in unreachable
+                ],
+            )
+        )
+    questions = [item for item in items if item.get("verdict") == "needs_human"]
+    if questions:
+        lines.extend(["### Questions for a reviewer", ""])
+        lines.extend(
+            _table(
+                ["Finding", "Reason", "Question"],
+                [
+                    [_finding_label(item), item.get("verdict_reason") or "-", item.get("intent_question") or "-"]
+                    for item in questions
+                ],
+            )
+        )
+    undecided = [item for item in items if item.get("verdict") in ("inconclusive", "needs_runtime")]
+    if undecided:
+        lines.extend(["### Inconclusive and runtime-dependent findings", ""])
+        lines.extend(
+            _table(
+                ["Finding", "Verdict", "Reason", "Engine note"],
+                [
+                    [
+                        _finding_label(item),
+                        item.get("verdict"),
+                        item.get("verdict_reason") or "-",
+                        item.get("downgrade_reason") or "-",
+                    ]
+                    for item in undecided
+                ],
+            )
+        )
+    not_validated = [item for item in items if item.get("verdict") == "not_validated"]
+    if not_validated:
+        lines.extend(["### Not validated", ""])
+        lines.extend(
+            _table(
+                ["Finding", "Reason"],
+                [[_finding_label(item), item.get("not_validated_reason") or "-"] for item in not_validated],
+            )
+        )
+    return lines
 
 
 def render_markdown(report: dict[str, Any]) -> str:
@@ -637,6 +790,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             ],
         )
     )
+    lines.extend(_verdict_sections(findings["items"]))
     merged = [item for item in findings["items"] if item.get("merged_findings")]
     if merged:
         lines.extend(

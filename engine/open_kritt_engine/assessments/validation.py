@@ -18,6 +18,15 @@ Deterministic post-checks:
   verified evidence exists (``inconclusive`` otherwise). Unreachable affected
   functionality lowers the impact; it does not remove the outdated component.
 
+* the validator classifies the claim's ``nature`` (what kind of issue it is)
+  separately from its ``verdict`` (whether it holds), and gives a
+  ``verdict_reason`` category that must fit the verdict;
+* a rejection (``false_positive``) needs verified evidence; without it the
+  finding becomes ``inconclusive`` with reason ``insufficient_evidence``;
+* a rejection because the behaviour is intended needs a documented intent
+  (operator context, project documentation or a code comment); an intent the
+  validator only inferred becomes ``needs_human`` with the question to ask.
+
 Tool advisories for one component in one manifest are validated together, up to
 ``MAX_COMPONENT_GROUP`` per job: the validator traces the component's use once
 and returns one result per advisory, each checked like a single answer.
@@ -54,6 +63,42 @@ REACHABILITY = ("yes", "no", "unknown")
 # Whether the component version that ships falls inside the advisory's affected
 # range. Only meaningful for component claims; other claims use not_applicable.
 COMPONENT_AFFECTED = ("yes", "no", "unknown", "not_applicable")
+# What kind of issue the claim describes, independent of whether it holds.
+NATURES = (
+    "vulnerability",
+    "affected_component",
+    "unreachable_functionality",
+    "missing_control",
+    "insecure_configuration",
+    "no_security_effect",
+)
+# Why the verdict was reached; each verdict accepts only its own categories.
+VERDICT_REASONS: dict[str, tuple[str, ...]] = {
+    "confirmed": ("evidence_verified",),
+    "false_positive": (
+        "not_reachable",
+        "attacker_cannot_control_input",
+        "control_present",
+        "component_not_affected",
+        "intended_design",
+        "no_security_effect",
+        "factually_wrong",
+    ),
+    "needs_human": ("intent_undocumented", "business_rule", "external_information"),
+    "needs_runtime": ("runtime_configuration", "runtime_behaviour"),
+    "inconclusive": ("insufficient_evidence", "contradictory_evidence"),
+}
+ALL_VERDICT_REASONS = tuple(reason for reasons in VERDICT_REASONS.values() for reason in reasons)
+DEFAULT_VERDICT_REASON = {
+    "confirmed": "evidence_verified",
+    "false_positive": "factually_wrong",
+    "needs_human": "external_information",
+    "needs_runtime": "runtime_behaviour",
+    "inconclusive": "insufficient_evidence",
+}
+# Where an "intended design" claim comes from. Only documented sources can reject a finding.
+INTENT_SOURCES = ("not_applicable", "operator_context", "documentation", "code_comment", "inferred")
+DOCUMENTED_INTENT_SOURCES = frozenset({"operator_context", "documentation", "code_comment"})
 MAX_OPERATOR_CONTEXT_CHARS = 20_000
 MAX_COMPONENT_GROUP = 8
 UNRESOLVED_VERDICTS = ("confirmed", "needs_runtime", "needs_human", "inconclusive")
@@ -73,8 +118,12 @@ CLAIM_FIELDS = (
 
 def _validation_properties() -> dict[str, Any]:
     return {
+        "nature": {"type": "string", "enum": list(NATURES)},
         "verdict": {"type": "string", "enum": list(VERDICTS)},
+        "verdict_reason": {"type": "string", "enum": list(ALL_VERDICT_REASONS)},
         "verdict_reasoning": {"type": "string"},
+        "intent_source": {"type": "string", "enum": list(INTENT_SOURCES)},
+        "intent_question": {"type": "string"},
         "reachable": {"type": "string", "enum": list(REACHABILITY)},
         "component_affected": {"type": "string", "enum": list(COMPONENT_AFFECTED)},
         "attacker_control": {"type": "string"},
@@ -248,9 +297,48 @@ def _candidate_requirements(
     ]
 
 
+def attacker_model_block(attacker_model: str | None) -> str:
+    return (
+        "Attacker model (who is untrusted and what they can reach; operator-supplied or the default):\n"
+        f"{attacker_model_text(attacker_model)}\n"
+        "Decide `attacker cannot control the input` and `not reachable` against this attacker model, not against "
+        "an attacker you assume.\n"
+    )
+
+
+NATURE_AND_REASON_INSTRUCTIONS = (
+    "Classify the claim twice, independently:\n"
+    "1. `nature` - what kind of issue it describes, whether or not it holds: `vulnerability` (an exploitable "
+    "flaw in first-party code), `affected_component` (a third-party component version inside an advisory's "
+    "affected range), `unreachable_functionality` (a flaw in code or component functionality the application "
+    "does not reach), `missing_control`, `insecure_configuration`, or `no_security_effect` (a correctness or "
+    "robustness defect that fails the security impact test).\n"
+    "2. `verdict` - whether the claim holds - with one `verdict_reason` category that fits it:\n"
+    "   - confirmed: `evidence_verified`;\n"
+    "   - false_positive: `not_reachable`, `attacker_cannot_control_input`, `control_present`, "
+    "`component_not_affected`, `intended_design`, `no_security_effect` or `factually_wrong`;\n"
+    "   - needs_human: `intent_undocumented`, `business_rule` or `external_information`;\n"
+    "   - needs_runtime: `runtime_configuration` or `runtime_behaviour`;\n"
+    "   - inconclusive: `insufficient_evidence` or `contradictory_evidence`.\n"
+    "A rejection (false_positive) must cite evidence the engine can verify (the control, the unreachable path, "
+    "the input source, the shipped version); without it the finding is recorded as inconclusive with "
+    "insufficient evidence.\n"
+    "Low impact, low likelihood or low severity is never a reason to reject a finding: validation decides "
+    "whether the weakness exists; severity is decided later.\n"
+    "Intended design: only reject a finding as `intended_design` when the intent is documented - in the "
+    "operator context, project documentation or a code comment - and set `intent_source` to where you found "
+    "it. If you only infer that a behaviour is intended, return needs_human with reason `intent_undocumented` "
+    "and `intent_source: inferred`, and put the question a reviewer should answer in `intent_question` (for "
+    "example: Is every authenticated user meant to be able to read other users' records?). Set "
+    "`intent_source` to `not_applicable` and `intent_question` to an empty string when intent plays no role; "
+    "also give an `intent_question` for `business_rule` and `external_information`.\n"
+)
+
+
 def _verdict_and_mapping_instructions(asvs_level: int) -> str:
     return (
         f"{SECURITY_IMPACT_TEST}\n"
+        f"{NATURE_AND_REASON_INSTRUCTIONS}\n"
         "Verdicts:\n"
         "- confirmed: the code shows the weakness exists and is reachable under the stated preconditions "
         "(for an affected component that ships: present, whether or not the affected functionality is "
@@ -286,6 +374,7 @@ def build_validation_prompt(
     catalog: AsvsCatalog,
     asvs_level: int,
     deployment_context: str = "",
+    attacker_model: str = "",
 ) -> str:
     claim = validation_claim(record)
     candidate_text = _candidate_requirements([claim], catalog)
@@ -301,6 +390,7 @@ def build_validation_prompt(
         "re-derive whether the weakness exists, how it would be reached and who controls the relevant input.\n\n"
         f"Target:\n{target_context}\n\n"
         f"{operator_context_text(deployment_context)}\n"
+        f"{attacker_model_block(attacker_model)}\n"
         f"{_class_guidance(str(claim['finding_class']))}{secret_note}\n"
         f"{_verdict_and_mapping_instructions(asvs_level)}"
         f"Claim JSON:\n{json.dumps(claim, ensure_ascii=False, separators=(',', ':'))}\n\n"
@@ -316,6 +406,7 @@ def build_group_validation_prompt(
     catalog: AsvsCatalog,
     asvs_level: int,
     deployment_context: str = "",
+    attacker_model: str = "",
 ) -> str:
     """One prompt for several advisories about one component and version."""
 
@@ -327,6 +418,7 @@ def build_group_validation_prompt(
         "and decide each claim on its own.\n\n"
         f"Target:\n{target_context}\n\n"
         f"{operator_context_text(deployment_context)}\n"
+        f"{attacker_model_block(attacker_model)}\n"
         f"{_class_guidance('vulnerable_component')}"
         "Work out once how the application declares and uses the component (manifests, lock files, imports and "
         "call sites); then, for each advisory, decide `component_affected` from that advisory's own affected "
@@ -373,10 +465,43 @@ def check_validation_output(
     soft_errors.extend(evidence_shape_errors(payload["evidence"]))
 
     evidence = verify(payload["evidence"], evidence_root)
+    verified = verified_count(evidence)
     verdict = payload["verdict"]
-    if verdict == "confirmed" and evidence_root.available and verified_count(evidence) == 0:
+    nature = payload["nature"]
+    reason = payload["verdict_reason"]
+    intent_source = payload["intent_source"]
+    intent_question = bounded_text(payload["intent_question"], 1000)
+    if verdict == "confirmed" and evidence_root.available and verified == 0:
         soft_errors.append("verdict confirmed requires at least one evidence item the engine can verify; none verified")
         soft_errors.extend(failed_verification_messages(evidence, field="evidence"))
+    if reason not in VERDICT_REASONS[verdict]:
+        soft_errors.append(
+            f"verdict_reason {reason} does not fit verdict {verdict}; use one of: "
+            + ", ".join(VERDICT_REASONS[verdict])
+        )
+    undocumented_intent = (
+        verdict == "false_positive" and reason == "intended_design" and intent_source not in DOCUMENTED_INTENT_SOURCES
+    )
+    if undocumented_intent:
+        soft_errors.append(
+            "a false_positive for intended_design needs a documented intent (intent_source operator_context, "
+            "documentation or code_comment); when the intent is only inferred return needs_human with reason "
+            "intent_undocumented and the question to ask in intent_question"
+        )
+    elif verdict == "false_positive" and evidence_root.available and verified == 0:
+        soft_errors.append(
+            "verdict false_positive requires at least one evidence item the engine can verify (the control, the "
+            "unreachable path, the input source or the shipped version); none verified. Without it return "
+            "inconclusive with reason insufficient_evidence"
+        )
+        soft_errors.extend(failed_verification_messages(evidence, field="evidence"))
+    if verdict == "needs_human" and not intent_question:
+        soft_errors.append("verdict needs_human requires intent_question: the question a reviewer should answer")
+    if verdict == "confirmed" and nature == "no_security_effect":
+        soft_errors.append(
+            "verdict confirmed contradicts nature no_security_effect: a defect without security effect is a "
+            "false_positive with reason no_security_effect"
+        )
 
     component_claim = "vulnerable_component" in (payload["finding_class"], record.get("finding_class"))
     component_contradiction = component_claim and verdict == "false_positive" and payload["component_affected"] == "yes"
@@ -399,13 +524,15 @@ def check_validation_output(
         notes.append("dropped invalid ASVS identifiers: " + ", ".join(item[:20] for item in asvs_invalid[:10]))
 
     final_verdict = verdict
+    final_reason = reason
     downgrade_reason = None
     reachable = payload["reachable"]
     if component_contradiction:
         # The model kept calling a shipped affected component a false positive.
         # Keep the finding: unreachable functionality lowers its rank, it does not
         # remove the outdated component.
-        final_verdict = "confirmed" if verified_count(evidence) else "inconclusive"
+        final_verdict = "confirmed" if verified else "inconclusive"
+        final_reason = "evidence_verified" if verified else "insufficient_evidence"
         if reachable == "yes":
             reachable = "unknown"
         notes.append(
@@ -413,25 +540,62 @@ def check_validation_output(
         )
         if final_verdict == "inconclusive":
             downgrade_reason = "component_affected yes contradicted false_positive and no evidence was verified"
-    elif verdict == "confirmed" and verified_count(evidence) == 0:
+    elif verdict == "confirmed" and verified == 0:
         final_verdict = "inconclusive"
+        final_reason = "insufficient_evidence"
         downgrade_reason = (
             "evidence_unverifiable: the evidence workspace was not readable by the engine"
             if not evidence_root.available
             else "confirmed verdict had no verified evidence after retries"
         )
         notes.append(f"verdict downgraded from confirmed to inconclusive: {downgrade_reason}")
+    elif verdict == "confirmed" and nature == "no_security_effect":
+        final_verdict = "inconclusive"
+        final_reason = "contradictory_evidence"
+        downgrade_reason = "confirmed verdict contradicted nature no_security_effect after retries"
+        notes.append(f"verdict changed from confirmed to inconclusive: {downgrade_reason}")
+    elif undocumented_intent:
+        final_verdict = "needs_human"
+        final_reason = "intent_undocumented"
+        downgrade_reason = "intended design was inferred, not documented; a reviewer must confirm the intent"
+        notes.append(f"verdict changed from false_positive to needs_human: {downgrade_reason}")
+    elif verdict == "false_positive" and verified == 0:
+        final_verdict = "inconclusive"
+        final_reason = "insufficient_evidence"
+        downgrade_reason = (
+            "evidence_unverifiable: the evidence workspace was not readable by the engine"
+            if not evidence_root.available
+            else "false_positive verdict had no verified evidence after retries"
+        )
+        notes.append(f"verdict changed from false_positive to inconclusive: {downgrade_reason}")
+    if final_reason not in VERDICT_REASONS[final_verdict]:
+        notes.append(
+            f"verdict_reason {final_reason} does not fit verdict {final_verdict}; "
+            f"recorded {DEFAULT_VERDICT_REASON[final_verdict]}"
+        )
+        final_reason = DEFAULT_VERDICT_REASON[final_verdict]
+    if final_verdict == "needs_human" and not intent_question:
+        title = bounded_text(validation_claim(record).get("title"), 200)
+        intent_question = (
+            f"Is the behaviour described in '{title}' intended, and is it acceptable for the stated attacker model?"
+        )
+        notes.append("intent_question was empty; recorded a generic question")
 
     result = {
         "verdict": final_verdict,
         "model_verdict": verdict,
+        "verdict_reason": final_reason,
+        "model_verdict_reason": reason,
+        "nature": nature,
+        "intent_source": intent_source,
+        "intent_question": intent_question if final_verdict in ("needs_human", "false_positive") else "",
         "downgrade_reason": downgrade_reason,
         "verdict_reasoning": bounded_text(payload["verdict_reasoning"]),
         "reachable": reachable,
         "component_affected": payload["component_affected"],
         "attacker_control": bounded_text(payload["attacker_control"], 4000),
         "evidence": evidence,
-        "verified_evidence_count": verified_count(evidence),
+        "verified_evidence_count": verified,
         "finding_class": payload["finding_class"],
         "cwe": cwe,
         "cwe_status": cwe_status(cwe, known=known_cwe_ids),
