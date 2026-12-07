@@ -18,6 +18,7 @@ import modelProvidersRouter from './routes/modelProviders.js';
 import generationsRouter from './routes/generations.js';
 import accountsRouter from './routes/accounts.js';
 import settingsRouter from './routes/settings.js';
+import operationsRouter from './routes/operations.js';
 import assessmentsRouter, { ASSESSMENT_TOOL_RUNS_PATH, assessmentToolRunBodyParser } from './routes/assessments.js';
 import { ValidationError } from './lib/validation.js';
 
@@ -99,6 +100,7 @@ export function createApp({ env = process.env } = {}) {
   app.use('/api/generations', generationsRouter);
   app.use('/api/accounts', accountsRouter);
   app.use('/api/settings', settingsRouter);
+  app.use('/api/operations', operationsRouter);
   app.use('/api/assessments', assessmentsRouter);
 
   // 404 for unknown API routes.
