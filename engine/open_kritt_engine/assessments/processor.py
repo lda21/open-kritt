@@ -1141,6 +1141,7 @@ class AssessmentProcessor:
                 evidence_available=evidence_available,
                 generated_at=self.clock().isoformat(),
                 completeness=completeness if completeness is not None else self._member_completeness(conn, scans),
+                scans=scans,
             )
             markdown = render_markdown(report)
             self.store.store_report(conn, assessment_id, report, markdown)

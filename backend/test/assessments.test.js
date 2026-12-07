@@ -298,6 +298,52 @@ test('member scans must exist, be completed and share one repository revision', 
   );
 });
 
+test('member scans of local snapshots must agree on their declared source commit', () => {
+  const scan = (id, overrides = {}) => ({
+    id: BigInt(id),
+    status: 'completed',
+    repoFull: 'example/app',
+    commitSha: 'a'.repeat(40),
+    ...overrides,
+  });
+  const local = (id, commit, extra = {}) =>
+    scan(id, {
+      commitSha: 'LOCAL_SNAPSHOT',
+      configuration: commit === undefined ? {} : { source_revision: { commit } },
+      ...extra,
+    });
+  const sha = 'c'.repeat(40);
+  assert.deepEqual(checkMemberScans([1n, 2n], [local(1, sha), local(2, sha.toUpperCase())]), {
+    repoFull: 'example/app',
+    commitSha: 'LOCAL_SNAPSHOT',
+  });
+  // An abbreviated declaration of the same commit is the same commit.
+  assert.equal(checkMemberScans([1n, 2n], [local(1, sha), local(2, sha.slice(0, 12))]).commitSha, 'LOCAL_SNAPSHOT');
+  assert.throws(
+    () => checkMemberScans([1n, 2n], [local(1, sha), local(2, 'd'.repeat(40))]),
+    validationMatching(/same source commit.*scan\(s\) 2/)
+  );
+  assert.throws(
+    () => checkMemberScans([1n, 2n], [local(1, sha), local(2)]),
+    validationMatching(/no declared commit: 2/)
+  );
+  // An invalid declaration counts as none.
+  assert.throws(
+    () => checkMemberScans([1n, 2n], [local(1, sha), local(2, 'not-a-sha')]),
+    validationMatching(/no declared commit: 2/)
+  );
+  // Local scans without any declaration stay accepted (the report says the revision was not recorded).
+  assert.deepEqual(checkMemberScans([1n, 2n], [local(1), local(2, undefined, { configuration: null })]), {
+    repoFull: 'example/app',
+    commitSha: 'LOCAL_SNAPSHOT',
+  });
+  // Remote scans ignore configuration.source_revision.
+  assert.deepEqual(
+    checkMemberScans([1n, 2n], [scan(1, { configuration: { source_revision: { commit: sha } } }), scan(2)]),
+    { repoFull: 'example/app', commitSha: 'a'.repeat(40) }
+  );
+});
+
 // ---------------------------------------------------------------------------
 // Status changes
 // ---------------------------------------------------------------------------

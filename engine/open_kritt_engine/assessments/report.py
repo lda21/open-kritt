@@ -8,8 +8,13 @@ why. Separately, the outcome says how many applicable requirements fail: the
 application meets the level only when coverage is complete and none fails. It
 never claims more than the consolidated statuses support.
 
-The revision is the scanned commit. Local snapshots carry no commit, so the
-report identifies them by the content digest the surface stage computed.
+The revision is the scanned commit. Local snapshots carry no commit: the report
+uses the source commit the member scans declare in
+``configuration.source_revision.commit`` (exported by the snapshot script; the
+engine cannot verify it) together with the content digest the surface stage
+computed. Local snapshots without a declared commit are reported as "revision
+not recorded", and the assurance statement says the assessment is not tied to
+an immutable revision.
 """
 
 from __future__ import annotations
@@ -17,6 +22,7 @@ from __future__ import annotations
 from collections import Counter
 from typing import Any
 
+from ..prompting import declared_source_revision
 from ..repository import LOCAL_SNAPSHOT_REVISION
 from .catalog import AsvsCatalog
 from .completeness import apply_completeness_to_assurance, completeness_section, render_completeness_markdown
@@ -201,17 +207,75 @@ def assurance_statement(
     }
 
 
-def report_revision(commit_sha: Any, surface: dict[str, Any] | None) -> str:
-    """The scanned commit, or the content digest of a local snapshot when no commit is known."""
+def member_source_revision(commit_sha: Any, scans: list[dict[str, Any]] | None) -> dict[str, Any]:
+    """Where the assessed revision comes from. Pure.
+
+    ``{"kind": "commit" | "declared" | "not_recorded", "commit": str | None}``: the scanned
+    commit; for local snapshots, the source commit every member scan declares (the backend
+    rejects member scans that disagree), else ``not_recorded``.
+    """
+
+    commit = str(commit_sha or "").strip()
+    if commit and commit != LOCAL_SNAPSHOT_REVISION:
+        return {"kind": "commit", "commit": commit}
+    declared = [declared_source_revision(scan) for scan in scans or []]
+    if declared and all(declared):
+        shortest = min(declared, key=len)
+        if all(value.startswith(shortest) for value in declared):
+            return {"kind": "declared", "commit": max(declared, key=len)}
+    return {"kind": "not_recorded", "commit": None}
+
+
+def report_revision(
+    commit_sha: Any, surface: dict[str, Any] | None, source_revision: dict[str, Any] | None = None
+) -> str:
+    """The scanned commit; for a local snapshot its declared source commit and content digest."""
 
     commit = str(commit_sha or "").strip()
     if commit and commit != LOCAL_SNAPSHOT_REVISION:
         return commit
     snapshot = (surface or {}).get("snapshot") if isinstance(surface, dict) else None
+    digest = ""
     if isinstance(snapshot, dict) and snapshot.get("sha256"):
         partial = "" if snapshot.get("complete") else ", partial"
-        return f"local snapshot (content SHA-256 {str(snapshot['sha256'])[:16]}{partial})"
+        digest = f"content SHA-256 {str(snapshot['sha256'])[:16]}{partial}"
+    if source_revision and source_revision.get("kind") == "declared":
+        return f"{source_revision['commit']} (local snapshot, declared source commit{'; ' + digest if digest else ''})"
+    if commit == LOCAL_SNAPSHOT_REVISION or source_revision is not None:
+        return f"local snapshot, revision not recorded{f' ({digest})' if digest else ''}"
+    if digest:
+        return f"local snapshot ({digest})"
     return commit or "HEAD"
+
+
+def apply_revision_to_assurance(assurance: dict[str, Any], source_revision: dict[str, Any]) -> dict[str, Any]:
+    """Withhold the assurance statement when the assessed revision is not recorded. Pure."""
+
+    if source_revision.get("kind") != "not_recorded":
+        return assurance
+    scope = assurance.get("scope") or "the assessed standard"
+    reason = (
+        "the assessment is not tied to an immutable revision: its member scans are local snapshots without a "
+        "recorded source commit"
+    )
+    statement = str(assurance.get("statement") or "")
+    if assurance.get("established") or not statement.startswith("Comprehensive assurance is NOT established"):
+        statement = f"Comprehensive assurance is NOT established for {scope}: the assessed revision is not recorded."
+    outcome = assurance.get("outcome")
+    if not assurance.get("failing_requirements"):
+        outcome = (
+            "No applicable requirement fails in the analysed snapshot, but the snapshot is not tied to a recorded "
+            f"revision, so conformance with {scope} is not shown for any identifiable revision."
+        )
+    return {
+        **assurance,
+        "established": False,
+        "meets_level": False,
+        "statement": statement,
+        "outcome": outcome,
+        "immutable_revision": False,
+        "reasons": [*list(assurance.get("reasons") or []), reason],
+    }
 
 
 def _finding_location(finding: dict[str, Any]) -> str:
@@ -408,9 +472,15 @@ def build_report(
     evidence_available: bool,
     generated_at: str,
     completeness: dict[str, Any] | None = None,
+    scans: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     level = int(assessment.get("asvs_level") or 2)
-    revision = report_revision(assessment.get("commit_sha"), surface)
+    source_revision = member_source_revision(assessment.get("commit_sha"), scans)
+    revision = report_revision(
+        assessment.get("commit_sha"),
+        surface,
+        source_revision if assessment.get("commit_sha") == LOCAL_SNAPSHOT_REVISION else None,
+    )
     requirement_text = {requirement.id: requirement for requirement in catalog.requirements(level)}
     requirement_rows = []
     for row in requirements:
@@ -443,6 +513,7 @@ def build_report(
             "repo_full": assessment.get("repo_full"),
             "commit_sha": assessment.get("commit_sha"),
             "revision": revision,
+            "source_revision": source_revision,
             "snapshot": (surface or {}).get("snapshot") if isinstance(surface, dict) else None,
         },
         "standard": {**catalog.attribution, "level": level},
@@ -470,11 +541,14 @@ def build_report(
             for run in tool_runs
         ],
         "technology_profile": technology_profile,
-        "assurance": apply_completeness_to_assurance(
-            assurance_statement(
-                requirement_rows, level=level, evidence_available=evidence_available, revision=revision
+        "assurance": apply_revision_to_assurance(
+            apply_completeness_to_assurance(
+                assurance_statement(
+                    requirement_rows, level=level, evidence_available=evidence_available, revision=revision
+                ),
+                analysis_completeness,
             ),
-            analysis_completeness,
+            source_revision,
         ),
         "analysis_completeness": analysis_completeness,
         "requirement_counts": {

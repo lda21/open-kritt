@@ -147,7 +147,7 @@ async function reportFlags(ids) {
 export async function createAssessment(tx, input, { assertAvailable = assertModelSelectionAvailable } = {}) {
   const scans = await tx.scan.findMany({
     where: { id: { in: input.scanIds } },
-    select: { id: true, status: true, repoFull: true, commitSha: true },
+    select: { id: true, status: true, repoFull: true, commitSha: true, configuration: true },
   });
   const target = checkMemberScans(input.scanIds, scans);
   if (input.severityRankerId !== null) {

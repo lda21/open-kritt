@@ -10,6 +10,8 @@ import {
   storedCodexAccessProgram,
   validateCodexAccessProgram,
 } from './codexAccessProgram.js';
+import { LOCAL_SNAPSHOT_REVISION } from './constants.js';
+import { scanSourceRevision } from './serialize.js';
 import { validateModelSelection, ValidationError } from './validation.js';
 
 export const ASSESSMENT_STATUSES = Object.freeze(['pending', 'running', 'completed', 'failed', 'stopped']);
@@ -335,6 +337,12 @@ export function validateAssessmentCreate(rawBody) {
 /**
  * Check the member scans loaded for the requested ids: all exist, all are
  * completed, and all share one repository and commit. Returns {repoFull, commitSha}.
+ *
+ * Local snapshots all carry the commit LOCAL_SNAPSHOT; the commit they were exported
+ * from is declared in configuration.source_revision.commit (load `configuration` with
+ * the scans). Local member scans must agree on it: differing declared commits, or a
+ * mix of scans with and without one, are rejected. Local scans that all lack it are
+ * accepted; the report then states that the revision was not recorded.
  */
 export function checkMemberScans(requestedIds, scans) {
   const byId = new Map(scans.map((scan) => [BigInt(scan.id), scan]));
@@ -353,7 +361,41 @@ export function checkMemberScans(requestedIds, scans) {
     throw new ValidationError([{ field: 'scanIds', message: 'All scans must target the same repository and commit.' }]);
   }
   const first = byId.get(requestedIds[0]);
+  if (first.commitSha === LOCAL_SNAPSHOT_REVISION) checkDeclaredRevisions(requestedIds, byId);
   return { repoFull: first.repoFull, commitSha: first.commitSha };
+}
+
+function sameDeclaredCommit(a, b) {
+  return a.startsWith(b) || b.startsWith(a);
+}
+
+function checkDeclaredRevisions(requestedIds, byId) {
+  const declared = requestedIds.map((id) => [id, scanSourceRevision(byId.get(id).configuration)?.commit ?? null]);
+  const withCommit = declared.filter(([, commit]) => commit);
+  if (!withCommit.length) return;
+  const without = declared.filter(([, commit]) => !commit).map(([id]) => id);
+  if (without.length) {
+    throw new ValidationError([
+      {
+        field: 'scanIds',
+        message:
+          'Local snapshot scans must all declare the commit they were exported from (configuration.source_revision) ' +
+          `or none of them; no declared commit: ${without.join(', ')}.`,
+      },
+    ]);
+  }
+  const [, reference] = withCommit[0];
+  const differing = withCommit.filter(([, commit]) => !sameDeclaredCommit(commit, reference)).map(([id]) => id);
+  if (differing.length) {
+    throw new ValidationError([
+      {
+        field: 'scanIds',
+        message:
+          'All local snapshot scans must declare the same source commit (configuration.source_revision.commit); ' +
+          `scan(s) ${differing.join(', ')} declare a different commit than scan ${withCommit[0][0]}.`,
+      },
+    ]);
+  }
 }
 
 export function initialAssessmentStatus(autoStart) {

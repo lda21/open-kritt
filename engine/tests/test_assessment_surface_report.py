@@ -3,11 +3,13 @@ import pytest
 from open_kritt_engine.assessments.catalog import load_catalog
 from open_kritt_engine.assessments.evidence import EvidenceRoot
 from open_kritt_engine.assessments.report import (
+    apply_revision_to_assurance,
     assurance_statement,
     build_report,
     canonical_findings_section,
     job_statistics,
     md_cell,
+    member_source_revision,
     not_tested_counts,
     render_markdown,
     report_revision,
@@ -188,11 +190,92 @@ def test_surface_carries_the_snapshot_digest(workspace):
 def test_report_revision_prefers_the_commit_then_the_snapshot_digest():
     snapshot = {"surface": None, "snapshot": {"sha256": "ab" * 32, "complete": True}}
     assert report_revision("abc123", snapshot) == "abc123"
-    assert report_revision("LOCAL_SNAPSHOT", snapshot) == "local snapshot (content SHA-256 abababababababab)"
+    assert (
+        report_revision("LOCAL_SNAPSHOT", snapshot)
+        == "local snapshot, revision not recorded (content SHA-256 abababababababab)"
+    )
     partial = {"snapshot": {"sha256": "cd" * 32, "complete": False}}
     assert report_revision(None, partial).endswith("cdcdcdcdcdcdcdcd, partial)")
-    assert report_revision("LOCAL_SNAPSHOT", None) == "LOCAL_SNAPSHOT"
+    assert report_revision("LOCAL_SNAPSHOT", None) == "local snapshot, revision not recorded"
     assert report_revision(None, {"available": False}) == "HEAD"
+    declared = {"kind": "declared", "commit": "c" * 40}
+    assert report_revision("LOCAL_SNAPSHOT", snapshot, declared) == (
+        f"{'c' * 40} (local snapshot, declared source commit; content SHA-256 abababababababab)"
+    )
+    assert report_revision("LOCAL_SNAPSHOT", None, declared) == f"{'c' * 40} (local snapshot, declared source commit)"
+
+
+def _local(commit=None):
+    return {"id": 1, "configuration": {"source_revision": {"commit": commit}} if commit else {}}
+
+
+def test_member_source_revision_uses_the_commit_local_scans_declare():
+    sha = "ab12" * 10
+    assert member_source_revision("abc123", [_local()]) == {"kind": "commit", "commit": "abc123"}
+    assert member_source_revision("LOCAL_SNAPSHOT", [_local(sha), _local(sha.upper())]) == {
+        "kind": "declared",
+        "commit": sha,
+    }
+    assert member_source_revision("LOCAL_SNAPSHOT", [_local(sha[:12]), _local(sha)])["commit"] == sha
+    assert member_source_revision("LOCAL_SNAPSHOT", [_local(sha), _local()])["kind"] == "not_recorded"
+    assert member_source_revision("LOCAL_SNAPSHOT", [_local(sha), _local("ff" * 20)])["kind"] == "not_recorded"
+    assert member_source_revision("LOCAL_SNAPSHOT", [_local("not-hex")])["kind"] == "not_recorded"
+    assert member_source_revision("LOCAL_SNAPSHOT", None)["kind"] == "not_recorded"
+
+
+def test_unrecorded_revision_withholds_assurance():
+    established = {
+        "established": True,
+        "statement": "All 3 applicable ... are fully covered.",
+        "reasons": [],
+        "scope": "OWASP ASVS 5.0.0 level 1",
+        "failing_requirements": 0,
+        "meets_level": True,
+        "outcome": "No applicable requirement fails; ...",
+    }
+    assert apply_revision_to_assurance(established, {"kind": "declared", "commit": "c" * 40}) is established
+    out = apply_revision_to_assurance(established, {"kind": "not_recorded", "commit": None})
+    assert out["established"] is False and out["meets_level"] is False
+    assert out["immutable_revision"] is False
+    assert "not tied to an immutable revision" in out["reasons"][-1]
+    assert out["statement"].endswith("the assessed revision is not recorded.")
+    assert "not shown for any identifiable revision" in out["outcome"]
+
+
+@pytest.mark.parametrize(
+    ("configuration", "kind", "established_reason"),
+    [({"source_revision": {"commit": "c" * 40}}, "declared", False), ({}, "not_recorded", True)],
+)
+def test_build_report_names_the_declared_commit_of_local_snapshots(configuration, kind, established_reason):
+    report = build_report(
+        assessment={
+            "id": 1,
+            "name": "Local",
+            "asvs_level": 1,
+            "commit_sha": "LOCAL_SNAPSHOT",
+            "repo_full": "local/app",
+        },
+        member_scans=[{"id": 3}],
+        tool_runs=[],
+        findings=[],
+        requirements=[row("V1.2.4", "pass")],
+        catalog=CATALOG,
+        surface={"available": False, "reason": "x", "inventory": []},
+        jobs=[],
+        stage_notes={},
+        technology_profile=None,
+        evidence_available=True,
+        generated_at="2026-01-01T00:00:00Z",
+        scans=[{"id": 3, "configuration": configuration}],
+    )
+    assert report["target"]["source_revision"]["kind"] == kind
+    reasons = " ".join(report["assurance"]["reasons"])
+    assert ("not tied to an immutable revision" in reasons) is established_reason
+    markdown = render_markdown(report)
+    if kind == "declared":
+        assert f"`{'c' * 40} (local snapshot, declared source commit)`" in markdown
+    else:
+        assert "`local snapshot, revision not recorded`" in markdown
 
 
 def test_build_surface_without_evidence_root():

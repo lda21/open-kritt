@@ -289,10 +289,6 @@ function serializeModelOverrides(value) {
 
 const INCOMPLETE_UNIT_STATUSES = new Set(['failed', 'not_started', 'refused']);
 
-// Units the engine could not analyse (failed after retries, refused by the provider, or not
-// started at the job limit), recorded in scan.reasoning when workflow analysis ends. Both keys
-// are omitted when the engine has not recorded them (older scans, or a run still in progress):
-// absence means "unknown", not "complete".
 // The commit a local snapshot was exported from, as declared in configuration.source_revision.
 export function scanSourceRevision(configuration) {
   const source = configuration?.source_revision;
@@ -307,6 +303,10 @@ export function scanSourceRevision(configuration) {
   };
 }
 
+// Units the engine could not analyse (failed after retries, refused by the provider, or not
+// started at the job limit), recorded in scan.reasoning when workflow analysis ends. Both keys
+// are omitted when the engine has not recorded them (older scans, or a run still in progress):
+// absence means "unknown", not "complete".
 export function scanAnalysisOutcome(reasoning) {
   if (!reasoning || typeof reasoning !== 'object' || !Array.isArray(reasoning.incomplete_units)) return {};
   const units = reasoning.incomplete_units
