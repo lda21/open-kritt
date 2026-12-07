@@ -1,0 +1,28 @@
+# SHA-256 of the release assets fetch-tools.sh downloads, in sha256sum format.
+#
+# Provenance: each line was copied from the checksums file that the vendor
+# publishes with the release (the URL is above each group), fetched over HTTPS
+# from github.com. They are pinned here so a later download is compared with a
+# value that was fixed at review time; the vendors' cosign signatures were not
+# checked when these were pinned.
+#
+# gitleaks v8.30.1
+# https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_checksums.txt
+b40ab0ae55c505963e365f271a8d3846efbc170aa17f2607f13df610a9aeb6a5  gitleaks_8.30.1_darwin_arm64.tar.gz
+dfe101a4db2255fc85120ac7f3d25e4342c3c20cf749f2c20a18081af1952709  gitleaks_8.30.1_darwin_x64.tar.gz
+e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080  gitleaks_8.30.1_linux_arm64.tar.gz
+551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks_8.30.1_linux_x64.tar.gz
+#
+# osv-scanner v2.3.2
+# https://github.com/google/osv-scanner/releases/download/v2.3.2/osv-scanner_SHA256SUMS
+330f4faf5f2083267917549a5bf0cdea33293ac16999fe82a46feb2de31d36eb  osv-scanner_darwin_amd64
+bfcd1beb9dfa0a4d07642206effe8ab53a46e1d037f9e4a6ae757fbcdfabce84  osv-scanner_darwin_arm64
+03d800073a330d053047b26ff4484136d866aee4f486e12fb82aa452bd4002ca  osv-scanner_linux_amd64
+c9c70c6f748a21f5d0fdb5635cbcf54e4af0f696c4a71e35029f075f2422c4cc  osv-scanner_linux_arm64
+#
+# trivy v0.71.2
+# https://github.com/aquasecurity/trivy/releases/download/v0.71.2/trivy_0.71.2_checksums.txt
+0510e71e2fd39bf863856d499c8dc19feb4e7336546394c502a8f5cc7ab27460  trivy_0.71.2_Linux-64bit.tar.gz
+fe1c7106e15a5365d485b098a8c338f91e3b7ba71cb0e4963b98a3a098763cfc  trivy_0.71.2_Linux-ARM64.tar.gz
+c27bcf4ddd281aecb7267eb5df804ec49ac0f8fa23fe018d33932e17f30a38bf  trivy_0.71.2_macOS-64bit.tar.gz
+a9f585cad53542a54ef286b5fa4199d081e5a061f8894635bdf3ce2608ece7a9  trivy_0.71.2_macOS-ARM64.tar.gz

@@ -8,6 +8,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -450,10 +451,13 @@ test('single-file uploads, dry runs and argument validation', async (t) => {
 });
 
 // ---------------------------------------------------------------------------
-// run-deterministic-tools.sh, with stub tools on a minimal PATH
+// run-deterministic-tools.sh and fetch-tools.sh, with stub tools on a minimal PATH
 // ---------------------------------------------------------------------------
 
 const RUNNER = path.join(here, 'run-deterministic-tools.sh');
+const FETCH_TOOLS = path.join(here, 'fetch-tools.sh');
+const FETCH_DATA = path.join(here, 'fetch-data.sh');
+const BASH = spawnSync('bash', ['-c', 'command -v bash'], { encoding: 'utf8' }).stdout.trim();
 const UTILITIES = [
   'bash',
   'env',
@@ -467,7 +471,25 @@ const UTILITIES = [
   'rm',
   'mkdir',
   'node',
+  'find',
+  'grep',
+  'sort',
+  'wc',
+  'tar',
+  'gzip',
+  'mktemp',
+  'cp',
+  'ln',
+  'chmod',
+  'uname',
+  'cat',
 ];
+const pins = Object.fromEntries(
+  readFileSync(path.join(here, 'tool-versions.env'), 'utf8')
+    .split('\n')
+    .filter((line) => /^[A-Z_]+=/.test(line))
+    .map((line) => line.split('='))
+);
 
 // System locations first: shell wrappers earlier on PATH may depend on the full PATH.
 function findUtility(name) {
@@ -479,84 +501,382 @@ function findUtility(name) {
   return found.startsWith('/') ? found : null;
 }
 
+function writeStub(bin, name, body) {
+  writeFileSync(path.join(bin, name), `#!/usr/bin/env bash\n${body}\n`);
+  chmodSync(path.join(bin, name), 0o755);
+}
+
+// Every stub logs where it ran and with which telemetry settings to $STUB_LOG, then writes a fixed report
+// where the real tool would. $STUB_VERSION_<TOOL> overrides the version a stub reports.
 function stubBin(dir) {
   const bin = path.join(dir, 'bin');
   mkdirSync(bin, { recursive: true });
   for (const utility of UTILITIES) {
     const found = findUtility(utility);
-    if (found) symlinkSync(found, path.join(bin, utility));
+    if (found && !existsSync(path.join(bin, utility))) symlinkSync(found, path.join(bin, utility));
   }
-  const write = (name, body) => {
-    writeFileSync(path.join(bin, name), `#!/usr/bin/env bash\n${body}\n`);
-    chmodSync(path.join(bin, name), 0o755);
-  };
-  // Stubs write fixed reports where the real tools would.
-  write(
+  const log = (name) =>
+    `printf '%s\\t%s\\t%s\\t%s\\n' "${name}" "$PWD" "\${SEMGREP_SEND_METRICS:-} \${SEMGREP_APP_TOKEN:-unset} \${DOTNET_CLI_TELEMETRY_OPTOUT:-}" "$*" >>"\${STUB_LOG:-/dev/null}"`;
+  const outputArg = `while [ $# -gt 0 ]; do case "$1" in --output|--report-path) out=$2;; esac; shift; done`;
+  writeStub(
+    bin,
     'osv-scanner',
-    `case "$1" in --version) echo "osv-scanner version: 9.9.9"; exit 0;; esac
+    `${log('osv-scanner')}
+case "$1" in --version) echo "osv-scanner version: \${STUB_VERSION_OSV:-${pins.OSV_SCANNER_VERSION}}"; exit 0;; esac
 [ "$1 $2 $3" = "scan source --help" ] && exit 0
-while [ $# -gt 0 ]; do [ "$1" = --output ] && out=$2; shift; done
+[ -n "\${STUB_WRITE_TARGET:-}" ] && echo changed >"$STUB_WRITE_TARGET"
+${outputArg}
 printf '{"results": []}' >"$out"; exit 1`
   );
-  write(
+  writeStub(
+    bin,
     'gitleaks',
-    `[ "$1" = version ] && { echo 8.99.0; exit 0; }
-while [ $# -gt 0 ]; do [ "$1" = --report-path ] && out=$2; shift; done
+    `${log('gitleaks')}
+[ "$1" = version ] && { echo \${STUB_VERSION_GITLEAKS:-${pins.GITLEAKS_VERSION}}; exit 0; }
+${outputArg}
 if [ -n "\${STUB_UNREDACTED:-}" ]; then
   printf '[{"RuleID":"generic-api-key","File":"app.env","Secret":"%s"}]' "${PLACEHOLDER_SECRET}" >"$out"
 else
   printf '[{"RuleID":"generic-api-key","File":"app.env","Secret":"REDACTED","Match":"token=REDACTED"}]' >"$out"
 fi`
   );
-  write(
+  writeStub(
+    bin,
+    'trivy',
+    `${log('trivy')}
+[ "$1" = --version ] && { echo "Version: ${pins.TRIVY_VERSION}"; exit 0; }
+${outputArg}
+printf '{"SchemaVersion": 2, "Results": []}' >"$out"`
+  );
+  writeStub(
+    bin,
+    'semgrep',
+    `${log('semgrep')}
+[ "$1" = --version ] && { echo ${pins.SEMGREP_VERSION}; exit 0; }
+args=" $* "
+${outputArg}
+case "$args" in *" --sarif "*) printf '{"version":"2.1.0","runs":[]}' >"$out";; *) printf '{"version":"${pins.SEMGREP_VERSION}","results":[],"errors":[]}' >"$out";; esac`
+  );
+  writeStub(
+    bin,
+    'checkov',
+    `${log('checkov')}
+[ "$1" = --version ] && { echo ${pins.CHECKOV_VERSION}; exit 0; }
+printf '[{"check_type":"terraform","results":{"failed_checks":[]},"summary":{"checkov_version":"${pins.CHECKOV_VERSION}"}}]'; exit 1`
+  );
+  writeStub(
+    bin,
     'npm',
-    `[ "$1" = --version ] && { echo 10.99.0; exit 0; }
+    `${log('npm')}
+[ "$1" = --version ] && { echo 10.99.0; exit 0; }
 printf '{"auditReportVersion": 2, "vulnerabilities": {}, "metadata": {}}'; exit 1`
+  );
+  writeStub(
+    bin,
+    'dotnet',
+    `${log('dotnet')}
+case "$1" in
+  --version) echo 8.0.404; exit 0;;
+  restore) [ -n "\${STUB_RESTORE_FAILS:-}" ] && exit 1; exit 0;;
+  list) printf '{"version":1,"parameters":"--vulnerable --include-transitive","projects":[]}'; exit 0;;
+  build) for arg in "$@"; do case "$arg" in -p:ErrorLog=*) out=\${arg#-p:ErrorLog=}; out=\${out%\\%2Cversion=2};; esac; done
+         printf '{"version":"2.1.0","runs":[]}' >"$out"; exit 1;;
+esac`
   );
   return bin;
 }
 
-function runRunner(dir, target, outdir, env = {}) {
+function runScript(script, dir, args, env = {}) {
   const bin = stubBin(dir);
-  return spawnSync(
-    spawnSync('bash', ['-c', 'command -v bash'], { encoding: 'utf8' }).stdout.trim(),
-    [RUNNER, target, outdir],
-    {
-      encoding: 'utf8',
-      env: { PATH: bin, HOME: dir, ...env },
-    }
-  );
+  const pathEntries = [bin, ...(env.EXTRA_PATH ? [env.EXTRA_PATH] : [])];
+  const { EXTRA_PATH, ...rest } = env;
+  return spawnSync(BASH, [script, ...args], {
+    encoding: 'utf8',
+    env: { PATH: pathEntries.join(':'), HOME: dir, STUB_LOG: path.join(dir, 'stub.log'), ...rest },
+  });
 }
 
-test('the runner records installed tools, hashes outputs and never runs inside the target', (t) => {
+const runRunner = (dir, target, outdir, env = {}) => runScript(RUNNER, dir, [target, outdir], env);
+const readManifest = (outdir) => JSON.parse(readFileSync(path.join(outdir, 'manifest.json'), 'utf8'));
+const byFile = (manifest) =>
+  Object.fromEntries(manifest.tools.map((entry) => [entry.file || `(${entry.tool})`, entry]));
+const stubLog = (dir) => readFileSync(path.join(dir, 'stub.log'), 'utf8');
+
+// A monorepo: an ASP.NET Core API and worker, a React app and an admin app, Terraform and a Dockerfile.
+function monorepo(dir) {
+  const target = path.join(dir, 'monorepo');
+  for (const sub of ['src/Api', 'src/Worker', 'web', 'admin', 'infra', 'web/node_modules/dep']) {
+    mkdirSync(path.join(target, sub), { recursive: true });
+  }
+  writeFileSync(path.join(target, 'src/Api/Api.csproj'), '<Project Sdk="Microsoft.NET.Sdk.Web" />');
+  writeFileSync(path.join(target, 'src/Worker/Worker.csproj'), '<Project Sdk="Microsoft.NET.Sdk.Worker" />');
+  writeFileSync(path.join(target, 'src/Api/Dockerfile'), 'FROM mcr.microsoft.com/dotnet/aspnet:8.0\n');
+  writeFileSync(path.join(target, 'web/package-lock.json'), '{"lockfileVersion": 3, "packages": {}}');
+  writeFileSync(path.join(target, 'admin/package-lock.json'), '{"lockfileVersion": 3, "packages": {}}');
+  writeFileSync(path.join(target, 'web/node_modules/dep/package-lock.json'), '{}');
+  writeFileSync(path.join(target, 'infra/main.tf'), 'resource "aws_s3_bucket" "logs" {}\n');
+  return target;
+}
+
+function preparedData(dir) {
+  const data = path.join(dir, 'data');
+  mkdirSync(path.join(data, 'osv/osv-scanner'), { recursive: true });
+  mkdirSync(path.join(data, 'trivy/db'), { recursive: true });
+  writeFileSync(path.join(data, 'trivy/db/trivy.db'), 'x');
+  mkdirSync(path.join(data, 'semgrep-rules/csharp'), { recursive: true });
+  mkdirSync(path.join(data, 'semgrep-rules/typescript'), { recursive: true });
+  return data;
+}
+
+test('by default the runner is offline: tools that need the network or data are skipped with a reason', (t) => {
   const dir = tempDir(t);
-  const target = path.join(dir, 'checkout');
-  mkdirSync(target);
-  writeFileSync(path.join(target, 'package-lock.json'), '{"lockfileVersion": 3, "packages": {}}');
+  const target = monorepo(dir);
   writeFileSync(path.join(target, '.gitleaks.toml'), '');
   const outdir = path.join(dir, 'out');
   const result = runRunner(dir, target, outdir);
   assert.equal(result.status, 0, result.stderr);
-  const manifest = JSON.parse(readFileSync(path.join(outdir, 'manifest.json'), 'utf8'));
-  assert.equal(manifest.target_name, 'checkout');
-  const byTool = Object.fromEntries(manifest.tools.map((entry) => [entry.tool, entry]));
-  assert.deepEqual(Object.keys(byTool).sort(), ['gitleaks', 'npm-audit', 'osv-scanner', 'semgrep', 'trivy']);
-  for (const tool of ['osv-scanner', 'gitleaks', 'npm-audit']) {
-    const entry = byTool[tool];
-    assert.equal(entry.status, 'ok', `${tool}: ${JSON.stringify(entry)}`);
+  const manifest = readManifest(outdir);
+  assert.equal(manifest.manifest_version, 2);
+  assert.equal(manifest.offline, true);
+  assert.equal(manifest.target_name, 'monorepo');
+  assert.equal(manifest.target_files_modified, 0);
+  assert.equal(manifest.pins_sha256, sha256(readFileSync(path.join(here, 'tool-versions.env'))));
+  const entries = Object.fromEntries(manifest.tools.map((entry) => [entry.tool, entry]));
+  const ok = manifest.tools.filter((entry) => entry.status === 'ok').map((entry) => entry.tool);
+  assert.deepEqual(ok.sort(), ['checkov', 'gitleaks', 'trivy-config']);
+  for (const entry of manifest.tools.filter((item) => item.status === 'ok')) {
     assert.equal(entry.sha256, sha256(readFileSync(path.join(outdir, entry.file))));
+    assert.match(entry.started_at, /^\d{4}-\d\d-\d\dT/);
+    assert.match(entry.finished_at, /^\d{4}-\d\d-\d\dT/);
+    assert.equal(entry.skipped_reason, null);
   }
-  assert.equal(byTool['osv-scanner'].version, 'osv-scanner version: 9.9.9');
-  assert.equal(byTool['osv-scanner'].exit_code, 1);
-  assert.match(byTool.gitleaks.command, /--redact/);
-  assert.deepEqual(byTool.gitleaks.notes, ['the checkout has its own .gitleaks.toml, which gitleaks applies']);
-  assert.equal(byTool['npm-audit'].format, 'npm-audit');
-  assert.equal(byTool.trivy.status, 'not_installed');
-  assert.equal(byTool.semgrep.status, 'not_installed');
+  assert.equal(entries.gitleaks.version, pins.GITLEAKS_VERSION);
+  assert.equal(entries.gitleaks.pin, `${pins.GITLEAKS_VERSION}:match`);
+  assert.match(entries.gitleaks.command, /--redact/);
+  assert.deepEqual(entries.gitleaks.notes, ['the checkout has its own .gitleaks.toml, which gitleaks applies']);
+  assert.equal(entries.gitleaks.target, fsRealpath(target));
+  assert.match(entries['osv-scanner'].skipped_reason, /offline vulnerability database not found/);
+  assert.match(entries['trivy-fs'].skipped_reason, /offline Trivy database not found/);
+  assert.match(entries['trivy-image'].skipped_reason, /no built image archive/);
+  assert.match(entries.semgrep.skipped_reason, /no rules found .*fetch-data\.sh/);
+  assert.match(entries['npm-audit'].skipped_reason, /queries the registry/);
+  assert.match(entries.dotnet.skipped_reason, /not enabled/);
+  for (const skipped of manifest.tools.filter((entry) => entry.status === 'skipped')) {
+    assert.equal(skipped.sha256, null);
+    assert.equal(skipped.file, null);
+  }
+  // The trivy config scan ran offline against pinned, local checks only.
+  assert.match(entries['trivy-config'].command, /--skip-db-update/);
+  assert.match(entries['trivy-config'].command, /--skip-check-update/);
+  assert.match(entries.checkov.command, /--skip-download/);
+  assert.match(entries.checkov.command, /--skip-framework secrets sca_package sca_image/);
+});
 
-  const inside = runRunner(path.join(dir, 'again'), target, path.join(target, 'out'));
-  assert.equal(inside.status, 2);
-  assert.match(inside.stderr, /configuration_error: the output directory must be outside the scanned tree/);
+function fsRealpath(value) {
+  return spawnSync('bash', ['-c', `cd "${value}" && pwd -P`], { encoding: 'utf8' }).stdout.trim();
+}
+
+test('with data and network allowed the runner runs every applicable tool once per project', (t) => {
+  const dir = tempDir(t);
+  const target = monorepo(dir);
+  const data = preparedData(dir);
+  writeFileSync(path.join(dir, 'api.tar'), 'image');
+  const outdir = path.join(dir, 'out');
+  const result = runRunner(dir, target, outdir, {
+    OPENKRITT_ALLOW_NETWORK: '1',
+    OPENKRITT_DATA_DIR: data,
+    OPENKRITT_TRIVY_IMAGES: path.join(dir, 'api.tar'),
+    OPENKRITT_DOTNET: '1',
+    OPENKRITT_DOTNET_BUILD: '1',
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const manifest = readManifest(outdir);
+  assert.equal(manifest.offline, false);
+  const files = byFile(manifest);
+  const okFiles = manifest.tools.filter((entry) => entry.status === 'ok').map((entry) => entry.file);
+  assert.deepEqual(okFiles.sort(), [
+    'checkov.json',
+    'dotnet-vulnerable-src_Api_Api.csproj.json',
+    'dotnet-vulnerable-src_Worker_Worker.csproj.json',
+    'gitleaks.json',
+    'npm-audit-admin.json',
+    'npm-audit-web.json',
+    'osv-scanner.json',
+    'roslyn-src_Api_Api.csproj.sarif',
+    'roslyn-src_Worker_Worker.csproj.sarif',
+    'semgrep.json',
+    'trivy-config.json',
+    'trivy-fs.json',
+    'trivy-image-1.json',
+  ]);
+  // Per-project npm audit: the target names the lockfile directory; node_modules lockfiles are ignored.
+  assert.equal(files['npm-audit-web.json'].target, 'web');
+  assert.equal(files['npm-audit-admin.json'].target, 'admin');
+  assert.equal(files['npm-audit-web.json'].format, 'npm-audit');
+  // Tools whose output holds absolute paths record the root to strip.
+  assert.equal(files['osv-scanner.json'].target, fsRealpath(target));
+  assert.equal(files['semgrep.json'].format, 'semgrep');
+  assert.equal(files['semgrep.json'].category, 'sast');
+  assert.equal(files['trivy-image-1.json'].category, 'container');
+  assert.equal(files['checkov.json'].format, 'checkov');
+  const dotnet = files['dotnet-vulnerable-src_Api_Api.csproj.json'];
+  assert.equal(dotnet.format, 'dotnet-vulnerable');
+  assert.equal(dotnet.version, '8.0.404');
+  assert.match(dotnet.target, /dotnet-src$/, 'dotnet ran on a copy, not on the checkout');
+  assert.match(dotnet.command, /package --vulnerable --include-transitive --format json/);
+  assert.equal(files['roslyn-src_Api_Api.csproj.sarif'].format, 'sarif');
+  assert.equal(files['roslyn-src_Api_Api.csproj.sarif'].category, 'sast');
+  assert.match(files['roslyn-src_Api_Api.csproj.sarif'].command, /ErrorLog=.*%2Cversion=2/);
+  assert.equal(files['osv-scanner.json'].exit_code, 1);
+  assert.match(files['semgrep.json'].command, /--metrics=off/);
+  assert.match(files['semgrep.json'].command, /--disable-version-check/);
+  assert.ok(!files['osv-scanner.json'].command.includes('--offline'));
+  assert.ok(files['trivy-fs.json'].command.includes('--cache-dir'));
+  assert.ok(!files['trivy-fs.json'].command.includes('--skip-db-update'));
+
+  // No tool ran inside the tree, none saw a token or had telemetry on, and the tree is untouched.
+  const target_real = fsRealpath(target);
+  for (const line of stubLog(dir).trim().split('\n')) {
+    const [tool, cwd, environment] = line.split('\t');
+    assert.ok(!cwd.startsWith(target_real), `${tool} ran in ${cwd}`);
+    if (tool === 'semgrep') assert.equal(environment.trim(), 'off unset 1');
+  }
+  assert.equal(manifest.target_files_modified, 0);
+  assert.ok(!existsSync(path.join(target, 'src/Api/obj')), 'nothing was restored in the checkout');
+  // The scratch directory is gone: the output directory holds the outputs and the manifest only.
+  assert.ok(!readdirSync(outdir).some((name) => name.startsWith('.work-')));
+  assert.deepEqual(readdirSync(outdir).sort(), [...okFiles, 'manifest.json'].sort());
+});
+
+test('a tool at another version than the pin is skipped unless unpinned runs are allowed', (t) => {
+  const dir = tempDir(t);
+  const target = monorepo(dir);
+  const outdir = path.join(dir, 'out');
+  const env = { OPENKRITT_SECURITY_TOOLS: 'gitleaks,checkov', STUB_VERSION_GITLEAKS: '8.1.0' };
+  const strict = readManifestAfter(runRunner(dir, target, outdir, env), outdir);
+  const gitleaks = strict.tools.find((entry) => entry.tool === 'gitleaks');
+  assert.equal(gitleaks.status, 'skipped');
+  assert.match(gitleaks.skipped_reason, new RegExp(`is not the pinned ${pins.GITLEAKS_VERSION}`));
+  assert.equal(strict.tools.find((entry) => entry.tool === 'checkov').status, 'ok');
+
+  const loose = readManifestAfter(runRunner(dir, target, outdir, { ...env, OPENKRITT_ALLOW_UNPINNED: '1' }), outdir);
+  const run = loose.tools.find((entry) => entry.tool === 'gitleaks');
+  assert.equal(run.status, 'ok');
+  assert.equal(run.pin, `${pins.GITLEAKS_VERSION}:mismatch`);
+  assert.match(run.notes.join(' '), /running unpinned version "8\.1\.0"/);
+});
+
+function readManifestAfter(result, outdir) {
+  assert.equal(result.status, 0, result.stderr);
+  return readManifest(outdir);
+}
+
+test('tools are never run from the scanned tree and not-applicable tools are skipped with a reason', (t) => {
+  const dir = tempDir(t);
+  const target = path.join(dir, 'checkout');
+  mkdirSync(path.join(target, 'tools'), { recursive: true });
+  writeFileSync(path.join(target, 'README.md'), 'nothing to scan\n');
+  // A "semgrep" planted in the checkout and put on PATH must not be used.
+  writeStub(path.join(target, 'tools'), 'semgrep', 'echo planted');
+  const outdir = path.join(dir, 'out');
+  const rules = path.join(dir, 'rules');
+  mkdirSync(rules);
+  const result = runRunner(dir, target, outdir, {
+    EXTRA_PATH: path.join(target, 'tools'),
+    OPENKRITT_SEMGREP_CONFIG: rules,
+    OPENKRITT_ALLOW_NETWORK: '1',
+    PATH_PLACEHOLDER: '',
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const entries = Object.fromEntries(readManifest(outdir).tools.map((entry) => [entry.tool, entry]));
+  // The stub bin dir has semgrep too, and it comes first on PATH: the planted one is only a later candidate.
+  assert.equal(entries.semgrep.status, 'ok');
+  assert.ok(!stubLog(dir).includes('planted'));
+  assert.match(entries.checkov.skipped_reason, /no infrastructure-as-code files/);
+  assert.match(entries['trivy-config'].skipped_reason, /no infrastructure-as-code files/);
+  assert.match(entries['trivy-image'].skipped_reason, /no Dockerfile/);
+  assert.match(entries['npm-audit'].skipped_reason, /no package-lock\.json/);
+  assert.match(entries['osv-scanner'].skipped_reason, /no supported lockfile/);
+  assert.match(entries['trivy-fs'].skipped_reason, /no supported lockfile/);
+});
+
+test('a tool that resolves inside the scanned tree is refused', (t) => {
+  const dir = tempDir(t);
+  const target = path.join(dir, 'checkout');
+  mkdirSync(path.join(target, 'tools'), { recursive: true });
+  writeStub(path.join(target, 'tools'), 'checkov', 'echo planted');
+  writeFileSync(path.join(target, 'Dockerfile'), 'FROM scratch\n');
+  const outdir = path.join(dir, 'out');
+  // Only the tree's own tools directory is on PATH (plus the utilities).
+  const bin = stubBin(dir);
+  rmSync(path.join(bin, 'checkov'));
+  const result = spawnSync(BASH, [RUNNER, target, outdir], {
+    encoding: 'utf8',
+    env: { PATH: `${bin}:${path.join(target, 'tools')}`, HOME: dir, STUB_LOG: path.join(dir, 'stub.log') },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const checkov = readManifest(outdir).tools.find((entry) => entry.tool === 'checkov');
+  assert.equal(checkov.status, 'skipped');
+  assert.match(checkov.skipped_reason, /inside the scanned tree; tools are never run from the checkout/);
+});
+
+test('the runner fails when a tool writes to the scanned tree', (t) => {
+  const dir = tempDir(t);
+  const target = monorepo(dir);
+  const outdir = path.join(dir, 'out');
+  const result = runRunner(dir, target, outdir, {
+    OPENKRITT_ALLOW_NETWORK: '1',
+    OPENKRITT_DATA_DIR: preparedData(dir),
+    OPENKRITT_SECURITY_TOOLS: 'osv-scanner',
+    STUB_WRITE_TARGET: path.join(target, 'written-by-tool.txt'),
+  });
+  assert.equal(result.status, 3);
+  assert.match(result.stderr, /changed during the run/);
+  assert.equal(readManifest(outdir).target_files_modified, 1);
+});
+
+test('a failed dotnet restore skips that project without stopping the run', (t) => {
+  const dir = tempDir(t);
+  const target = monorepo(dir);
+  const outdir = path.join(dir, 'out');
+  const result = runRunner(dir, target, outdir, {
+    OPENKRITT_ALLOW_NETWORK: '1',
+    OPENKRITT_DOTNET: '1',
+    OPENKRITT_SECURITY_TOOLS: 'dotnet,gitleaks',
+    STUB_RESTORE_FAILS: '1',
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const manifest = readManifest(outdir);
+  const skipped = manifest.tools.filter((entry) => entry.tool === 'dotnet');
+  assert.equal(skipped.length, 2);
+  assert.ok(skipped.every((entry) => entry.status === 'skipped' && /dotnet restore failed/.test(entry.skipped_reason)));
+  assert.equal(manifest.tools.find((entry) => entry.tool === 'gitleaks').status, 'ok');
+});
+
+test('the semgrep SARIF format and local rules are honored; registry rules are not', (t) => {
+  const dir = tempDir(t);
+  const target = monorepo(dir);
+  const outdir = path.join(dir, 'out');
+  const rules = path.join(dir, 'rules');
+  mkdirSync(rules);
+  const sarif = readManifestAfter(
+    runRunner(dir, target, outdir, {
+      OPENKRITT_SECURITY_TOOLS: 'semgrep',
+      OPENKRITT_SEMGREP_CONFIG: rules,
+      OPENKRITT_SEMGREP_FORMAT: 'sarif',
+    }),
+    outdir
+  );
+  assert.deepEqual(
+    [sarif.tools[0].status, sarif.tools[0].file, sarif.tools[0].format],
+    ['ok', 'semgrep.sarif', 'sarif']
+  );
+  const registry = readManifestAfter(
+    runRunner(dir, target, outdir, { OPENKRITT_SECURITY_TOOLS: 'semgrep', OPENKRITT_SEMGREP_CONFIG: 'p/default' }),
+    outdir
+  );
+  assert.equal(registry.tools[0].status, 'skipped');
+  assert.match(registry.tools[0].skipped_reason, /only uses local rules/);
 });
 
 test('the runner deletes an unredacted gitleaks report and honors the tool selection', (t) => {
@@ -569,7 +889,7 @@ test('the runner deletes an unredacted gitleaks report and honors the tool selec
     OPENKRITT_SECURITY_TOOLS: 'gitleaks,npm-audit',
   });
   assert.equal(result.status, 0, result.stderr);
-  const manifest = JSON.parse(readFileSync(path.join(outdir, 'manifest.json'), 'utf8'));
+  const manifest = readManifest(outdir);
   assert.deepEqual(
     manifest.tools.map((entry) => [entry.tool, entry.status]),
     [
@@ -582,4 +902,144 @@ test('the runner deletes an unredacted gitleaks report and honors the tool selec
   assert.throws(() => readFileSync(path.join(outdir, 'gitleaks.json')), /ENOENT/);
   assert.ok(!readFileSync(path.join(outdir, 'manifest.json'), 'utf8').includes(PLACEHOLDER_SECRET));
   assert.ok(!result.stdout.includes(PLACEHOLDER_SECRET) && !result.stderr.includes(PLACEHOLDER_SECRET));
+});
+
+test('the runner refuses an output directory inside the tree and a tree inside the output directory', (t) => {
+  const dir = tempDir(t);
+  const target = path.join(dir, 'checkout');
+  mkdirSync(target);
+  const inside = runRunner(dir, target, path.join(target, 'out'));
+  assert.equal(inside.status, 2);
+  assert.match(inside.stderr, /configuration_error: the output directory must be outside the scanned tree/);
+  const enclosing = runRunner(dir, target, dir);
+  assert.equal(enclosing.status, 2);
+  assert.match(enclosing.stderr, /the scanned tree must be outside the output directory/);
+});
+
+test('manifest entries carry a per-output target that the importer sends', (t) => {
+  const dir = tempDir(t);
+  const target = monorepo(dir);
+  const outdir = path.join(dir, 'out');
+  const result = runRunner(dir, target, outdir, {
+    OPENKRITT_ALLOW_NETWORK: '1',
+    OPENKRITT_SECURITY_TOOLS: 'npm-audit,gitleaks',
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const entries = manifestEntries(readManifest(outdir), outdir);
+  const targets = Object.fromEntries(entries.map((entry) => [entry.name, entry.target]));
+  assert.equal(targets['npm-audit-web.json'], 'web');
+  assert.equal(targets['gitleaks.json'], fsRealpath(target));
+  assert.deepEqual([...new Set(entries.map((entry) => entry.format))].sort(), ['gitleaks', 'npm-audit']);
+  // Manifests written before targets were recorded fall back to the tree name.
+  const legacy = manifestEntries(
+    { target_name: 'repo', tools: [{ tool: 'x', status: 'ok', file: 'a.json', format: 'sarif' }] },
+    outdir
+  );
+  assert.equal(legacy[0].target, 'repo');
+});
+
+// ---------------------------------------------------------------------------
+// fetch-tools.sh: pinned checksums
+// ---------------------------------------------------------------------------
+
+function fakeRelease(dir) {
+  // A fake gitleaks release archive, a checksum file that pins it, and a curl that serves it.
+  const bin = stubBin(dir);
+  const payload = path.join(dir, 'payload');
+  mkdirSync(payload);
+  writeStub(payload, 'gitleaks', 'echo fake gitleaks');
+  const archive = path.join(dir, 'archive.tar.gz');
+  assert.equal(spawnSync('tar', ['-czf', archive, '-C', payload, 'gitleaks']).status, 0);
+  const os = process.platform === 'darwin' ? 'darwin' : 'linux';
+  const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
+  const asset = `gitleaks_${pins.GITLEAKS_VERSION}_${os}_${arch}.tar.gz`;
+  writeStub(
+    bin,
+    'curl',
+    `printf '%s\\n' "$*" >>"${dir}/curl.log"
+while [ $# -gt 0 ]; do [ "$1" = --output ] && out=$2; shift; done
+cp "${archive}" "$out"`
+  );
+  const checksums = path.join(dir, 'checksums.txt');
+  writeFileSync(checksums, `# test pins\n${sha256(readFileSync(archive))}  ${asset}\n`);
+  return { checksums, asset, bin };
+}
+
+test('fetch-tools.sh installs a tool only after its download matches the pinned SHA-256', (t) => {
+  const dir = tempDir(t);
+  const { checksums, asset } = fakeRelease(dir);
+  const install = path.join(dir, 'install');
+  const result = runScript(FETCH_TOOLS, dir, [install, 'gitleaks'], { OPENKRITT_CHECKSUMS_FILE: checksums });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, new RegExp(`verified  ${asset.replace(/\./g, '\\.')} sha256 [0-9a-f]{64}`));
+  const curl = readFileSync(path.join(dir, 'curl.log'), 'utf8');
+  assert.match(
+    curl,
+    new RegExp(`--proto =https .*https://github\\.com/gitleaks/gitleaks/releases/download/v${pins.GITLEAKS_VERSION}/`)
+  );
+  assert.equal(spawnSync(path.join(install, 'bin/gitleaks'), { encoding: 'utf8' }).stdout.trim(), 'fake gitleaks');
+});
+
+test('fetch-tools.sh deletes a download whose SHA-256 differs and refuses unpinned assets', (t) => {
+  const dir = tempDir(t);
+  const { asset } = fakeRelease(dir);
+  const install = path.join(dir, 'install');
+  const wrong = path.join(dir, 'wrong.txt');
+  writeFileSync(wrong, `${'0'.repeat(64)}  ${asset}\n`);
+  const mismatch = runScript(FETCH_TOOLS, dir, [install, 'gitleaks'], { OPENKRITT_CHECKSUMS_FILE: wrong });
+  assert.equal(mismatch.status, 2);
+  assert.match(mismatch.stderr, /SHA-256 mismatch for .*the download was deleted/);
+  assert.ok(!existsSync(path.join(install, 'bin/gitleaks')));
+  assert.equal(
+    spawnSync('bash', ['-c', `ls -A "${install}" | grep -c fetch`], { encoding: 'utf8' }).stdout.trim(),
+    '0'
+  );
+
+  const empty = path.join(dir, 'empty.txt');
+  writeFileSync(empty, '# nothing pinned\n');
+  const missing = runScript(FETCH_TOOLS, dir, [install, 'gitleaks'], { OPENKRITT_CHECKSUMS_FILE: empty });
+  assert.equal(missing.status, 2);
+  assert.match(missing.stderr, /no pinned SHA-256 for .* refusing to download it/);
+  assert.equal(
+    readFileSync(path.join(dir, 'curl.log'), 'utf8').trim().split('\n').length,
+    1,
+    'only the first run downloaded'
+  );
+});
+
+test('fetch-tools.sh refuses semgrep and checkov without a hash lock', (t) => {
+  const dir = tempDir(t);
+  stubBin(dir);
+  const install = path.join(dir, 'install');
+  const result = runScript(FETCH_TOOLS, dir, [install, 'semgrep']);
+  assert.equal(result.status, 2);
+  assert.match(
+    result.stderr,
+    /no hash lock .*semgrep-.*\.txt for semgrep; create one with pip-compile --generate-hashes/
+  );
+  assert.ok(!existsSync(path.join(install, 'venvs')));
+});
+
+test('the pinned versions and checksums are consistent', () => {
+  const checksums = readFileSync(path.join(here, 'tool-checksums.txt'), 'utf8');
+  for (const [name, version] of [
+    ['gitleaks', pins.GITLEAKS_VERSION],
+    ['osv-scanner', pins.OSV_SCANNER_VERSION],
+    ['trivy', pins.TRIVY_VERSION],
+  ]) {
+    const lines = checksums.split('\n').filter((line) => new RegExp(`^[0-9a-f]{64}  ${name}[_-]`).test(line));
+    assert.ok(lines.length >= 4, `${name} has pins for linux and macOS on both architectures`);
+    if (name !== 'osv-scanner')
+      assert.ok(
+        lines.every((line) => line.includes(version)),
+        `${name} lines match ${version}`
+      );
+    assert.ok(checksums.includes(`/v${version}/`), `${name} provenance URL names v${version}`);
+  }
+  for (const key of ['GITLEAKS', 'OSV_SCANNER', 'TRIVY', 'SEMGREP', 'CHECKOV']) {
+    assert.match(pins[`${key}_VERSION`], /^\d+\.\d+\.\d+$/);
+  }
+  assert.match(pins.SEMGREP_RULES_COMMIT, /^[0-9a-f]{40}$/);
+  // fetch-data.sh is documented to run in a data directory and take a repository argument.
+  assert.equal(spawnSync(BASH, ['-n', FETCH_DATA]).status, 0);
 });
