@@ -17,7 +17,11 @@ const TABS = [
 
 export function TabBar({ tab, onChange }) {
   return (
-    <div role="tablist" style={{ display: 'flex', gap: 4, borderBottom: '1px solid var(--border)', marginBottom: 20 }}>
+    <div
+      role="tablist"
+      aria-label="Assessment report sections"
+      style={{ display: 'flex', gap: 4, borderBottom: '1px solid var(--border)', marginBottom: 20, overflowX: 'auto' }}
+    >
       {TABS.map(([key, label]) => (
         <button
           key={key}
@@ -32,9 +36,10 @@ export function TabBar({ tab, onChange }) {
             background: 'none',
             color: tab === key ? 'var(--text)' : 'var(--text-2)',
             fontWeight: tab === key ? 600 : 400,
-            font: 'inherit',
+            fontFamily: 'inherit',
             fontSize: 13.5,
             cursor: 'pointer',
+            whiteSpace: 'nowrap',
           }}
         >
           {label}
@@ -117,11 +122,12 @@ export default function AssessmentDetail() {
   if (!assessment) return null;
 
   return (
-    <div style={{ padding: '30px 32px', maxWidth: 1180 }}>
+    <div className="assessments-page" style={{ padding: '30px 32px', maxWidth: 1180 }}>
       <Link to="/assessments" style={{ fontSize: 12.5, color: 'var(--text-2)', textDecoration: 'none' }}>
         ← All assessments
       </Link>
       <div
+        className="assessment-heading"
         style={{
           display: 'flex',
           alignItems: 'flex-end',
@@ -130,7 +136,7 @@ export default function AssessmentDetail() {
           margin: '8px 0 20px',
         }}
       >
-        <div>
+        <div style={{ minWidth: 0 }}>
           <div style={{ fontSize: 27, fontWeight: 600, letterSpacing: '-0.02em', wordBreak: 'break-word' }}>
             {assessment.name || `Assessment #${assessment.id}`}
           </div>
@@ -170,9 +176,20 @@ export default function AssessmentDetail() {
           {isReportNotReady(reportError) ? (
             <>
               The report is not available yet.{' '}
-              <span onClick={reloadReport} style={{ color: 'var(--accent)', cursor: 'pointer' }}>
+              <button
+                type="button"
+                onClick={reloadReport}
+                style={{
+                  border: 'none',
+                  background: 'none',
+                  padding: 0,
+                  color: 'var(--accent)',
+                  cursor: 'pointer',
+                  font: 'inherit',
+                }}
+              >
                 Check again →
-              </span>
+              </button>
             </>
           ) : (
             <ErrorState error={reportError} onRetry={reloadReport} />
@@ -182,7 +199,9 @@ export default function AssessmentDetail() {
       {hasReport && report && (
         <>
           <TabBar tab={tab} onChange={setTab} />
-          <ReportTabs report={report} assessment={assessment} tab={tab} />
+          <div role="tabpanel">
+            <ReportTabs report={report} assessment={assessment} tab={tab} />
+          </div>
         </>
       )}
     </div>
