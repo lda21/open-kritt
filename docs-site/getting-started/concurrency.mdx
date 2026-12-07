@@ -85,7 +85,8 @@ in `.env`. A mode change takes effect at the end of the current interval.
 ### Suggested starting values
 
 Measure first: the metrics below show the CPU, memory and throttle behaviour of your own
-jobs. These values assume short jobs that use little CPU and memory, and one subscription
+jobs, and the [concurrency load test](/getting-started/concurrency-load-test) measures them
+at fixed levels over work you already planned. These values assume short jobs that use little CPU and memory, and one subscription
 account.
 
 | Setting | 16 vCPU / 64 GiB | 32 vCPU / 128 GiB |
@@ -137,7 +138,10 @@ which contains:
 - `engine_running_units`: running units per scan and per assessment;
 - `queue`: scans by status, running step and post-processing jobs per scan, and pending
   and running assessment jobs per assessment and stage;
-- `database_connections`: open connections and `max_connections`.
+- `database_connections`: open connections and `max_connections`;
+- `provider_account_gates`: for each provider account (numbered, never named), root model
+  calls in flight and waiting, the peak since the engine started and the live
+  `ENGINE_WORKERS_PER_ACCOUNT` limit.
 
 ## Workload estimate before a scan
 

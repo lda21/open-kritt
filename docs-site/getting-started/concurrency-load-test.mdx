@@ -1,0 +1,210 @@
+---
+title: "Concurrency load test"
+description: "Measure the engine at fixed concurrency levels, then verify adaptive mode, over work you already planned to run."
+---
+
+Before a large run, measure how your host, database and provider subscription behave at a
+few fixed concurrency levels, then check [adaptive mode](/getting-started/concurrency#adaptive-concurrency-opt-in)
+with several scans and an assessment at once. The tool in `scripts/concurrency-test/` does
+this over work items you already created. It never creates scans or assessments; it only
+controls how many jobs run at once.
+
+It is not a benchmark. Pick work that needs doing anyway, so the test costs nothing extra.
+
+## What the tool changes, and what it never touches
+
+- It changes only live concurrency keys in `engine-runtime.env` (in the engine data
+  directory): `ENGINE_CONCURRENCY_MODE`, `ENGINE_WORKER_COUNT`, `ENGINE_MAX_WORKERS_PER_SCAN`,
+  `ENGINE_MAX_CONCURRENT_SCANS`, `ENGINE_ASSESSMENT_WORKERS`, `ENGINE_QUEUED_SCANS_FILL_SLOTS`,
+  `ENGINE_ADAPTIVE_MIN_WORKERS`, `ENGINE_ADAPTIVE_INTERVAL_SECONDS` and
+  `ENGINE_CONCURRENCY_METRICS_INTERVAL_SECONDS`.
+- Before the first change it saves the original file in `settings-journal.json`. It restores
+  the original on a normal exit, an abort, an error, Ctrl-C or `SIGTERM`. If someone edits the
+  file during the test, only the keys the tool changed are put back.
+- It never changes `ENGINE_WORKERS_PER_ACCOUNT`, and never runs a level above that limit times
+  `--accounts`.
+- It reads the database with single `SELECT` statements in a read-only session, through
+  `docker exec -i open-kritt-db ... psql` with the SQL on standard input, so no password
+  appears in arguments or output. Queries read status, timing and counter columns only, never
+  prompts, outputs or source code.
+- It calls only the local API (`127.0.0.1`), ignores proxy variables and never prints
+  account labels, e-mail addresses or tokens. Provider accounts appear as `codex-1`, `claude-1`.
+- It never touches firewall rules, proxies, Docker networks or Compose files.
+- The scan and assessment API calls it makes: moving your listed items from `stopped` or
+  `paused` to `pending` with `--start-items`, one pause and resume for `--resume-check-scan`,
+  and, after an abort, pausing running scans (stopping ones not yet running) and stopping assessments it was driving (unless
+  `--no-pause-on-abort`).
+
+### Live settings and settings that need a restart
+
+The engine re-reads `engine-runtime.env` for every scheduling decision
+(`runtime_config.runtime_value`), so these keys take effect without a restart:
+
+| Setting | Read by |
+| --- | --- |
+| `ENGINE_CONCURRENCY_MODE` and `ENGINE_ADAPTIVE_*` | the controllers, once per adaptive interval |
+| `ENGINE_WORKER_COUNT` | the supervisor adds or stops worker threads every poll; running jobs finish |
+| `ENGINE_MAX_CONCURRENT_SCANS`, `ENGINE_MAX_WORKERS_PER_SCAN` | each scan claim |
+| `ENGINE_ASSESSMENT_WORKERS` | each assessment unit |
+| `ENGINE_WORKERS_PER_ACCOUNT` | each root model call (the tool never changes it) |
+| `ENGINE_QUEUED_SCANS_FILL_SLOTS` | each scan claim |
+| `ENGINE_MEMORY_RESERVE_GB`, `ENGINE_SCAN_RUNNER_MEMORY_MB`, `ENGINE_SCAN_RUNNER_MEMORY_RESERVATION_MB` | the memory budget and the next runner started |
+| `ENGINE_CONCURRENCY_METRICS_INTERVAL_SECONDS` | the metrics thread, from its next tick |
+
+`ENGINE_WORKSPACE_SETUP_CONCURRENCY` is read once when the engine starts. Container CPU and
+memory limits and the database `max_connections` need a container recreation. The tool does
+not change any of them.
+
+The Settings page (`PATCH /api/settings`) writes the same file and also the project `.env`.
+The tool edits only the runtime file because the API has no adaptive keys and cannot restore a
+key that was absent before. After an engine restart, values set explicitly in `.env` or
+Compose replace the runtime file values again, which also ends any test change.
+
+## Choose an inexpensive workload
+
+Two workloads cover what the test needs:
+
+1. **A new assessment over completed scans.** Create an
+   [assessment](/assessments/overview) over scans that have already finished. Its validation and
+   requirements stages produce hundreds of short, independent jobs, ideal for stepping
+   through levels. Its early stages plan work with few jobs; the tool waits up to
+   `--reach-timeout-minutes` for each level and records levels that the work could not fill.
+2. **One or two scans of a large public open-source repository with a low job limit.** Set a
+   job limit such as 40 to 80 so the cost stays small. These show runner memory on a big code
+   base, which the reservation analysis needs. Mark them with `--large-scan`.
+
+Create the items, then stop them so they wait for the test:
+
+```bash
+# A scan created in the UI (or POST /api/scans): set a small job limit and stop it.
+curl -sS -X PATCH http://127.0.0.1:3002/api/scans/41 -H 'Content-Type: application/json' -d '{"jobLimit": 60}'
+curl -sS -X PATCH http://127.0.0.1:3002/api/scans/41 -H 'Content-Type: application/json' -d '{"status": "stopped"}'
+# An assessment over completed scans of the same revision, then stop it.
+curl -sS -X POST http://127.0.0.1:3002/api/assessments -H 'Content-Type: application/json' \
+  -d '{"name": "load test", "scanIds": [12, 13]}'
+curl -sS -X PATCH http://127.0.0.1:3002/api/assessments/7 -H 'Content-Type: application/json' -d '{"status": "stopped"}'
+```
+
+Run the test on an otherwise idle engine: other work uses the same slots and would distort the
+results.
+
+## Operator procedure
+
+Run everything on the Docker host, as root (the tool reads `/proc` and cgroup files and runs
+`docker`). It needs `python3` (3.8 or newer) and nothing else.
+
+<Steps>
+  <Step title="Check the plan without changing anything">
+    ```bash
+    cd /path/to/open-kritt
+    scripts/concurrency-test/kritt-concurrency-test run --dry-run \
+      --out /var/tmp/kritt-loadtest/dry \
+      --assessment 7 --scan 41 --large-scan 41
+    ```
+    It prints the current live settings, the per-account limit, the levels it would run and the
+    exact keys for each level, then takes one read-only sample. Exit code `1` means a reading
+    failed (for example the API or database is not reachable); fix that first.
+  </Step>
+  <Step title="Step through the fixed levels">
+    ```bash
+    scripts/concurrency-test/kritt-concurrency-test run \
+      --out /var/tmp/kritt-loadtest/levels \
+      --assessment 7 --scan 41 --large-scan 41 --start-items \
+      --levels 2,4,8,12,15 \
+      --resume-check-scan 41 --resume-check-level 8
+    ```
+    For each level L it sets fixed mode with `ENGINE_WORKER_COUNT=L`, waits until L jobs run
+    (or no more work is queued, or `--reach-timeout-minutes`), then holds for at least
+    max(3 x L, 20) completed jobs or 10 minutes, whichever comes first
+    (`--min-completed`, `--window-minutes`). `--resume-check-scan` pauses that scan once at the
+    given level, waits for its jobs to drain, resumes it and later verifies that no unit ran
+    twice or was lost. Run it in `tmux` or `screen`; Ctrl-C stops it and restores the settings.
+  </Step>
+  <Step title="Verify adaptive mode with simultaneous work">
+    Create two or three more small scans and an assessment as above, then:
+    ```bash
+    scripts/concurrency-test/kritt-concurrency-test run --adaptive-only \
+      --out /var/tmp/kritt-loadtest/adaptive \
+      --scan 42 --scan 43 --scan 44 --assessment 8 --start-items \
+      --adaptive-min 2 --adaptive-max 15 --adaptive-minutes 30 --adaptive-fill-slots
+    ```
+    Add `--adaptive` to the level run instead to run both phases in one go over the same work.
+  </Step>
+  <Step title="Read the report">
+    Open `report.md` in the output directory (`report.json` holds the same data). Check the
+    pass/fail table first, then the reservation analysis and the per-account advice.
+  </Step>
+</Steps>
+
+If the tool was killed hard (for example `kill -9` or a host reboot), restore the settings
+from its journal:
+
+```bash
+scripts/concurrency-test/kritt-concurrency-test restore --out /var/tmp/kritt-loadtest/levels
+```
+
+A new run refuses to start while an earlier journal in the same output directory is
+unrestored. If the engine container is not named `open-kritt-engine`, or you prefer the host
+path of the data directory, pass `--engine-container` or `--runtime-file`.
+
+### Abort conditions
+
+The tool aborts, restores the settings and pauses the listed items when any of these occur:
+
+| Condition | Option (default) |
+| --- | --- |
+| Provider throttles (rate, usage or capacity limits) within the window | `--abort-throttles` (5) in `--abort-window-seconds` (300) |
+| Safety or policy refusals within the window (recorded, never retried) | `--abort-refusals` (5) |
+| Host memory available below a floor | `--min-mem-available-gb` (2) |
+| Free disk below a floor | `--min-disk-free-gb` (25) |
+| Database connections above a share of `max_connections` | `--max-db-connections-pct` (90) |
+| Job failure rate (after 10 finished jobs) | `--max-failure-rate` (0.2) |
+| Runner OOM kills | `--max-oom-kills` (2) |
+
+## What is measured, and where it comes from
+
+| Measure | Source |
+| --- | --- |
+| Completed jobs per minute, duration avg/p50/p95, attempts | `workflows.step_metadata` (`kind='step'`, `run_time_ms`), `workflows.post_process_metadata`, `workflows.assessment_jobs` (`run_time_ms`, `started_at`, `finished_at`, `attempts`) |
+| Running jobs per scan and assessment | `running` rows in the same tables |
+| Host CPU, load, memory, swap, PSI | `/proc/stat`, `/proc/loadavg`, `/proc/meminfo`, `/proc/pressure/*` |
+| Disk IOPS, MB/s, utilisation, free space | `/proc/diskstats` deltas over whole disks; `statvfs` of the engine data directory |
+| Runner memory: current, peak, OOM | cgroup v2 `memory.current`, `memory.peak`, `memory.stat`, `memory.events` of each container labelled `open-kritt.scan-runner=1`, plus `docker events` (`oom`, exit 137) |
+| Which job a runner served | the runner name `open-kritt-scan-metadata-<N>-...`: step metadata id, post-processing id + 1e9, assessment job id + 1.5e9 |
+| Engine and database container memory | the same cgroup files for `open-kritt-engine` and `open-kritt-db` |
+| Provider throttling and refusals | `workflows.job_audit_events` attempt outcomes (`rate_limited` by `error_code`, `blocked`, refusal detection); deferrals from `scans.reasoning.retry_count` and `assessment_jobs.rate_limit_deferrals`; backoff and controller throttles from `GET /api/settings/concurrency` |
+| Controller target, state and per-account gate | `GET /api/settings/concurrency` (`pools.runners`, `provider_account_gates`) |
+| Fairness and starvation | per-item running share over time, longest interval with queued work and nothing running, Jain's index, oldest ready assessment job |
+| Database connections | `pg_stat_activity` by application and state against `max_connections` |
+| Integrity | every started unit completed with stored rows or is failed/interrupted/not started; duplicate completions, re-runs after success, result rows written twice, orphan results and non-object JSON outputs; `scans.jobs_started` against distinct units |
+
+The report adds:
+
+- **Reservation safety.** It compares the p95 and maximum runner peak with
+  `ENGINE_SCAN_RUNNER_MEMORY_RESERVATION_MB` and the hard cap `ENGINE_SCAN_RUNNER_MEMORY_MB`,
+  and the worst case (maximum peak x highest concurrency) with host memory minus
+  `ENGINE_MEMORY_RESERVE_GB`. It recommends keeping the reservation or raising it to
+  p95 x 1.2, shows the arithmetic, and marks the result provisional when fewer than
+  `--min-large-samples` (20) runners came from `--large-scan` scans.
+- **Per-account advice.** A table of throughput and marginal gain per added job. It suggests
+  raising `ENGINE_WORKERS_PER_ACCOUNT` above 15 only if throughput still scales near-linearly
+  at 15, there was no throttling at 12 and 15, and CPU, memory, stall pressure and database
+  connections had headroom. Even then it is an operator decision: provider limits are
+  unpublished.
+
+Output files: `report.md`, `report.json`, `samples.jsonl` (one line per sample),
+`events.jsonl` (finished jobs, throttles, refusals), `levels.jsonl`, `runners.jsonl`,
+`settings-journal.json` and `tool.log`.
+
+## Limitations
+
+- Runners are removed when they exit, so their peak is read while they run (every
+  `--runner-poll-interval`, default 2 s); the last seconds of a runner can be missed. Kernels
+  before 5.19 have no `memory.peak`, and the highest sampled value is used instead.
+- `memory.peak` includes reclaimable page cache; the report also shows the `anon` part.
+- The per-account gate limits root model calls. Codex sessions can add up to
+  `ENGINE_CODEX_MAX_SUBAGENTS_PER_SESSION` child agents each.
+- Zero throttling in one window does not prove headroom at other times.
+- Scan units do not exist before they are claimed, so a scan waiting at a serial step (a
+  depth that needs all previous outputs, dedupe or ranking) can look starved.
+- Ready-job wait times exist only for assessment jobs.
