@@ -1,0 +1,569 @@
+{
+  "assessment": {
+    "created_at": "2026-01-01 00:00:00+00:00",
+    "id": 1,
+    "name": "assessment",
+    "started_at": "2026-12-07 08:27:20.877447+00:00",
+    "status": "running"
+  },
+  "assurance": {
+    "established": false,
+    "failing_requirements": 1,
+    "meets_level": false,
+    "outcome": "1 applicable requirement(s) fail with verified evidence, so the application does not meet OWASP ASVS 5.0.0 level 1.",
+    "reasons": ["63 applicable requirement(s) are not tested (63 needs runtime verification)"],
+    "scope": "OWASP ASVS 5.0.0 level 1",
+    "statement": "Comprehensive assurance is NOT established for OWASP ASVS 5.0.0 level 1 on revision abc123."
+  },
+  "chapters": [
+    {
+      "chapter_id": "V1",
+      "chapter_name": "Encoding and Sanitization",
+      "fail": 1,
+      "not_applicable": 0,
+      "not_tested": 7,
+      "pass": 0,
+      "total": 8
+    },
+    {
+      "chapter_id": "V2",
+      "chapter_name": "Validation and Business Logic",
+      "fail": 0,
+      "not_applicable": 0,
+      "not_tested": 3,
+      "pass": 1,
+      "total": 4
+    },
+    {
+      "chapter_id": "V3",
+      "chapter_name": "Web Frontend Security",
+      "fail": 0,
+      "not_applicable": 0,
+      "not_tested": 8,
+      "pass": 0,
+      "total": 8
+    },
+    {
+      "chapter_id": "V4",
+      "chapter_name": "API and Web Service",
+      "fail": 0,
+      "not_applicable": 0,
+      "not_tested": 2,
+      "pass": 0,
+      "total": 2
+    },
+    {
+      "chapter_id": "V5",
+      "chapter_name": "File Handling",
+      "fail": 0,
+      "not_applicable": 0,
+      "not_tested": 4,
+      "pass": 0,
+      "total": 4
+    },
+    {
+      "chapter_id": "V6",
+      "chapter_name": "Authentication",
+      "fail": 0,
+      "not_applicable": 0,
+      "not_tested": 13,
+      "pass": 0,
+      "total": 13
+    },
+    {
+      "chapter_id": "V7",
+      "chapter_name": "Session Management",
+      "fail": 0,
+      "not_applicable": 0,
+      "not_tested": 6,
+      "pass": 0,
+      "total": 6
+    },
+    {
+      "chapter_id": "V8",
+      "chapter_name": "Authorization",
+      "fail": 0,
+      "not_applicable": 0,
+      "not_tested": 4,
+      "pass": 0,
+      "total": 4
+    },
+    {
+      "chapter_id": "V9",
+      "chapter_name": "Self-contained Tokens",
+      "fail": 0,
+      "not_applicable": 0,
+      "not_tested": 4,
+      "pass": 0,
+      "total": 4
+    },
+    {
+      "chapter_id": "V10",
+      "chapter_name": "OAuth and OIDC",
+      "fail": 0,
+      "not_applicable": 5,
+      "not_tested": 0,
+      "pass": 0,
+      "total": 5
+    },
+    {
+      "chapter_id": "V11",
+      "chapter_name": "Cryptography",
+      "fail": 0,
+      "not_applicable": 0,
+      "not_tested": 3,
+      "pass": 0,
+      "total": 3
+    },
+    {
+      "chapter_id": "V12",
+      "chapter_name": "Secure Communication",
+      "fail": 0,
+      "not_applicable": 0,
+      "not_tested": 3,
+      "pass": 0,
+      "total": 3
+    },
+    {
+      "chapter_id": "V13",
+      "chapter_name": "Configuration",
+      "fail": 0,
+      "not_applicable": 0,
+      "not_tested": 1,
+      "pass": 0,
+      "total": 1
+    },
+    {
+      "chapter_id": "V14",
+      "chapter_name": "Data Protection",
+      "fail": 0,
+      "not_applicable": 0,
+      "not_tested": 2,
+      "pass": 0,
+      "total": 2
+    },
+    {
+      "chapter_id": "V15",
+      "chapter_name": "Secure Coding and Architecture",
+      "fail": 0,
+      "not_applicable": 0,
+      "not_tested": 3,
+      "pass": 0,
+      "total": 3
+    }
+  ],
+  "configuration": {},
+  "evidence_available": true,
+  "findings": {
+    "by_verdict": {
+      "confirmed": 1
+    },
+    "canonical_count": 1,
+    "items": [
+      {
+        "asvs_requirements": [],
+        "cwe": "CWE-89",
+        "cwe_status": "known",
+        "dedupe_method": "llm",
+        "evidence_locations": ["src/app.py:5"],
+        "finding_class": "vulnerability",
+        "id": 3,
+        "impact_level": "high",
+        "location": "src/app.py:5",
+        "merged_findings": [
+          {
+            "cwe": "CWE-unknown",
+            "id": 4,
+            "location": "src/app.py:4",
+            "source": "entrypoints",
+            "title": "SQL injection in src/app.py"
+          }
+        ],
+        "provenance": {
+          "member_finding_ids": [4],
+          "scan_ids": [11],
+          "tools": [],
+          "workflows": ["coverage", "entrypoints"]
+        },
+        "rank": 1,
+        "recommendation": "Use parameterized queries.",
+        "severity_reasoning": "reachable injection",
+        "summary": "User input is concatenated into SQL.",
+        "title": "SQL injection in item lookup",
+        "verdict": "confirmed",
+        "verdict_reasoning": "Traced from the request parameter to the query.",
+        "verified_evidence_count": 1
+      }
+    ],
+    "total_count": 2
+  },
+  "generated_at": "2026-11-30T10:00:00+00:00",
+  "jobs": [
+    {
+      "attempts": 1,
+      "by_status": {
+        "completed": 1
+      },
+      "jobs": 1,
+      "model_jobs": 0,
+      "run_time_ms": 0,
+      "stage": "collect",
+      "tokens": {}
+    },
+    {
+      "attempts": 1,
+      "by_status": {
+        "completed": 1
+      },
+      "jobs": 1,
+      "model_jobs": 1,
+      "run_time_ms": 0,
+      "stage": "dedupe",
+      "tokens": {
+        "input_tokens": 10,
+        "output_tokens": 5
+      }
+    },
+    {
+      "attempts": 1,
+      "by_status": {
+        "completed": 1
+      },
+      "jobs": 1,
+      "model_jobs": 1,
+      "run_time_ms": 0,
+      "stage": "validation",
+      "tokens": {
+        "input_tokens": 10,
+        "output_tokens": 5
+      }
+    }
+  ],
+  "limitations": [
+    "Static analysis of one repository revision; the running system, its deployment and operational processes were not tested.",
+    "Findings and requirement decisions come from automated analysis with deterministic evidence checks; a pass means verified evidence of the control was found, not that the control is free of defects."
+  ],
+  "member_scans": [
+    {
+      "finding_count": 2,
+      "id": 11,
+      "status": "completed",
+      "workflow_names": ["coverage", "entrypoints"]
+    }
+  ],
+  "model_selection": {
+    "harness": "codex",
+    "model": "model-x",
+    "model_provider": "provider-x",
+    "thinking_effort": "medium"
+  },
+  "report_version": 1,
+  "requirement_counts": {
+    "fail": 1,
+    "mapping_conflicts": 0,
+    "needs_human": 14,
+    "needs_runtime": 64,
+    "not_applicable": 5,
+    "not_tested": 63,
+    "not_tested_by_reason": {
+      "evidence_unverifiable": 0,
+      "insufficient_evidence": 0,
+      "needs_human": 0,
+      "needs_runtime": 63,
+      "not_assessed": 0
+    },
+    "pass": 1,
+    "total": 70
+  },
+  "requirements": [
+    {
+      "chapter_id": "V1",
+      "chapter_name": "Encoding and Sanitization",
+      "decided_by": "deterministic",
+      "evidence": [],
+      "finding_ids": [],
+      "level": 1,
+      "mapping_conflicts": [],
+      "model_status": "not_tested",
+      "needs_human": true,
+      "needs_human_sources": ["keyword_rule:document"],
+      "needs_runtime": true,
+      "rationale": "needs a running system",
+      "reason": "needs_runtime",
+      "requirement_id": "V1.2.1",
+      "section_id": "V1.2",
+      "section_name": "Injection Prevention",
+      "status": "not_tested",
+      "text": "Verify that output encoding for an HTTP response, HTML document, or XML document is relevant for the context required, such as encoding the relevant characters for HTML elements, HTML attributes, HTML comments, CSS, or HTTP header fields, to avoid changing the message or document structure.",
+      "verification_method": "runtime"
+    },
+    {
+      "chapter_id": "V1",
+      "chapter_name": "Encoding and Sanitization",
+      "decided_by": "deterministic",
+      "evidence": [],
+      "finding_ids": [],
+      "level": 1,
+      "mapping_conflicts": [],
+      "model_status": "not_tested",
+      "needs_human": false,
+      "needs_human_sources": [],
+      "needs_runtime": true,
+      "rationale": "needs a running system",
+      "reason": "needs_runtime",
+      "requirement_id": "V1.2.2",
+      "section_id": "V1.2",
+      "section_name": "Injection Prevention",
+      "status": "not_tested",
+      "text": "Verify that when dynamically building URLs, untrusted data is encoded according to its context (e.g., URL encoding or base64url encoding for query or path parameters). Ensure that only safe URL protocols are permitted (e.g., disallow javascript: or data:).",
+      "verification_method": "runtime"
+    },
+    {
+      "chapter_id": "V1",
+      "chapter_name": "Encoding and Sanitization",
+      "decided_by": "deterministic",
+      "evidence": [],
+      "finding_ids": [],
+      "level": 1,
+      "mapping_conflicts": [],
+      "model_status": "not_tested",
+      "needs_human": true,
+      "needs_human_sources": ["keyword_rule:document"],
+      "needs_runtime": true,
+      "rationale": "needs a running system",
+      "reason": "needs_runtime",
+      "requirement_id": "V1.2.3",
+      "section_id": "V1.2",
+      "section_name": "Injection Prevention",
+      "status": "not_tested",
+      "text": "Verify that output encoding or escaping is used when dynamically building JavaScript content (including JSON), to avoid changing the message or document structure (to avoid JavaScript and JSON injection).",
+      "verification_method": "runtime"
+    },
+    {
+      "chapter_id": "V1",
+      "chapter_name": "Encoding and Sanitization",
+      "decided_by": "deterministic",
+      "evidence": [
+        {
+          "description": "cited code",
+          "finding_id": 3,
+          "kind": "location",
+          "line_end": 5,
+          "line_start": 5,
+          "path": "src/app.py",
+          "snippet": "db.query(\"SELECT * FROM items",
+          "verification": {
+            "reason": "snippet found at the cited lines",
+            "status": "verified"
+          },
+          "verified": true
+        }
+      ],
+      "finding_ids": [3],
+      "level": 1,
+      "mapping_conflicts": [],
+      "model_status": "not_tested",
+      "needs_human": false,
+      "needs_human_sources": [],
+      "needs_runtime": true,
+      "rationale": "confirmed finding(s) 3 violate this requirement",
+      "reason": null,
+      "requirement_id": "V1.2.4",
+      "section_id": "V1.2",
+      "section_name": "Injection Prevention",
+      "status": "fail",
+      "text": "Verify that data selection or database queries (e.g., SQL, HQL, NoSQL, Cypher) use parameterized queries, ORMs, entity frameworks, or are otherwise protected from SQL Injection and other database injection attacks. This is also relevant when writing stored procedures.",
+      "verification_method": "runtime"
+    },
+    {
+      "chapter_id": "V1",
+      "chapter_name": "Encoding and Sanitization",
+      "decided_by": "deterministic",
+      "evidence": [],
+      "finding_ids": [],
+      "level": 1,
+      "mapping_conflicts": [],
+      "model_status": "not_tested",
+      "needs_human": false,
+      "needs_human_sources": [],
+      "needs_runtime": true,
+      "rationale": "needs a running system",
+      "reason": "needs_runtime",
+      "requirement_id": "V1.2.5",
+      "section_id": "V1.2",
+      "section_name": "Injection Prevention",
+      "status": "not_tested",
+      "text": "Verify that the application protects against OS command injection and that operating system calls use parameterized OS queries or use contextual command line output encoding.",
+      "verification_method": "runtime"
+    },
+    {
+      "chapter_id": "V1",
+      "chapter_name": "Encoding and Sanitization",
+      "decided_by": "deterministic",
+      "evidence": [],
+      "finding_ids": [],
+      "level": 1,
+      "mapping_conflicts": [],
+      "model_status": "not_tested",
+      "needs_human": false,
+      "needs_human_sources": [],
+      "needs_runtime": true,
+      "rationale": "needs a running system",
+      "reason": "needs_runtime",
+      "requirement_id": "V1.3.1",
+      "section_id": "V1.3",
+      "section_name": "Sanitization",
+      "status": "not_tested",
+      "text": "Verify that all untrusted HTML input from WYSIWYG editors or similar is sanitized using a well-known and secure HTML sanitization library or framework feature.",
+      "verification_method": "runtime"
+    }
+  ],
+  "stage_notes": {
+    "applicability": {
+      "planned": 1
+    },
+    "collect": {
+      "planned": 1
+    },
+    "dedupe": {
+      "planned": 1,
+      "skipped": 0
+    },
+    "ranking": {
+      "planned": 1,
+      "skipped": 0
+    },
+    "report": {
+      "planned": 1
+    },
+    "requirements": {
+      "planned": 35,
+      "skipped": 0
+    },
+    "surface": {
+      "planned": 1
+    },
+    "tool_normalize": {
+      "note": "no tool runs to normalize",
+      "planned": 0
+    },
+    "validation": {
+      "planned": 1,
+      "skipped": 0
+    }
+  },
+  "standard": {
+    "level": 1,
+    "license": "CC BY-SA 4.0 (Copyright 2008-2025 The OWASP Foundation). Requirement text is unmodified.",
+    "source": {
+      "commit": "621f8e2cce5c2eabaf626d4f3608585938fa1831",
+      "cwe_mapping_source": "5.0/mappings/v5.0.be_cwe_mapping.json mapped through 5.0/mappings/mapping_v5.0.be_to_v5.0.0.yml",
+      "path": "5.0/docs_en/OWASP_Application_Security_Verification_Standard_5.0.0_en.flat.json",
+      "repository": "https://github.com/OWASP/ASVS",
+      "sha256": "8201b20eec2908c3380ac600c91c8ba746346fbb808859366abb232027532311"
+    },
+    "standard": "OWASP Application Security Verification Standard",
+    "version": "5.0.0"
+  },
+  "surface": {
+    "available": true,
+    "by_category": {
+      "asset": {
+        "coverage_percent": null,
+        "covered": 0,
+        "total": 0
+      },
+      "ci": {
+        "coverage_percent": null,
+        "covered": 0,
+        "total": 0
+      },
+      "configuration": {
+        "coverage_percent": null,
+        "covered": 0,
+        "total": 0
+      },
+      "documentation": {
+        "coverage_percent": null,
+        "covered": 0,
+        "total": 0
+      },
+      "infrastructure": {
+        "coverage_percent": null,
+        "covered": 0,
+        "total": 0
+      },
+      "manifest": {
+        "coverage_percent": null,
+        "covered": 0,
+        "total": 0
+      },
+      "source": {
+        "coverage_percent": 100.0,
+        "covered": 1,
+        "total": 1
+      },
+      "test": {
+        "coverage_percent": null,
+        "covered": 0,
+        "total": 0
+      }
+    },
+    "files_covered": 1,
+    "files_total": 1,
+    "inventory": [
+      {
+        "added_by_completeness_check": 1,
+        "completeness_units": 2,
+        "inventory_units": 1,
+        "scan_id": 11,
+        "units_by_origin": {
+          "completeness_check": 1,
+          "inventory": 1
+        }
+      }
+    ],
+    "snapshot": {
+      "algorithm": "sha256",
+      "bytes": 163,
+      "complete": true,
+      "files": 1,
+      "sha256": "c5f03a986aed2098cb895ef6eef6c275f48001d178501df525fbb4d5f5367a0e"
+    },
+    "uncovered": {
+      "configuration": [],
+      "infrastructure": [],
+      "manifest": [],
+      "source": []
+    },
+    "uncovered_counts": {
+      "configuration": 0,
+      "infrastructure": 0,
+      "manifest": 0,
+      "source": 0
+    },
+    "uncovered_truncated": false
+  },
+  "target": {
+    "commit_sha": "abc123",
+    "repo_full": "example/app",
+    "revision": "abc123",
+    "snapshot": {
+      "algorithm": "sha256",
+      "bytes": 163,
+      "complete": true,
+      "files": 1,
+      "sha256": "c5f03a986aed2098cb895ef6eef6c275f48001d178501df525fbb4d5f5367a0e"
+    }
+  },
+  "technology_profile": {
+    "data_stores": ["SQL"],
+    "deployment": [],
+    "frameworks": [],
+    "identity_and_sessions": [],
+    "interfaces": ["HTTP"],
+    "languages": ["Python"],
+    "summary": "Small Python service"
+  },
+  "tool_runs": []
+}

@@ -13,6 +13,7 @@ import {
   SummaryTab,
 } from './AssessmentReport.jsx';
 import { AssessmentsEmpty, AssessmentsTable } from '../pages/Assessments.jsx';
+import stored from './__fixtures__/assessmentReportV1Production.json';
 
 const report = {
   generated_at: '2026-01-02T03:04:05Z',
@@ -283,5 +284,163 @@ describe('assessment report pieces', () => {
     expect(out).toContain('Release audit');
     expect(out).toContain('L2');
     expect(html(<AssessmentsEmpty />)).toContain('created through the API');
+  });
+});
+
+describe('assessment report fields added after the first reports', () => {
+  const evidenceFinding = {
+    id: 21,
+    rank: 1,
+    impact_level: 'high',
+    title: 'SQL injection in search',
+    verdict: 'confirmed',
+    verdict_reason: 'evidence_verified',
+    nature: 'vulnerability',
+    model_verdict: 'confirmed',
+    model_verdict_reason: 'evidence_verified',
+    location: 'src/search.py:12',
+    severity: {
+      technical: {
+        level: 'high',
+        method: 'cvss4',
+        cvss: {
+          version: '4.0',
+          vector: 'CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:H/VI:H/VA:N/SC:N/SI:N/SA:N',
+          score: 8.7,
+          severity: 'High',
+        },
+        level_change: null,
+      },
+      exploitability: {
+        attacker_position: 'network',
+        privileges_required: 'low',
+        user_interaction: 'none',
+        preconditions: ['a registered account'],
+      },
+      confidence: { level: 'medium', basis: 'query built from input' },
+      business_risk: { level: 'unknown', basis: 'no deployment context was supplied' },
+      review: [],
+    },
+    dedupe: {
+      affected_locations: [
+        { finding_id: 21, location: 'src/search.py:12', source: 'Entrypoint flows' },
+        { finding_id: 22, location: 'src/search.py:13', source: 'semgrep 1.0' },
+      ],
+      control_gap_group: { id: 'a:gap:21', control: 'parameterised queries', finding_ids: [21, 30] },
+      related: [{ finding_id: 31, relation: 'vulnerability_and_advisory', reason: 'same driver' }],
+      split_reasons: ['different components'],
+      review: true,
+    },
+  };
+  const corrected = {
+    id: 23,
+    title: 'Hard-coded key',
+    verdict: 'inconclusive',
+    verdict_reason: 'insufficient_evidence',
+    model_verdict: 'false_positive',
+    model_verdict_reason: 'not_reachable',
+    downgrade_reason: 'the rejection has no verified evidence',
+    nature: 'vulnerability',
+  };
+  const rejected = { id: 24, title: 'Open redirect', verdict: 'false_positive', verdict_reason: 'input_validated' };
+  const question = {
+    id: 25,
+    title: 'Shared records',
+    verdict: 'needs_human',
+    verdict_reason: 'intent_undocumented',
+    intent_question: 'Are records meant to be shared between tenants?',
+  };
+  const unreachable = { id: 26, title: 'Old parser', verdict: 'confirmed', reachable: 'no', nature: 'vulnerability' };
+  const pending = {
+    id: 27,
+    title: 'Later',
+    verdict: 'not_validated',
+    not_validated_reason: 'job_limit: limit reached',
+  };
+  const findings = { items: [evidenceFinding, corrected, rejected, question, unreachable, pending] };
+
+  it('shows the severity dimensions, validation nature and dedupe details of a finding', () => {
+    const out = html(<FindingsTab findings={findings} initialExpanded={[21, 23]} />);
+    expect(out).toContain('SEVERITY DIMENSIONS');
+    expect(out).toContain('High (CVSS 4.0 8.7 High)');
+    expect(out).toContain('CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:H/VI:H/VA:N/SC:N/SI:N/SA:N');
+    expect(out).toContain(
+      'attacker: Network · privileges: Low · interaction: None · preconditions: a registered account'
+    );
+    expect(out).toContain('Medium — query built from input');
+    expect(out).toContain('Unknown — no deployment context was supplied');
+    expect(out).toContain('Nature: Vulnerability · Reason: Evidence verified');
+    expect(out).toContain('De-duplication needs review');
+    expect(out).toContain('AFFECTED LOCATIONS (2)');
+    expect(out).toContain('semgrep 1.0');
+    expect(out).toContain('parameterised queries — #21, #30');
+    expect(out).toContain('RELATED FINDINGS (1)');
+    expect(out).toContain('#31 Vulnerability and advisory');
+    // The engine corrected the validator's verdict: both are shown.
+    expect(out).toContain('ENGINE CORRECTION');
+    expect(out).toContain(
+      'The validator answered false positive (not reachable); the engine recorded inconclusive (insufficient evidence): the rejection has no verified evidence'
+    );
+  });
+
+  it('does not show an engine correction when the model agreed', () => {
+    const out = html(<FindingsTab findings={{ items: [evidenceFinding] }} initialExpanded={[21]} />);
+    expect(out).not.toContain('ENGINE CORRECTION');
+  });
+
+  it('lists rejected, unreachable, reviewer-question and not-validated findings with their reasons', () => {
+    const out = html(<FindingsTab findings={findings} />);
+    expect(out).toContain('Rejected as false positives (1)');
+    expect(out).toContain('#24 Open redirect');
+    expect(out).toContain('Input validated');
+    expect(out).toContain('Unreachable (1)');
+    expect(out).toContain('#26 Old parser');
+    expect(out).toContain('Questions for a reviewer (1)');
+    expect(out).toContain('Are records meant to be shared between tenants?');
+    expect(out).toContain('Inconclusive or runtime-dependent (1)');
+    expect(out).toContain('Not validated (1)');
+    expect(out).toContain('job_limit: limit reached');
+  });
+
+  it('shows requires_review, the verification method and the link policy on requirements', () => {
+    const rows = [
+      {
+        requirement_id: 'V1.2.5',
+        chapter_id: 'V1',
+        status: 'not_tested',
+        reason: 'requires_review',
+        verification_method: 'static_analysis',
+        method_source: 'engine',
+        link_policy: 'asvs-5.0.0-cwe-links/1',
+        mapping_conflicts: [{ finding_id: 4, cwe: 'CWE-78', verdict: 'confirmed', mapping: 'cwe' }],
+      },
+    ];
+    const out = html(<RequirementsTab requirements={rows} initialExpanded={['V1.2.5']} />);
+    expect(out).toContain('Requires review');
+    expect(out).toContain('Static analysis (from the engine)');
+    expect(out).toContain('asvs-5.0.0-cwe-links/1');
+    expect(out).toContain('finding #4 CWE-78 (confirmed) via CWE link');
+    expect(out).toContain('conflict, review');
+  });
+});
+
+describe('reports stored by the production engine before these fields existed', () => {
+  it('render every tab without the new fields', () => {
+    const ids = stored.findings.items.map((item) => item.id);
+    const requirementIds = stored.requirements.map((row) => row.requirement_id);
+    const summary = html(<SummaryTab report={stored} assessment={{}} />);
+    const findingsOut = html(<FindingsTab findings={stored.findings} initialExpanded={ids} />);
+    const requirementsOut = html(
+      <RequirementsTab requirements={stored.requirements} initialExpanded={requirementIds} />
+    );
+    const coverage = html(<CoverageTab report={stored} />);
+    expect(summary).toContain(stored.assurance.statement);
+    expect(findingsOut).toContain(stored.findings.items[0].title);
+    for (const label of ['SEVERITY DIMENSIONS', 'ENGINE CORRECTION', 'AFFECTED LOCATIONS', 'VALIDATION']) {
+      expect(findingsOut).not.toContain(label);
+    }
+    expect(requirementsOut).toContain(stored.requirements[0].requirement_id);
+    expect(requirementsOut).not.toContain('CWE LINK POLICY');
+    expect(coverage.length).toBeGreaterThan(0);
   });
 });

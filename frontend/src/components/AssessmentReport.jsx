@@ -17,6 +17,12 @@ import {
   coverageNeedsWarning,
   displayText,
   evidencePath,
+  exploitabilityText,
+  levelWithBasis,
+  modelVerdictDiffers,
+  technicalSeverityText,
+  verdictSections,
+  verificationMethodText,
   filterFindings,
   filterRequirements,
   formatDateTime,
@@ -564,13 +570,122 @@ export function SummaryTab({ report, assessment }) {
 // Findings
 // ---------------------------------------------------------------------------
 
+function SeverityDimensions({ severity }) {
+  if (!severity || typeof severity !== 'object') return null;
+  const technical = severity.technical || {};
+  const cvss = technical.cvss && typeof technical.cvss === 'object' ? technical.cvss : null;
+  const change = technical.level_change && typeof technical.level_change === 'object' ? technical.level_change : null;
+  return (
+    <Field label="SEVERITY DIMENSIONS">
+      <KeyValue
+        rows={[
+          ['Technical severity', technicalSeverityText(technical)],
+          ['CVSS vector', cvss?.vector ? <span className="mono">{displayText(cvss.vector)}</span> : null],
+          [
+            'Level change',
+            change
+              ? `${change.accepted ? 'Accepted' : 'Rejected'}: ${[humanize(change.category), displayText(change.reason)]
+                  .filter(Boolean)
+                  .join(' — ')}`
+              : null,
+          ],
+          ['Exploitability', exploitabilityText(severity.exploitability)],
+          ['Confidence', levelWithBasis(severity.confidence)],
+          ['Business risk', levelWithBasis(severity.business_risk)],
+          ['Review', (severity.review || []).length ? (severity.review || []).map(humanize).join(', ') : null],
+        ]}
+      />
+    </Field>
+  );
+}
+
+function DedupeDetails({ dedupe }) {
+  if (!dedupe || typeof dedupe !== 'object') return null;
+  const locations = dedupe.affected_locations || [];
+  const related = dedupe.related || [];
+  const gap =
+    dedupe.control_gap_group && typeof dedupe.control_gap_group === 'object' ? dedupe.control_gap_group : null;
+  return (
+    <>
+      {dedupe.review && (
+        <div style={{ marginTop: 10 }}>
+          <Pill meta={{ color: 'var(--pend)', bg: 'var(--pend-bg)' }}>De-duplication needs review</Pill>
+          {(dedupe.split_reasons || []).length > 0 && (
+            <span style={{ fontSize: 12.5, color: 'var(--text-2)', marginLeft: 8 }}>
+              {(dedupe.split_reasons || []).map(displayText).join('; ')}
+            </span>
+          )}
+        </div>
+      )}
+      {locations.length > 0 && (
+        <Field label={`AFFECTED LOCATIONS (${locations.length})`}>
+          <ul style={{ margin: 0, paddingLeft: 18 }}>
+            {locations.map((entry, index) => (
+              <li key={index}>
+                <span className="mono">{displayText(entry?.location) || '—'}</span>
+                <span style={{ color: 'var(--text-3)' }}>
+                  {' '}
+                  —{' '}
+                  {[entry?.finding_id !== undefined ? `#${entry.finding_id}` : '', displayText(entry?.source)]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </Field>
+      )}
+      {gap && (
+        <Field label="CONTROL-GAP GROUP">
+          {[displayText(gap.control) || 'Missing control', (gap.finding_ids || []).map((id) => `#${id}`).join(', ')]
+            .filter(Boolean)
+            .join(' — ')}
+        </Field>
+      )}
+      {related.length > 0 && (
+        <Field label={`RELATED FINDINGS (${related.length})`}>
+          <ul style={{ margin: 0, paddingLeft: 18 }}>
+            {related.map((link, index) => (
+              <li key={index}>
+                #{displayText(link?.finding_id)} {humanize(link?.relation)}
+                {link?.reason && <span style={{ color: 'var(--text-3)' }}> — {displayText(link.reason)}</span>}
+              </li>
+            ))}
+          </ul>
+        </Field>
+      )}
+    </>
+  );
+}
+
 function FindingDetails({ finding }) {
   const provenance = finding.provenance || {};
   const merged = finding.merged_findings || [];
+  const modelVerdict = modelVerdictDiffers(finding);
   return (
     <div>
       <Field label="SUMMARY">{displayText(finding.summary)}</Field>
+      <Field label="VALIDATION">
+        {[
+          finding.nature ? `Nature: ${humanize(finding.nature)}` : '',
+          finding.verdict_reason ? `Reason: ${humanize(finding.verdict_reason)}` : '',
+        ]
+          .filter(Boolean)
+          .join(' · ')}
+      </Field>
+      {modelVerdict && (
+        <Field label="ENGINE CORRECTION">
+          {`The validator answered ${verdictMeta(modelVerdict.verdict).label.toLowerCase()}${
+            modelVerdict.reason ? ` (${humanize(modelVerdict.reason).toLowerCase()})` : ''
+          }; the engine recorded ${verdictMeta(finding.verdict).label.toLowerCase()}${
+            finding.verdict_reason ? ` (${humanize(finding.verdict_reason).toLowerCase()})` : ''
+          }${finding.downgrade_reason ? `: ${displayText(finding.downgrade_reason)}` : '.'}`}
+        </Field>
+      )}
+      <Field label="QUESTION FOR A REVIEWER">{displayText(finding.intent_question)}</Field>
+      <Field label="NOT VALIDATED BECAUSE">{displayText(finding.not_validated_reason)}</Field>
       <Field label="VERDICT REASONING">{displayText(finding.verdict_reasoning)}</Field>
+      <SeverityDimensions severity={finding.severity} />
       <Field label="SEVERITY REASONING">{displayText(finding.severity_reasoning)}</Field>
       <Field label="RECOMMENDATION">{displayText(finding.recommendation)}</Field>
       <Field label="LOCATION">
@@ -589,6 +704,7 @@ function FindingDetails({ finding }) {
           .filter(Boolean)
           .join(' · ')}
       </Field>
+      <DedupeDetails dedupe={finding.dedupe} />
       {merged.length > 0 && (
         <Field label={`MERGED FINDINGS (${merged.length})`}>
           <ul style={{ margin: 0, paddingLeft: 18 }}>
@@ -608,6 +724,32 @@ function FindingDetails({ finding }) {
   );
 }
 
+/** Findings that are not confirmed, each with the reason, grouped like the Markdown report. */
+export function VerdictSections({ items }) {
+  const groups = verdictSections(items);
+  if (!groups.length) return null;
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 14 }}>
+      {groups.map((group) => (
+        <details key={group.key} style={{ fontSize: 13 }}>
+          <summary style={{ cursor: 'pointer', color: 'var(--text-2)' }}>
+            {group.title} ({group.items.length})
+          </summary>
+          {group.note && <div style={{ fontSize: 12.5, color: 'var(--text-3)', margin: '4px 0' }}>{group.note}</div>}
+          <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>
+            {group.items.map((item) => (
+              <li key={item.id}>
+                #{item.id} {displayText(item.title)}
+                {group.detail(item) && <span style={{ color: 'var(--text-3)' }}> — {group.detail(item)}</span>}
+              </li>
+            ))}
+          </ul>
+        </details>
+      ))}
+    </div>
+  );
+}
+
 export function FindingsTab({ findings, initialExpanded = [] }) {
   const items = findings?.items || [];
   const [verdict, setVerdict] = useState('');
@@ -619,6 +761,7 @@ export function FindingsTab({ findings, initialExpanded = [] }) {
   const verdictOptions = Object.keys(countBy(items, 'verdict')).map((key) => [key, verdictMeta(key).label]);
   return (
     <div>
+      <VerdictSections items={items} />
       <Filters>
         <Select label="Verdict" value={verdict} onChange={setVerdict} options={verdictOptions} />
         <Select
@@ -702,6 +845,8 @@ function RequirementDetails({ row }) {
       <Field label="RATIONALE">{displayText(row.rationale)}</Field>
       {row.reason && <Field label="REASON">{NOT_TESTED_LABELS[row.reason] || humanize(row.reason)}</Field>}
       <Field label="DECIDED BY">{displayText(row.decided_by)}</Field>
+      <Field label="VERIFICATION METHOD">{verificationMethodText(row)}</Field>
+      <Field label="CWE LINK POLICY">{displayText(row.link_policy)}</Field>
       {evidence.length > 0 && (
         <Field label={`EVIDENCE (${evidence.length})`}>
           <ul style={{ margin: 0, paddingLeft: 18 }}>
@@ -768,6 +913,7 @@ export function RequirementsTab({ requirements, initialExpanded = [] }) {
             ['runtime', 'Needs runtime'],
             ['human', 'Needs human'],
             ['conflict', 'Mapping conflict'],
+            ['review', 'Requires review'],
           ]}
         />
         <SearchBox label="Search requirements" value={query} onChange={setQuery} />
@@ -795,6 +941,7 @@ export function RequirementsTab({ requirements, initialExpanded = [] }) {
                   row.needs_runtime ? 'runtime' : '',
                   row.needs_human ? 'human' : '',
                   (row.mapping_conflicts || []).length ? 'conflict' : '',
+                  row.reason === 'requires_review' ? 'review' : '',
                 ].filter(Boolean);
                 return [
                   <tr key={row.requirement_id}>

@@ -23,6 +23,7 @@ export const NOT_TESTED_LABELS = {
   not_assessed: 'Not assessed',
   insufficient_evidence: 'Insufficient evidence',
   evidence_unverifiable: 'Evidence unverifiable',
+  requires_review: 'Requires review',
 };
 
 export const IMPACT_LEVELS = ['critical', 'high', 'medium', 'low', 'informational'];
@@ -104,7 +105,8 @@ export function filterRequirements(rows, { status = '', chapter = '', followUp =
       (!followUp ||
         (followUp === 'runtime' && row.needs_runtime) ||
         (followUp === 'human' && row.needs_human) ||
-        (followUp === 'conflict' && (row.mapping_conflicts || []).length > 0)) &&
+        (followUp === 'conflict' && (row.mapping_conflicts || []).length > 0) ||
+        (followUp === 'review' && row.reason === 'requires_review')) &&
       includesText([row.requirement_id, row.text, row.section_name, row.rationale], query)
   );
 }
@@ -166,6 +168,7 @@ export function conflictLabel(conflict) {
     conflict.finding_id !== undefined ? `finding #${conflict.finding_id}` : '',
     conflict.cwe,
     conflict.verdict ? `(${String(conflict.verdict).replace(/_/g, ' ')})` : '',
+    conflict.mapping ? `via ${conflict.mapping === 'cwe' ? 'CWE link' : `${conflict.mapping} mapping`}` : '',
   ]
     .filter(Boolean)
     .join(' ');
@@ -229,4 +232,129 @@ export function unitStatusMeta(status) {
 /** Whether the report must warn that coverage is incomplete or could not be established. */
 export function coverageNeedsWarning(completeness) {
   return completeness?.status !== 'complete';
+}
+
+// ---------------------------------------------------------------------------
+// Finding validation and severity details (fields added after the first
+// reports; every helper tolerates their absence)
+// ---------------------------------------------------------------------------
+
+function present(value) {
+  return value !== null && value !== undefined && value !== '';
+}
+
+/** The validator's own verdict when the engine recorded a different one, else null. */
+export function modelVerdictDiffers(finding) {
+  if (!finding || !present(finding.model_verdict)) return null;
+  const verdictChanged = finding.model_verdict !== finding.verdict;
+  const reasonChanged =
+    present(finding.model_verdict_reason) &&
+    present(finding.verdict_reason) &&
+    finding.model_verdict_reason !== finding.verdict_reason;
+  if (!verdictChanged && !reasonChanged) return null;
+  return { verdict: finding.model_verdict, reason: finding.model_verdict_reason || null };
+}
+
+/** One line for the technical severity: level, CVSS 4.0 score and vector, or why CVSS does not apply. */
+export function technicalSeverityText(technical) {
+  if (!technical || typeof technical !== 'object') return '';
+  const level = humanize(technical.level);
+  const cvss = technical.cvss && typeof technical.cvss === 'object' ? technical.cvss : null;
+  if (cvss && present(cvss.score)) {
+    const label = `CVSS ${cvss.version || '4.0'} ${cvss.score}${cvss.severity ? ` ${cvss.severity}` : ''}`;
+    return [level, `(${label})`].filter(Boolean).join(' ');
+  }
+  const na = technical.cvss_not_applicable;
+  const why = na && typeof na === 'object' ? [humanize(na.category), na.reason].filter(present).join(': ') : '';
+  return [level, why ? `(rubric; CVSS not applicable — ${why})` : technical.method ? `(${technical.method})` : '']
+    .filter(Boolean)
+    .join(' ');
+}
+
+/** One line for exploitability: attacker position, privileges, interaction, maturity and preconditions. */
+export function exploitabilityText(exploitability) {
+  if (!exploitability || typeof exploitability !== 'object') return '';
+  const parts = [
+    present(exploitability.attacker_position) ? `attacker: ${humanize(exploitability.attacker_position)}` : '',
+    present(exploitability.privileges_required) ? `privileges: ${humanize(exploitability.privileges_required)}` : '',
+    present(exploitability.user_interaction) ? `interaction: ${humanize(exploitability.user_interaction)}` : '',
+    present(exploitability.maturity) ? `maturity: ${humanize(exploitability.maturity)}` : '',
+  ].filter(Boolean);
+  const preconditions = Array.isArray(exploitability.preconditions) ? exploitability.preconditions : [];
+  if (preconditions.length) parts.push(`preconditions: ${preconditions.map(displayText).join('; ')}`);
+  return parts.join(' · ');
+}
+
+/** "Level — basis" for confidence and business risk. */
+export function levelWithBasis(dimension) {
+  if (!dimension || typeof dimension !== 'object') return '';
+  return [humanize(dimension.level), displayText(dimension.basis)].filter(Boolean).join(' — ');
+}
+
+/**
+ * Findings that are not confirmed, grouped like the Markdown report: rejected,
+ * unreachable, questions for a reviewer, inconclusive or runtime-dependent and
+ * not validated. Empty groups are dropped.
+ */
+export function verdictSections(items) {
+  const list = items || [];
+  const groups = [
+    {
+      key: 'rejected',
+      title: 'Rejected as false positives',
+      note: 'Rejected with verified evidence; check the reason before dismissing them.',
+      items: list.filter((item) => item.verdict === 'false_positive'),
+      detail: (item) =>
+        [item.verdict_reason && humanize(item.verdict_reason), item.nature && `nature: ${humanize(item.nature)}`]
+          .filter(Boolean)
+          .join(' · '),
+    },
+    {
+      key: 'unreachable',
+      title: 'Unreachable',
+      note: 'The affected code or functionality was found not to be reached by untrusted input.',
+      items: list.filter(
+        (item) =>
+          item.reachable === 'no' ||
+          item.nature === 'unreachable_functionality' ||
+          item.verdict_reason === 'not_reachable'
+      ),
+      detail: (item) =>
+        [verdictMeta(item.verdict).label, item.verdict_reason && humanize(item.verdict_reason)]
+          .filter(Boolean)
+          .join(' · '),
+    },
+    {
+      key: 'questions',
+      title: 'Questions for a reviewer',
+      note: '',
+      items: list.filter((item) => item.verdict === 'needs_human'),
+      detail: (item) => displayText(item.intent_question) || (item.verdict_reason ? humanize(item.verdict_reason) : ''),
+    },
+    {
+      key: 'undecided',
+      title: 'Inconclusive or runtime-dependent',
+      note: '',
+      items: list.filter((item) => item.verdict === 'inconclusive' || item.verdict === 'needs_runtime'),
+      detail: (item) =>
+        [item.verdict_reason && humanize(item.verdict_reason), displayText(item.downgrade_reason)]
+          .filter(Boolean)
+          .join(' · '),
+    },
+    {
+      key: 'not_validated',
+      title: 'Not validated',
+      note: '',
+      items: list.filter((item) => item.verdict === 'not_validated'),
+      detail: (item) => displayText(item.not_validated_reason),
+    },
+  ];
+  return groups.filter((group) => group.items.length > 0);
+}
+
+/** Verification method of a requirement and who supplied it (model or engine). */
+export function verificationMethodText(row) {
+  if (!row || !present(row.verification_method)) return '';
+  const source = row.method_source ? ` (from the ${row.method_source})` : '';
+  return `${humanize(row.verification_method)}${source}`;
 }

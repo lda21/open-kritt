@@ -8,6 +8,7 @@ import {
   coverageNeedsWarning,
   displayText,
   evidencePath,
+  exploitabilityText,
   filterFindings,
   filterRequirements,
   formatDuration,
@@ -15,11 +16,16 @@ import {
   isAssessmentActive,
   isReportNotReady,
   jobProgress,
+  levelWithBasis,
+  modelVerdictDiffers,
   requirementStatusMeta,
   stageLabel,
   surfaceCategoryRows,
+  technicalSeverityText,
   unitStatusMeta,
   verdictMeta,
+  verdictSections,
+  verificationMethodText,
 } from './assessments.js';
 
 const findings = [
@@ -147,5 +153,57 @@ describe('analysis completeness helpers', () => {
     expect(unitStatusMeta('refused').label).toBe('Refused by provider');
     expect(unitStatusMeta('not_started').label).toBe('Not started');
     expect(unitStatusMeta('odd_state').label).toBe('Odd state');
+  });
+});
+
+describe('finding validation and severity helpers', () => {
+  it('tolerate missing fields', () => {
+    expect(modelVerdictDiffers({ verdict: 'confirmed' })).toBe(null);
+    expect(modelVerdictDiffers(null)).toBe(null);
+    expect(technicalSeverityText(undefined)).toBe('');
+    expect(exploitabilityText(null)).toBe('');
+    expect(levelWithBasis(undefined)).toBe('');
+    expect(verificationMethodText({})).toBe('');
+    expect(verdictSections(undefined)).toEqual([]);
+  });
+
+  it('report a model verdict or reason the engine changed', () => {
+    expect(modelVerdictDiffers({ verdict: 'confirmed', model_verdict: 'confirmed' })).toBe(null);
+    expect(
+      modelVerdictDiffers({ verdict: 'inconclusive', model_verdict: 'false_positive', model_verdict_reason: 'x' })
+    ).toEqual({ verdict: 'false_positive', reason: 'x' });
+    expect(
+      modelVerdictDiffers({
+        verdict: 'confirmed',
+        model_verdict: 'confirmed',
+        verdict_reason: 'evidence_verified',
+        model_verdict_reason: 'other',
+      })
+    ).toEqual({ verdict: 'confirmed', reason: 'other' });
+  });
+
+  it('word the technical severity from CVSS or the rubric', () => {
+    expect(
+      technicalSeverityText({ level: 'critical', cvss: { version: '4.0', score: 9.3, severity: 'Critical' } })
+    ).toBe('Critical (CVSS 4.0 9.3 Critical)');
+    expect(
+      technicalSeverityText({
+        level: 'medium',
+        method: 'rubric',
+        cvss_not_applicable: { category: 'missing_control', reason: 'no attack evidenced' },
+      })
+    ).toBe('Medium (rubric; CVSS not applicable — Missing control: no attack evidenced)');
+    expect(technicalSeverityText({ level: 'low', method: 'rubric' })).toBe('Low (rubric)');
+  });
+
+  it('filter requirements that require review', () => {
+    const rows = [
+      { requirement_id: 'a', status: 'not_tested', reason: 'requires_review' },
+      { requirement_id: 'b', status: 'not_tested', reason: 'needs_runtime' },
+    ];
+    expect(filterRequirements(rows, { followUp: 'review' }).map((row) => row.requirement_id)).toEqual(['a']);
+    expect(verificationMethodText({ verification_method: 'runtime', method_source: 'model' })).toBe(
+      'Runtime (from the model)'
+    );
   });
 });
