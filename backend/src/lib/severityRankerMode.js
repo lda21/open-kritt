@@ -36,3 +36,35 @@ export function parseSeverityRankerMode(value, field, push) {
 export function storedSeverityRankerMode(value) {
   return SEVERITY_RANKER_MODES.includes(value) ? value : DEFAULT_SEVERITY_RANKER_MODE;
 }
+
+// Severity ranker scoring selects how security assessments decide technical severity.
+//
+//   definitions     the ranker text is the level definitions (default; every ranker
+//                   created before scoring existed keeps this, so its results stay
+//                   reproducible)
+//   cvss4_evidence  the model supplies CVSS 4.0 base metrics with evidence and the
+//                   engine computes the score and band, or an explicit rubric level
+//                   where CVSS does not apply
+//
+// Scans ignore scoring: their post-processing reads only the ranker mode and text.
+export const DEFINITIONS_SEVERITY_RANKER_SCORING = 'definitions';
+export const CVSS4_EVIDENCE_SEVERITY_RANKER_SCORING = 'cvss4_evidence';
+export const DEFAULT_SEVERITY_RANKER_SCORING = DEFINITIONS_SEVERITY_RANKER_SCORING;
+export const SEVERITY_RANKER_SCORINGS = Object.freeze([
+  DEFINITIONS_SEVERITY_RANKER_SCORING,
+  CVSS4_EVIDENCE_SEVERITY_RANKER_SCORING,
+]);
+
+export function parseSeverityRankerScoring(value, field, push) {
+  if (isOmitted(value)) return undefined;
+  const normalized = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (!SEVERITY_RANKER_SCORINGS.includes(normalized)) {
+    push(field, `Severity ranker scoring must be one of: ${SEVERITY_RANKER_SCORINGS.join(', ')}.`);
+    return undefined;
+  }
+  return normalized;
+}
+
+export function storedSeverityRankerScoring(value) {
+  return SEVERITY_RANKER_SCORINGS.includes(value) ? value : DEFAULT_SEVERITY_RANKER_SCORING;
+}

@@ -113,7 +113,9 @@ class InMemoryAssessmentStore:
     def load_severity_ranker(self, conn, ranker_id):
         if ranker_id is not None:
             return next((dict(row) for row in self.rankers if row["id"] == ranker_id), None)
-        return next((dict(row) for row in self.rankers if "neutral" in row["name"].lower()), None)
+        neutral = [row for row in self.rankers if "neutral" in row["name"].lower()]
+        neutral.sort(key=lambda row: (row.get("scoring") != "cvss4_evidence", row["id"]))
+        return dict(neutral[0]) if neutral else None
 
     # member scans
     def load_member_scans(self, conn, scan_ids):

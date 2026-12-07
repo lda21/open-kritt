@@ -12,6 +12,7 @@ import { validateSeverityRanker } from '../src/lib/validation.js';
 
 // md5 of the bundled ranker content that 021_refresh_default_triage_artifacts.sql
 // fingerprints; the seeded bug bounty ranker must stay byte-identical.
+const V2_NAME = 'Neutral application security severity v2 (evidence-based CVSS 4.0)';
 const BLOCKCHAIN_RANKER_CONTENT_MD5 = 'd0f0c59de551b8e4ebc53b0dd4b85c7a';
 
 function fakeRankerClient(rows = []) {
@@ -48,7 +49,7 @@ test('ships the conservative bug bounty ranker unchanged and first', () => {
 });
 
 test('ships a neutral application security ranker with generic level definitions', () => {
-  assert.equal(DEFAULT_SEVERITY_RANKERS.length, 2);
+  assert.equal(DEFAULT_SEVERITY_RANKERS.length, 3);
   const neutral = DEFAULT_SEVERITY_RANKERS[1];
   const ranker = validateSeverityRanker(neutral);
   assert.equal(ranker.name, 'Neutral application security severity');
@@ -78,14 +79,16 @@ test('default severity ranker installation is idempotent and persists the mode',
   assert.deepEqual(await ensureDefaultSeverityRankers(client), [
     'Blockchain security triage',
     'Neutral application security severity',
+    V2_NAME,
   ]);
   assert.deepEqual(await ensureDefaultSeverityRankers(client), []);
-  assert.equal(rows.length, 2);
+  assert.equal(rows.length, 3);
   assert.deepEqual(
-    rows.map((row) => [row.name, row.mode]),
+    rows.map((row) => [row.name, row.mode, row.scoring ?? 'definitions']),
     [
-      ['Blockchain security triage', 'bug_bounty'],
-      ['Neutral application security severity', 'neutral'],
+      ['Blockchain security triage', 'bug_bounty', 'definitions'],
+      ['Neutral application security severity', 'neutral', 'definitions'],
+      [V2_NAME, 'neutral', 'cvss4_evidence'],
     ]
   );
 });
@@ -100,9 +103,38 @@ test('existing deployments receive the neutral ranker without touching their ran
   };
   const { rows, client } = fakeRankerClient([customized]);
 
-  assert.deepEqual(await ensureDefaultSeverityRankers(client), ['Neutral application security severity']);
-  assert.equal(rows.length, 2);
+  assert.deepEqual(await ensureDefaultSeverityRankers(client), ['Neutral application security severity', V2_NAME]);
+  assert.equal(rows.length, 3);
   assert.equal(rows[0], customized);
   assert.equal(rows[0].content, 'Operator rules');
   assert.equal(rows[1].mode, 'neutral');
+});
+
+test('a deployment with the version 1 neutral ranker receives version 2 and keeps version 1 untouched', async () => {
+  const v1 = { ...DEFAULT_SEVERITY_RANKERS[1], id: 2n, content: 'Operator edited v1' };
+  const { rows, client } = fakeRankerClient([{ ...DEFAULT_SEVERITY_RANKERS[0], id: 1n }, v1]);
+  assert.deepEqual(await ensureDefaultSeverityRankers(client), [V2_NAME]);
+  assert.equal(rows[1], v1);
+  assert.equal(rows[1].content, 'Operator edited v1');
+  assert.equal(rows[2].scoring, 'cvss4_evidence');
+});
+
+test('ships the evidence-based CVSS 4.0 ranker as a separate version', () => {
+  const v2 = DEFAULT_SEVERITY_RANKERS[2];
+  const ranker = validateSeverityRanker(v2);
+  assert.equal(ranker.name, V2_NAME);
+  assert.equal(ranker.mode, 'neutral');
+  assert.equal(ranker.scoring, 'cvss4_evidence');
+  assert.equal(isDefaultSeverityRankerName(V2_NAME), true);
+  assert.match(ranker.content, /CVSS 4\.0 base metrics/);
+  assert.match(ranker.content, /never exceeds the attack it enables/);
+  assert.match(ranker.content, /unknown when none is given/);
+  assert.doesNotMatch(ranker.content, /bounty|reward|payout|payable/i);
+  const serialized = serializeSeverityRanker({ id: 3n, ...ranker }, { isDefault: true });
+  assert.equal(serialized.scoring, 'cvss4_evidence');
+  assert.equal(serializeSeverityRanker({ id: 4n, name: 'x', content: 'y' }).scoring, 'definitions');
+  assert.throws(
+    () => validateSeverityRanker({ name: 'x', content: 'y', scoring: 'cvss3' }),
+    (error) => error.errors.some((item) => item.field === 'scoring')
+  );
 });

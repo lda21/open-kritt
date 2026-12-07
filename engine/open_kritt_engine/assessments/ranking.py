@@ -8,6 +8,11 @@ merged order is renumbered ``1..N`` for anchors and targets alike, so ranks in
 an assessment are always unique and consecutive.
 
 Findings whose validation verdict is ``false_positive`` are not ranked.
+
+This module implements rankers with scoring ``definitions`` (the ranker text is
+the level definitions). Rankers with scoring ``cvss4_evidence`` use
+:mod:`.severity`, which computes technical severity from CVSS 4.0 base metrics
+or an explicit rubric and reuses :func:`merge_ranked_order`.
 """
 
 from __future__ import annotations

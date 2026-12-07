@@ -33,6 +33,8 @@ export const MAX_MEMBER_SCANS = 50;
 export const DEFAULT_ASSESSMENT_JOB_LIMIT = 300;
 export const MAX_ASSESSMENT_JOB_LIMIT = 5000;
 export const MAX_DEPLOYMENT_CONTEXT_CHARS = 20_000;
+// Optional attacker model given to validation and ranking (the engine documents a default).
+export const MAX_ATTACKER_MODEL_CHARS = 4_000;
 export const MAX_ASSESSMENT_NAME_CHARS = 200;
 
 // User-requested status changes. The engine moves pending -> running -> completed|failed.
@@ -260,6 +262,21 @@ export function validateAssessmentCreate(rawBody) {
     }
   }
 
+  const attackerInput = pick(body, 'attackerModel', 'attacker_model');
+  let attackerModel = '';
+  if (attackerInput.present && attackerInput.value !== null) {
+    if (typeof attackerInput.value !== 'string') {
+      errors.push({ field: 'attackerModel', message: 'Attacker model must be a string.' });
+    } else if (attackerInput.value.length > MAX_ATTACKER_MODEL_CHARS) {
+      errors.push({
+        field: 'attackerModel',
+        message: `Attacker model must be ${MAX_ATTACKER_MODEL_CHARS} characters or fewer.`,
+      });
+    } else {
+      attackerModel = attackerInput.value.replaceAll('\u0000', '').trim();
+    }
+  }
+
   const autoStartInput = pick(body, 'autoStart', 'auto_start');
   let autoStart = true;
   if (autoStartInput.present && autoStartInput.value !== null) {
@@ -303,6 +320,7 @@ export function validateAssessmentCreate(rawBody) {
       severity_ranker_id: severityRankerId === null ? null : severityRankerId.toString(),
       deployment_context: deploymentContext,
       ...(codexAccessProgram ? { [CODEX_ACCESS_PROGRAM_KEY]: codexAccessProgram } : {}),
+      attacker_model: attackerModel,
     },
   };
 }
@@ -765,6 +783,7 @@ export function configurationView(configuration) {
     severityRankerId: value.severity_ranker_id == null ? null : String(value.severity_ranker_id),
     deploymentContext: typeof value.deployment_context === 'string' ? value.deployment_context : '',
     codexAccessProgram: storedCodexAccessProgram(value),
+    attackerModel: typeof value.attacker_model === 'string' ? value.attacker_model : '',
   };
 }
 

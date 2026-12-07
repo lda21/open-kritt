@@ -207,6 +207,21 @@ def operator_context_text(deployment_context: str | None) -> str:
     )
 
 
+DEFAULT_ATTACKER_MODEL = (
+    "No attacker model was configured. Assume an unauthenticated remote attacker who can reach every network "
+    "interface the application exposes, and authenticated users holding the lowest privileges the application "
+    "grants to self-service or ordinary accounts. Operators and administrators who deploy and configure the "
+    "application, and the build and runtime environment, are trusted unless the deployment context says otherwise."
+)
+
+
+def attacker_model_text(attacker_model: str | None) -> str:
+    """The configured attacker model, or the documented default."""
+
+    text = bounded_text(attacker_model, 4000) if attacker_model else ""
+    return text or DEFAULT_ATTACKER_MODEL
+
+
 SECURITY_IMPACT_TEST = (
     "Security impact test: a defect is a security weakness only if untrusted input or an untrusted actor can "
     "use it to affect confidentiality, integrity, availability or accountability, or if it removes or weakens a "
