@@ -151,6 +151,13 @@ export const api = {
   scanVulnerabilities: (id) => request(`/scans/${id}/vulnerabilities`),
   exportScanFindings: (id) => download(`/scans/${id}/export`, `scan-${id}-findings.zip`),
   createScan: (body) => request('/scans', { method: 'POST', body }),
+  // security assessments (read-only)
+  assessments: ({ page = 1, pageSize = 12 } = {}) =>
+    request(`/assessments?${new URLSearchParams({ page: String(page), pageSize: String(pageSize) })}`),
+  assessment: (id) => request(`/assessments/${encodeURIComponent(id)}`),
+  assessmentReport: (id) => request(`/assessments/${encodeURIComponent(id)}/report`),
+  downloadAssessmentReportMarkdown: (id) =>
+    download(`/assessments/${encodeURIComponent(id)}/report?format=markdown`, `assessment-${id}-report.md`),
   updateScan: (id, body) => request(`/scans/${id}`, { method: 'PATCH', body }),
   // model providers currently configured for the engine
   modelProviders: () => request('/model-providers'),

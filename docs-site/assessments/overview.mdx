@@ -14,13 +14,39 @@ revision, plus any deterministic tool output you import, and turns them into one
 - an **assurance statement** that never claims more than the evidence supports.
 
 An assessment only reads its member scans; it never changes them. Everything it produces is
-stored in its own tables. There is no UI for assessments yet: use the
-[API](/assessments/api-reference).
+stored in its own tables. Assessments are created and controlled through the
+[API](/assessments/api-reference); the web UI shows them read-only (see
+[Viewing assessments in the UI](#viewing-assessments-in-the-ui)).
 
 <Note>
   An assessment is static analysis of one revision. It does not test the running system,
   its deployment or operational processes. See [limitations](/assessments/limitations).
 </Note>
+
+## Viewing assessments in the UI
+
+The **Assessments** page (under *Operate*, after *Scans*) lists every assessment with its
+target, status, stage, number of member scans, model, ASVS level and dates. It is read-only:
+creating, stopping and resuming an assessment is done through the API.
+
+Open an assessment to see:
+
+- **Summary**: the assurance statement (shown in red while assurance is not established, with
+  the outcome, the reasons and the limitations), requirement status counts, findings by
+  verdict, a per-chapter table, the member scans and imported tool runs, and the model
+  configuration.
+- **Findings**: the ranked findings with filters for verdict, impact level and text. Expand a
+  row for the summary, verdict and severity reasoning, recommendation, location, CWE, which
+  workflows, tools and scans reported it, and the findings merged into it.
+- **Requirements**: every ASVS requirement with filters for status, chapter, follow-up (needs
+  runtime, needs human, mapping conflict) and text. Expand a row for the requirement text,
+  rationale, evidence and linked findings.
+- **Coverage & run**: surface coverage per category with the uncovered files, and job
+  statistics per stage.
+
+While an assessment has no report yet (pending, running, stopped or failed), the page shows its
+status, current stage, job progress and any error, and refreshes automatically. Once the report
+exists, **Download Markdown** saves the same report as `GET /api/assessments/:id/report?format=markdown`.
 
 ## Member scans
 
