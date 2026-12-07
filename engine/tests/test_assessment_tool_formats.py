@@ -396,3 +396,86 @@ def test_non_dict_entries_inside_results_do_not_break_the_parse():
     checkov = fixture("checkov.json")
     checkov[0]["results"]["failed_checks"].insert(0, "junk")
     assert len(parse("checkov", checkov).findings) == 3
+
+
+# ---------------------------------------------------------------------------
+# Trimmed real tool output (fixtures/assessments/tools/real)
+#
+# Produced by the pinned tools (gitleaks 8.30.1, osv-scanner 2.7.1, trivy 0.77.0, semgrep 1.188.0,
+# checkov 3.4.14) run by run-deterministic-tools.sh against a small synthetic monorepo; host paths
+# were rewritten to /work/monorepo. The fake credential in the scanned file was redacted by
+# gitleaks (--redact) and is not present in any file.
+# ---------------------------------------------------------------------------
+
+REAL = FIXTURES / "real"
+FAKE_TOKEN_PREFIX = "ghp_"
+LABEL = "monorepo"  # what the runner records as the target
+
+
+def real(name):
+    return json.loads((REAL / name).read_text())
+
+
+def parse_real(input_format, name, category):
+    return parse(input_format, real(name), category=category, target=LABEL)
+
+
+def test_real_gitleaks_report_is_location_only_and_path_is_relative():
+    result = parse_real("gitleaks", "gitleaks.json", "secrets")
+    (finding,) = result.findings
+    assert finding["file_path"] == "src/Api/appsettings.json" and finding["line"] == 3
+    assert finding["cwe"] == "CWE-798" and finding["original"]["rule_id"] == "github-pat"
+    # gitleaks derives its fingerprint from the scanned path: only the relative form is kept
+    assert finding["original"]["fingerprint"] == "src/Api/appsettings.json:github-pat:3"
+    assert "/work" not in everything(result) and FAKE_TOKEN_PREFIX not in everything(result)
+
+
+def test_real_osv_scanner_keeps_ids_versions_fix_and_manifest_per_project():
+    result = parse_real("osv-scanner", "osv-scanner.json", "sca")
+    assert result.summary["targets"] == ["src/Api/Api.csproj", "src/Api/packages.lock.json", "web/package-lock.json"]
+    newtonsoft = [f for f in result.findings if f["original"]["component"] == "Newtonsoft.Json"]
+    assert {f["file_path"] for f in newtonsoft} == {"src/Api/Api.csproj", "src/Api/packages.lock.json"}
+    first = newtonsoft[0]["original"]
+    assert first["advisory_id"] == "GHSA-5crp-9r3c-p9vr" and first["version"] == "12.0.1"
+    assert first["fixed_version"] == "13.0.1" and "CVE-2024-21907" in first["aliases"]
+    assert first["ecosystem"] == "NuGet"
+    lodash = [f for f in result.findings if f["original"]["component"] == "lodash"]
+    assert lodash and all(f["file_path"] == "web/package-lock.json" for f in lodash)
+    assert "/work" not in everything(result)
+
+
+def test_real_trivy_fs_and_config_reports():
+    fs = parse_real("trivy", "trivy-fs.json", "sca")
+    assert fs.summary["tool_version"] == "0.77.0"  # Trivy prints its version in the report
+    assert fs.summary["artifact_name"] == "monorepo"  # not the host path
+    assert {f["file_path"] for f in fs.findings} == {"src/Api/packages.lock.json", "web/package-lock.json"}
+    assert all(f["original"]["fixed_version"] for f in fs.findings)
+    config = parse_real("trivy", "trivy-config.json", "iac")
+    assert {f["file_path"] for f in config.findings} <= {"infra/main.tf", "src/Api/Dockerfile"}
+    assert config.findings and all(f["finding_class"] == "insecure_configuration" for f in config.findings)
+    assert "/work" not in everything(fs) + everything(config)
+
+
+def test_real_semgrep_rule_ids_are_stable_and_cwe_comes_from_metadata():
+    result = parse_real("semgrep", "semgrep.json", "sast")
+    rules = by_rule(result)
+    assert set(rules) == {
+        "dockerfile.audit.dockerfile-source-not-pinned",
+        "dockerfile.security.missing-user-entrypoint",
+        "csharp.lang.security.sqli.csharp-sqli",
+        "typescript.react.security.audit.react-dangerouslysetinnerhtml",
+    }
+    assert rules["csharp.lang.security.sqli.csharp-sqli"]["cwe"] == "CWE-89"
+    assert rules["csharp.lang.security.sqli.csharp-sqli"]["file_path"] == "src/Api/Program.cs"
+    assert rules["typescript.react.security.audit.react-dangerouslysetinnerhtml"]["cwe"] == "CWE-79"
+    assert result.summary["tool_version"] == "1.188.0"
+    assert "/work" not in everything(result)
+
+
+def test_real_checkov_report_with_two_frameworks():
+    result = parse_real("checkov", "checkov.json", "iac")
+    assert result.summary["frameworks"] == ["dockerfile", "terraform"]
+    assert result.summary["tool_version"] == "3.4.14"
+    assert {f["file_path"] for f in result.findings} <= {"infra/main.tf", "src/Api/Dockerfile"}
+    assert all(f["original"]["rule_id"].startswith("CKV") for f in result.findings)
+    assert "/work" not in everything(result)

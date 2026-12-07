@@ -64,6 +64,9 @@ fi
 TARGET=$(cd -- "$1" && pwd -P)
 mkdir -p -- "$2"
 OUTDIR=$(cd -- "$2" && pwd -P)
+# The manifest names a tree by its directory name only, never by a host path.
+TARGET_LABEL=${TARGET##*/}
+[ -n "$TARGET_LABEL" ] || TARGET_LABEL=root
 case "$OUTDIR/" in
   "$TARGET/"*) die "configuration_error: the output directory must be outside the scanned tree." ;;
 esac
@@ -295,6 +298,9 @@ prepare() {
     "") TOOL_VERSION=$(version_of "$TOOL_PATH" --version) ;;
     *) TOOL_VERSION=$(version_of "$TOOL_PATH" "$version_command") ;;
   esac
+  # "osv-scanner version: 2.7.1" / "Version: 0.77.0" -> the version number itself.
+  state=$(printf '%s' "$TOOL_VERSION" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9.+-]*' | head -n 1 || true)
+  [ -z "$state" ] || TOOL_VERSION=$state
   ENTRY_PIN=''
   if [ -n "$pin" ]; then
     case "$TOOL_VERSION" in
@@ -369,7 +375,7 @@ if tool_enabled gitleaks; then
     [ -f "$TARGET/.gitleaks.toml" ] && NOTES+=('the checkout has its own .gitleaks.toml, which gitleaks applies')
     VERIFY=gitleaks
     VERIFY_FAILURE='the report was deleted: it contained an unredacted secret or was not a JSON array'
-    ENTRY_TARGET=$TARGET
+    ENTRY_TARGET=$TARGET_LABEL
     run_tool gitleaks "$TOOL_VERSION" gitleaks secrets gitleaks.json "0" file \
       "$TOOL_PATH" detect --no-git --source "$TARGET" --redact --no-banner --exit-code 0 \
       --report-format json --report-path "$OUTDIR/gitleaks.json"
@@ -382,7 +388,7 @@ NOTES=()
 if tool_enabled osv-scanner; then
   if ! has_dependency_manifest; then
     skip osv-scanner osv-scanner sca 'no supported lockfile or dependency manifest in the tree'
-  elif [ "$OFFLINE" -eq 1 ] && [ ! -d "$DATA_DIR/osv/osv-scanner" ]; then
+  elif [ "$OFFLINE" -eq 1 ] && [ -z "$(find "$DATA_DIR/osv" -name all.zip 2>/dev/null | first_of || true)" ]; then
     skip osv-scanner osv-scanner sca "offline vulnerability database not found in $DATA_DIR/osv; run fetch-data.sh"
   elif prepare osv-scanner osv-scanner sca; then
     offline_args=()
@@ -392,11 +398,14 @@ if tool_enabled osv-scanner; then
     else
       NOTES+=('online mode: package names and versions are sent to api.osv.dev')
     fi
-    ENTRY_TARGET=$TARGET
+    ENTRY_TARGET=$TARGET_LABEL
     if "$TOOL_PATH" scan source --help >/dev/null 2>&1; then
+      # osv-scanner 2.x renamed --output to --output-file.
+      osv_output=--output
+      "$TOOL_PATH" scan source --help 2>&1 | grep -q -- '--output-file' && osv_output=--output-file
       run_tool osv-scanner "$TOOL_VERSION" osv-scanner sca osv-scanner.json "0 1" file \
         "$TOOL_PATH" scan source "${offline_args[@]+"${offline_args[@]}"}" --format json \
-        --output "$OUTDIR/osv-scanner.json" --recursive "$TARGET"
+        "$osv_output" "$OUTDIR/osv-scanner.json" --recursive "$TARGET"
     else
       run_tool osv-scanner "$TOOL_VERSION" osv-scanner sca osv-scanner.json "0 1" file \
         "$TOOL_PATH" "${offline_args[@]+"${offline_args[@]}"}" --format json \
@@ -406,9 +415,16 @@ if tool_enabled osv-scanner; then
 fi
 
 # --- trivy (vulnerabilities, container images and IaC; secrets are left to gitleaks) ---
+# Flags every trivy call gets: no telemetry, no version check, the local cache; offline adds no updates.
+# `trivy config` has no vulnerability database, so it only skips the checks update.
 trivy_offline_args() {
-  TRIVY_ARGS=(--cache-dir "$DATA_DIR/trivy")
-  if [ "$OFFLINE" -eq 1 ]; then TRIVY_ARGS+=(--skip-db-update --skip-java-db-update --skip-check-update --offline-scan); fi
+  TRIVY_COMMON=(--disable-telemetry --skip-version-check --cache-dir "$DATA_DIR/trivy")
+  TRIVY_ARGS=("${TRIVY_COMMON[@]}")
+  TRIVY_CONFIG_ARGS=("${TRIVY_COMMON[@]}")
+  if [ "$OFFLINE" -eq 1 ]; then
+    TRIVY_ARGS+=(--skip-db-update --skip-java-db-update --skip-check-update --offline-scan)
+    TRIVY_CONFIG_ARGS+=(--skip-check-update)
+  fi
 }
 
 if tool_enabled trivy; then
@@ -425,15 +441,15 @@ if tool_enabled trivy; then
     elif [ -n "$trivy_db_missing" ]; then
       skip trivy-fs trivy sca "$trivy_db_missing"
     else
-      ENTRY_TARGET=$TARGET ENTRY_PIN=$trivy_pin
+      ENTRY_TARGET=$TARGET_LABEL ENTRY_PIN=$trivy_pin
       run_tool trivy-fs "$trivy_version" trivy sca trivy-fs.json "0" file \
         "$trivy_path" fs --quiet --scanners vuln --format json "${TRIVY_ARGS[@]}" \
         --output "$OUTDIR/trivy-fs.json" "$TARGET"
     fi
     if has_iac; then
-      ENTRY_TARGET=$TARGET ENTRY_PIN=$trivy_pin
+      ENTRY_TARGET=$TARGET_LABEL ENTRY_PIN=$trivy_pin
       run_tool trivy-config "$trivy_version" trivy iac trivy-config.json "0" file \
-        "$trivy_path" config --quiet --format json "${TRIVY_ARGS[@]}" \
+        "$trivy_path" config --quiet --format json "${TRIVY_CONFIG_ARGS[@]}" \
         --output "$OUTDIR/trivy-config.json" "$TARGET"
     else
       skip trivy-config trivy iac 'no infrastructure-as-code files (Dockerfile, Terraform, Kubernetes, CloudFormation, Helm, Compose) in the tree'
@@ -476,7 +492,7 @@ if tool_enabled semgrep; then
     done
   else
     for lang in csharp javascript typescript dockerfile; do
-      [ -d "$DATA_DIR/semgrep-rules/$lang" ] && semgrep_configs+=(--config "$DATA_DIR/semgrep-rules/$lang")
+      [ -d "$DATA_DIR/semgrep-rules/$lang" ] && semgrep_configs+=(--config "$lang")
     done
     [ "${#semgrep_configs[@]}" -gt 0 ] || semgrep_problem="no rules found in $DATA_DIR/semgrep-rules; run fetch-data.sh or set OPENKRITT_SEMGREP_CONFIG"
   fi
@@ -501,8 +517,13 @@ if tool_enabled semgrep; then
       VERIFY=semgrep
     fi
     VERIFY_FAILURE='the semgrep output was deleted: it is not a semgrep report'
-    ENTRY_TARGET=$TARGET
+    ENTRY_TARGET=$TARGET_LABEL
+    # semgrep prefixes rule ids with the config path relative to its working directory, so with the
+    # fetched rules it runs from the rules checkout and the ids stay stable (csharp.lang....).
+    semgrep_cwd=$WORK
+    [ -z "${OPENKRITT_SEMGREP_CONFIG:-}" ] && semgrep_cwd="$DATA_DIR/semgrep-rules"
     run_tool semgrep "$TOOL_VERSION" "$semgrep_import_format" sast "$semgrep_file" "0" file \
+      "$BASH" -c 'cd -- "$1" && shift && exec "$@"' _ "$semgrep_cwd" \
       "$TOOL_PATH" scan "${semgrep_configs[@]}" "$semgrep_flag" --metrics=off --disable-version-check --quiet \
       --output "$OUTDIR/$semgrep_file" "$TARGET"
     VERIFY=''
@@ -517,7 +538,7 @@ if tool_enabled checkov; then
   elif prepare checkov checkov iac; then
     VERIFY=checkov
     VERIFY_FAILURE='the checkov output was deleted: it is not checkov JSON or it contains the secrets framework'
-    ENTRY_TARGET=$TARGET
+    ENTRY_TARGET=$TARGET_LABEL
     # Exit code 1 means failed checks; --soft-fail is not used so crashes still show as other codes.
     run_tool checkov "$TOOL_VERSION" checkov iac checkov.json "0 1" stdout \
       "$TOOL_PATH" -d "$TARGET" -o json --quiet --skip-download --skip-framework secrets sca_package sca_image
@@ -581,7 +602,7 @@ if tool_enabled dotnet; then
     skip dotnet dotnet-vulnerable sca 'dotnet restore and the vulnerability audit need NuGet; set OPENKRITT_ALLOW_NETWORK=1'
   elif prepare dotnet dotnet-vulnerable sca; then
     dotnet_path=$TOOL_PATH dotnet_version=$TOOL_VERSION
-    copy="$WORK/dotnet-src"
+    copy="$WORK/dotnet/$TARGET_LABEL"
     mkdir -p -- "$copy"
     tar -C "$TARGET" --exclude=.git --exclude=node_modules --exclude=bin --exclude=obj -cf - . | tar -C "$copy" -xf -
     NOTES+=('ran on a copy of the tree; the repository was not restored or built in place')
@@ -595,7 +616,7 @@ if tool_enabled dotnet; then
         VERIFY=dotnet
         VERIFY_FAILURE='the dotnet output was deleted: it is not a dotnet list package JSON report'
         if "$dotnet_path" restore "$project_path" --nologo --verbosity quiet >&2; then
-          ENTRY_TARGET=$copy
+          ENTRY_TARGET=$TARGET_LABEL
           ENTRY_PIN=''
           run_tool dotnet "$dotnet_version" dotnet-vulnerable sca "dotnet-vulnerable-$slug.json" "0" stdout \
             "$dotnet_path" list "$project_path" package --vulnerable --include-transitive --format json
@@ -607,7 +628,7 @@ if tool_enabled dotnet; then
       if [ "${OPENKRITT_DOTNET_BUILD:-0}" = 1 ]; then
         VERIFY=sarif
         VERIFY_FAILURE='the Roslyn error log was deleted: it is not SARIF'
-        ENTRY_TARGET=$copy
+        ENTRY_TARGET=$TARGET_LABEL
         ENTRY_PIN=''
         # A failed build still writes the log; the SARIF 2.1.0 format is requested explicitly.
         run_tool dotnet-build "$dotnet_version" sarif sast "roslyn-$slug.sarif" "0 1" file \

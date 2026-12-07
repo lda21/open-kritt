@@ -24,6 +24,7 @@
 # Environment:
 #   OPENKRITT_ALLOW_UNLOCKED_PIP=1   install semgrep/checkov without a hash lock
 #   OPENKRITT_PYTHON                 python3 used for the virtual environments
+#   OPENKRITT_LOCKS_DIR              directory of the hash locks (default: locks/ beside this script)
 set -euo pipefail
 umask 022
 
@@ -129,7 +130,7 @@ for tool in "${TOOLS[@]}"; do
       ;;
     semgrep | checkov)
       if [ "$tool" = semgrep ]; then version=$SEMGREP_VERSION; else version=$CHECKOV_VERSION; fi
-      lock="$SCRIPT_DIR/locks/${tool}-${version}.txt"
+      lock="${OPENKRITT_LOCKS_DIR:-$SCRIPT_DIR/locks}/${tool}-${version}.txt"
       if [ ! -f "$lock" ] && [ "${OPENKRITT_ALLOW_UNLOCKED_PIP:-0}" != 1 ]; then
         die "no hash lock $lock for $tool; create one with pip-compile --generate-hashes or set OPENKRITT_ALLOW_UNLOCKED_PIP=1"
       fi

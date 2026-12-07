@@ -1,0 +1,291 @@
+[
+ {
+  "check_type": "terraform",
+  "results": {
+   "failed_checks": [
+    {
+     "check_id": "CKV_AWS_24",
+     "bc_check_id": null,
+     "check_name": "Ensure no security groups allow ingress from 0.0.0.0:0 to port 22",
+     "check_result": {
+      "result": "FAILED",
+      "evaluated_keys": [
+       "ingress/[0]/from_port",
+       "ingress/[0]/to_port",
+       "ingress/[0]/cidr_blocks",
+       "ingress/[0]/ipv6_cidr_blocks"
+      ]
+     },
+     "code_block": [
+      [
+       5,
+       "resource \"aws_security_group\" \"ssh\" {\n"
+      ],
+      [
+       6,
+       "  name = \"ssh\"\n"
+      ],
+      [
+       7,
+       "  ingress {\n"
+      ],
+      [
+       8,
+       "    from_port   = 22\n"
+      ],
+      [
+       9,
+       "    to_port     = 22\n"
+      ],
+      [
+       10,
+       "    protocol    = \"tcp\"\n"
+      ],
+      [
+       11,
+       "    cidr_blocks = [\"0.0.0.0/0\"]\n"
+      ],
+      [
+       12,
+       "  }\n"
+      ],
+      [
+       13,
+       "}\n"
+      ]
+     ],
+     "file_path": "/infra/main.tf",
+     "file_abs_path": "/work/monorepo/infra/main.tf",
+     "repo_file_path": "/okritt-fixture/monorepo/infra/main.tf",
+     "file_line_range": [
+      5,
+      13
+     ],
+     "resource": "aws_security_group.ssh",
+     "evaluations": null,
+     "check_class": "checkov.terraform.checks.resource.aws.SecurityGroupUnrestrictedIngress22",
+     "fixed_definition": null,
+     "entity_tags": null,
+     "caller_file_path": null,
+     "caller_file_line_range": null,
+     "resource_address": null,
+     "severity": null,
+     "bc_category": null,
+     "benchmarks": {},
+     "description": null,
+     "short_description": null,
+     "vulnerability_details": null,
+     "connected_node": null,
+     "guideline": null,
+     "details": [],
+     "check_len": null,
+     "definition_context_file_path": "/work/monorepo/infra/main.tf"
+    },
+    {
+     "check_id": "CKV_AWS_23",
+     "bc_check_id": null,
+     "check_name": "Ensure every security group and rule has a description",
+     "check_result": {
+      "result": "FAILED",
+      "evaluated_keys": [
+       "ingress/[0]"
+      ]
+     },
+     "code_block": [
+      [
+       5,
+       "resource \"aws_security_group\" \"ssh\" {\n"
+      ],
+      [
+       6,
+       "  name = \"ssh\"\n"
+      ],
+      [
+       7,
+       "  ingress {\n"
+      ],
+      [
+       8,
+       "    from_port   = 22\n"
+      ],
+      [
+       9,
+       "    to_port     = 22\n"
+      ],
+      [
+       10,
+       "    protocol    = \"tcp\"\n"
+      ],
+      [
+       11,
+       "    cidr_blocks = [\"0.0.0.0/0\"]\n"
+      ],
+      [
+       12,
+       "  }\n"
+      ],
+      [
+       13,
+       "}\n"
+      ]
+     ],
+     "file_path": "/infra/main.tf",
+     "file_abs_path": "/work/monorepo/infra/main.tf",
+     "repo_file_path": "/okritt-fixture/monorepo/infra/main.tf",
+     "file_line_range": [
+      5,
+      13
+     ],
+     "resource": "aws_security_group.ssh",
+     "evaluations": null,
+     "check_class": "checkov.terraform.checks.resource.aws.SecurityGroupRuleDescription",
+     "fixed_definition": null,
+     "entity_tags": null,
+     "caller_file_path": null,
+     "caller_file_line_range": null,
+     "resource_address": null,
+     "severity": null,
+     "bc_category": null,
+     "benchmarks": {},
+     "description": null,
+     "short_description": null,
+     "vulnerability_details": null,
+     "connected_node": null,
+     "guideline": null,
+     "details": [],
+     "check_len": null,
+     "definition_context_file_path": "/work/monorepo/infra/main.tf"
+    }
+   ]
+  },
+  "summary": {
+   "passed": 7,
+   "failed": 11,
+   "skipped": 0,
+   "parsing_errors": 0,
+   "resource_count": 2,
+   "checkov_version": "3.4.14"
+  }
+ },
+ {
+  "check_type": "dockerfile",
+  "results": {
+   "failed_checks": [
+    {
+     "check_id": "CKV_DOCKER_2",
+     "bc_check_id": null,
+     "check_name": "Ensure that HEALTHCHECK instructions have been added to container images",
+     "check_result": {
+      "result": "FAILED",
+      "results_configuration": null
+     },
+     "code_block": [
+      [
+       1,
+       "FROM mcr.microsoft.com/dotnet/aspnet:8.0\n"
+      ],
+      [
+       2,
+       "COPY . /app\n"
+      ],
+      [
+       3,
+       "WORKDIR /app\n"
+      ],
+      [
+       4,
+       "ENTRYPOINT [\"dotnet\", \"Api.dll\"]"
+      ]
+     ],
+     "file_path": "/src/Api/Dockerfile",
+     "file_abs_path": "/work/monorepo/src/Api/Dockerfile",
+     "repo_file_path": "/okritt-fixture/monorepo/src/Api/Dockerfile",
+     "file_line_range": [
+      1,
+      4
+     ],
+     "resource": "/src/Api/Dockerfile.",
+     "evaluations": null,
+     "check_class": "checkov.dockerfile.checks.HealthcheckExists",
+     "fixed_definition": null,
+     "entity_tags": null,
+     "caller_file_path": null,
+     "caller_file_line_range": null,
+     "resource_address": null,
+     "severity": null,
+     "bc_category": null,
+     "benchmarks": null,
+     "description": null,
+     "short_description": null,
+     "vulnerability_details": null,
+     "connected_node": null,
+     "guideline": null,
+     "details": [],
+     "check_len": null,
+     "definition_context_file_path": null
+    },
+    {
+     "check_id": "CKV_DOCKER_3",
+     "bc_check_id": null,
+     "check_name": "Ensure that a user for the container has been created",
+     "check_result": {
+      "result": "FAILED",
+      "results_configuration": null
+     },
+     "code_block": [
+      [
+       1,
+       "FROM mcr.microsoft.com/dotnet/aspnet:8.0\n"
+      ],
+      [
+       2,
+       "COPY . /app\n"
+      ],
+      [
+       3,
+       "WORKDIR /app\n"
+      ],
+      [
+       4,
+       "ENTRYPOINT [\"dotnet\", \"Api.dll\"]"
+      ]
+     ],
+     "file_path": "/src/Api/Dockerfile",
+     "file_abs_path": "/work/monorepo/src/Api/Dockerfile",
+     "repo_file_path": "/okritt-fixture/monorepo/src/Api/Dockerfile",
+     "file_line_range": [
+      1,
+      4
+     ],
+     "resource": "/src/Api/Dockerfile.",
+     "evaluations": null,
+     "check_class": "checkov.dockerfile.checks.UserExists",
+     "fixed_definition": null,
+     "entity_tags": null,
+     "caller_file_path": null,
+     "caller_file_line_range": null,
+     "resource_address": null,
+     "severity": null,
+     "bc_category": null,
+     "benchmarks": null,
+     "description": null,
+     "short_description": null,
+     "vulnerability_details": null,
+     "connected_node": null,
+     "guideline": null,
+     "details": [],
+     "check_len": null,
+     "definition_context_file_path": null
+    }
+   ]
+  },
+  "summary": {
+   "passed": 3,
+   "failed": 2,
+   "skipped": 0,
+   "parsing_errors": 0,
+   "resource_count": 1,
+   "checkov_version": "3.4.14"
+  }
+ }
+]

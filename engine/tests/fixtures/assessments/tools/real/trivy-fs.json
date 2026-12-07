@@ -1,0 +1,307 @@
+{
+ "SchemaVersion": 2,
+ "Trivy": {
+  "Version": "0.77.0"
+ },
+ "ReportID": "01a24f8d-79d4-7993-9616-318fec3664d4",
+ "CreatedAt": "2026-12-07T08:10:01.556629328Z",
+ "ArtifactID": "sha256:7d723e98a6b43e1c02773e1ea64ea5c1e33767941d95ad580a528733b33f529f",
+ "ArtifactName": "/work/monorepo",
+ "ArtifactType": "repository",
+ "Metadata": {
+  "Branch": "master",
+  "Commit": "b9a41dc5626c28f3b807d0716c5740efd7906e35",
+  "CommitMsg": "v2",
+  "Author": "f <f@l>",
+  "Committer": "f <f@l>"
+ },
+ "Results": [
+  {
+   "Target": "src/Api/packages.lock.json",
+   "Class": "lang-pkgs",
+   "Type": "nuget",
+   "Packages": [
+    {
+     "ID": "Newtonsoft.Json@12.0.1",
+     "Name": "Newtonsoft.Json",
+     "Identifier": {
+      "PURL": "pkg:nuget/Newtonsoft.Json@12.0.1",
+      "UID": "445116dd8b983d66"
+     },
+     "Version": "12.0.1",
+     "Relationship": "direct",
+     "Locations": [
+      {
+       "StartLine": 5,
+       "EndLine": 10
+      }
+     ],
+     "AnalyzedBy": "nuget"
+    }
+   ],
+   "Vulnerabilities": [
+    {
+     "VulnerabilityID": "CVE-2024-21907",
+     "VendorIDs": [
+      "GHSA-5crp-9r3c-p9vr"
+     ],
+     "PkgID": "Newtonsoft.Json@12.0.1",
+     "PkgName": "Newtonsoft.Json",
+     "PkgIdentifier": {
+      "PURL": "pkg:nuget/Newtonsoft.Json@12.0.1",
+      "UID": "445116dd8b983d66"
+     },
+     "InstalledVersion": "12.0.1",
+     "FixedVersion": "13.0.1",
+     "Status": "fixed",
+     "SeveritySource": "ghsa",
+     "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2024-21907",
+     "DataSource": {
+      "ID": "ghsa",
+      "Name": "GitHub Security Advisory NuGet",
+      "URL": "https://github.com/advisories?query=type%3Areviewed+ecosystem%3Anuget"
+     },
+     "Fingerprint": "sha256:b2189b7784c686bf960f35316cedf1326a6bd18c5a1df699d69d769e07923513",
+     "Title": "Improper Handling of Exceptional Conditions in Newtonsoft.Json",
+     "Description": "Newtonsoft.Json before version 13.0.1 is affected by a mishandling of exceptional conditions vulnerability. Crafted data that is passed to the JsonConvert.DeserializeObject method may trigger a StackOverflow exception resulting in denial of service. Depending on the usage of the library, an unauthenticated and remote attacker may be able to cause the denial of service condition.",
+     "Severity": "HIGH",
+     "CweIDs": [
+      "CWE-755"
+     ],
+     "VendorSeverity": {
+      "ghsa": 3,
+      "nvd": 3
+     },
+     "CVSS": {
+      "ghsa": {
+       "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+       "V3Score": 7.5
+      },
+      "nvd": {
+       "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+       "V3Score": 7.5
+      }
+     },
+     "References": [
+      "https://advisory.echohq.com/cve/CVE-2024-21907",
+      "https://alephsecurity.com/2018/10/22/StackOverflowException",
+      "https://alephsecurity.com/2018/10/22/StackOverflowException/",
+      "https://alephsecurity.com/vulns/aleph-2018004",
+      "https://github.com/JamesNK/Newtonsoft.Json",
+      "https://github.com/JamesNK/Newtonsoft.Json/commit/7e77bbe1beccceac4fc7b174b53abfefac278b66",
+      "https://github.com/JamesNK/Newtonsoft.Json/issues/2457",
+      "https://github.com/JamesNK/Newtonsoft.Json/pull/2462",
+      "https://github.com/advisories/GHSA-5crp-9r3c-p9vr",
+      "https://security.snyk.io/vuln/SNYK-DOTNET-NEWTONSOFTJSON-2774678",
+      "https://vulncheck.com/advisories/vc-advisory-GHSA-5crp-9r3c-p9vr"
+     ],
+     "PublishedDate": "2024-01-03T16:15:08.793Z",
+     "LastModifiedDate": "2026-07-14T23:17:13.903Z"
+    }
+   ]
+  },
+  {
+   "Target": "web/package-lock.json",
+   "Class": "lang-pkgs",
+   "Type": "npm",
+   "Packages": [
+    {
+     "ID": "lodash@4.17.15",
+     "Name": "lodash",
+     "Identifier": {
+      "PURL": "pkg:npm/lodash@4.17.15",
+      "UID": "7fc4e4e7659507d1"
+     },
+     "Version": "4.17.15",
+     "Relationship": "direct",
+     "Locations": [
+      {
+       "StartLine": 5,
+       "EndLine": 5
+      }
+     ],
+     "AnalyzedBy": "npm"
+    },
+    {
+     "ID": "react@18.2.0",
+     "Name": "react",
+     "Identifier": {
+      "PURL": "pkg:npm/react@18.2.0",
+      "UID": "fda4ff6b2871d3ca"
+     },
+     "Version": "18.2.0",
+     "Relationship": "direct",
+     "Locations": [
+      {
+       "StartLine": 6,
+       "EndLine": 6
+      }
+     ],
+     "AnalyzedBy": "npm"
+    }
+   ],
+   "Vulnerabilities": [
+    {
+     "VulnerabilityID": "CVE-2020-8203",
+     "VendorIDs": [
+      "GHSA-p6mc-m468-83gw"
+     ],
+     "PkgID": "lodash@4.17.15",
+     "PkgName": "lodash",
+     "PkgIdentifier": {
+      "PURL": "pkg:npm/lodash@4.17.15",
+      "UID": "7fc4e4e7659507d1"
+     },
+     "InstalledVersion": "4.17.15",
+     "FixedVersion": "4.17.19",
+     "Status": "fixed",
+     "SeveritySource": "ghsa",
+     "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2020-8203",
+     "DataSource": {
+      "ID": "ghsa",
+      "Name": "GitHub Security Advisory npm",
+      "URL": "https://github.com/advisories?query=type%3Areviewed+ecosystem%3Anpm"
+     },
+     "Fingerprint": "sha256:ed1436720b99f2e2256a07ddd601b3ae1e5d1a83afe657b4d69fa4fe6e030c75",
+     "Title": "nodejs-lodash: prototype pollution in zipObjectDeep function",
+     "Description": "Prototype pollution attack when using _.zipObjectDeep in lodash before 4.17.20.",
+     "Severity": "HIGH",
+     "CweIDs": [
+      "CWE-770",
+      "CWE-1321"
+     ],
+     "VendorSeverity": {
+      "ghsa": 3,
+      "nvd": 3,
+      "redhat": 2,
+      "ruby-advisory-db": 3,
+      "ubuntu": 2
+     },
+     "CVSS": {
+      "ghsa": {
+       "V3Vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:H/A:H",
+       "V3Score": 7.4
+      },
+      "nvd": {
+       "V2Vector": "AV:N/AC:M/Au:N/C:N/I:P/A:P",
+       "V3Vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:H/A:H",
+       "V2Score": 5.8,
+       "V3Score": 7.4
+      },
+      "redhat": {
+       "V3Vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:H/A:H",
+       "V3Score": 7.4
+      }
+     },
+     "References": [
+      "https://access.redhat.com/security/cve/CVE-2020-8203",
+      "https://github.com/advisories/GHSA-p6mc-m468-83gw",
+      "https://github.com/github/advisory-database/pull/2884",
+      "https://github.com/lodash/lodash",
+      "https://github.com/lodash/lodash/commit/c84fe82760fb2d3e03a63379b297a1cc1a2fce12",
+      "https://github.com/lodash/lodash/issues/4744",
+      "https://github.com/lodash/lodash/issues/4874",
+      "https://github.com/lodash/lodash/wiki/Changelog#v41719",
+      "https://github.com/rubysec/ruby-advisory-db/blob/master/gems/lodash-rails/CVE-2020-8203.yml",
+      "https://hackerone.com/reports/712065",
+      "https://hackerone.com/reports/864701",
+      "https://nvd.nist.gov/vuln/detail/CVE-2020-8203",
+      "https://security.netapp.com/advisory/ntap-20200724-0006",
+      "https://security.netapp.com/advisory/ntap-20200724-0006/",
+      "https://ubuntu.com/security/notices/USN-8411-1",
+      "https://web.archive.org/web/20210914001339/https://github.com/lodash/lodash/issues/4744",
+      "https://www.cve.org/CVERecord?id=CVE-2020-8203",
+      "https://www.npmjs.com/advisories/1523",
+      "https://www.oracle.com//security-alerts/cpujul2021.html",
+      "https://www.oracle.com/security-alerts/cpuApr2021.html",
+      "https://www.oracle.com/security-alerts/cpuapr2022.html",
+      "https://www.oracle.com/security-alerts/cpujan2022.html",
+      "https://www.oracle.com/security-alerts/cpuoct2021.html"
+     ],
+     "PublishedDate": "2020-07-15T17:15:11.797Z",
+     "LastModifiedDate": "2026-11-02T18:18:29.9Z"
+    },
+    {
+     "VulnerabilityID": "CVE-2021-23337",
+     "VendorIDs": [
+      "GHSA-35jh-r3h4-6jhm"
+     ],
+     "PkgID": "lodash@4.17.15",
+     "PkgName": "lodash",
+     "PkgIdentifier": {
+      "PURL": "pkg:npm/lodash@4.17.15",
+      "UID": "7fc4e4e7659507d1"
+     },
+     "InstalledVersion": "4.17.15",
+     "FixedVersion": "4.17.21",
+     "Status": "fixed",
+     "SeveritySource": "ghsa",
+     "PrimaryURL": "https://avd.aquasec.com/nvd/cve-2021-23337",
+     "DataSource": {
+      "ID": "ghsa",
+      "Name": "GitHub Security Advisory npm",
+      "URL": "https://github.com/advisories?query=type%3Areviewed+ecosystem%3Anpm"
+     },
+     "Fingerprint": "sha256:b707cbd2efbf6857ad210a22a4db62b2435b1ffd0b012a140c7dca7b72394371",
+     "Title": "nodejs-lodash: command injection via template",
+     "Description": "Lodash versions prior to 4.17.21 are vulnerable to Command Injection via the template function.",
+     "Severity": "HIGH",
+     "CweIDs": [
+      "CWE-94"
+     ],
+     "VendorSeverity": {
+      "ghsa": 3,
+      "nvd": 3,
+      "redhat": 2,
+      "ruby-advisory-db": 3,
+      "ubuntu": 2
+     },
+     "CVSS": {
+      "ghsa": {
+       "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:H/UI:N/S:U/C:H/I:H/A:H",
+       "V3Score": 7.2
+      },
+      "nvd": {
+       "V2Vector": "AV:N/AC:L/Au:S/C:P/I:P/A:P",
+       "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:H/UI:N/S:U/C:H/I:H/A:H",
+       "V2Score": 6.5,
+       "V3Score": 7.2
+      },
+      "redhat": {
+       "V3Vector": "CVSS:3.1/AV:N/AC:L/PR:H/UI:N/S:U/C:H/I:H/A:H",
+       "V3Score": 7.2
+      }
+     },
+     "References": [
+      "https://access.redhat.com/security/cve/CVE-2021-23337",
+      "https://cert-portal.siemens.com/productcert/pdf/ssa-637483.pdf",
+      "https://github.com/advisories/GHSA-35jh-r3h4-6jhm",
+      "https://github.com/lodash/lodash",
+      "https://github.com/lodash/lodash/blob/ddfd9b11a0126db2302cb70ec9973b66baec0975/lodash.js",
+      "https://github.com/lodash/lodash/blob/ddfd9b11a0126db2302cb70ec9973b66baec0975/lodash.js#L14851",
+      "https://github.com/lodash/lodash/blob/ddfd9b11a0126db2302cb70ec9973b66baec0975/lodash.js%23L14851",
+      "https://github.com/lodash/lodash/commit/3469357cff396a26c363f8c1b5a91dde28ba4b1c",
+      "https://github.com/rubysec/ruby-advisory-db/blob/master/gems/lodash-rails/CVE-2021-23337.yml",
+      "https://nvd.nist.gov/vuln/detail/CVE-2021-23337",
+      "https://security.netapp.com/advisory/ntap-20210312-0006",
+      "https://security.netapp.com/advisory/ntap-20210312-0006/",
+      "https://snyk.io/vuln/SNYK-JAVA-ORGFUJIONWEBJARS-1074932",
+      "https://snyk.io/vuln/SNYK-JAVA-ORGWEBJARS-1074930",
+      "https://snyk.io/vuln/SNYK-JAVA-ORGWEBJARSBOWER-1074928",
+      "https://snyk.io/vuln/SNYK-JAVA-ORGWEBJARSBOWERGITHUBLODASH-1074931",
+      "https://snyk.io/vuln/SNYK-JAVA-ORGWEBJARSNPM-1074929",
+      "https://snyk.io/vuln/SNYK-JS-LODASH-1040724",
+      "https://ubuntu.com/security/notices/USN-8411-1",
+      "https://www.cve.org/CVERecord?id=CVE-2021-23337",
+      "https://www.oracle.com//security-alerts/cpujul2021.html",
+      "https://www.oracle.com/security-alerts/cpujan2022.html",
+      "https://www.oracle.com/security-alerts/cpujul2022.html",
+      "https://www.oracle.com/security-alerts/cpuoct2021.html"
+     ],
+     "PublishedDate": "2021-02-15T13:15:12.56Z",
+     "LastModifiedDate": "2026-10-08T22:17:07.363Z"
+    }
+   ]
+  }
+ ]
+}
