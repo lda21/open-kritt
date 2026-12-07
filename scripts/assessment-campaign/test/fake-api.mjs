@@ -63,7 +63,9 @@ export function createFakeApi(options = {}) {
       providers: [
         {
           id: 'codex',
-          accounts: [{ id: 'acct-1', label: ACCOUNT_LABEL, email: ACCOUNT_EMAIL, active: true, statusKind: 'ok' }],
+          accounts: [
+            { id: 'acct-1', label: ACCOUNT_LABEL, email: ACCOUNT_EMAIL, active: true, statusKind: 'available' },
+          ],
         },
       ],
     },

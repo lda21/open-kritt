@@ -272,12 +272,15 @@ export async function preflight({ campaign, api, log, redactor, runEstimate = fa
         accountId = account.id || null;
         if (!account.active)
           problems.push(`The selected ${campaign.model.provider} account (id ${accountId}) is not active.`);
-        if (['expired', 'error'].includes(account.statusKind)) {
+        // Account status kinds: backend accounts.js ACCOUNT_STATUS_KINDS.
+        if (['expired', 'missing'].includes(account.statusKind)) {
           problems.push(
             `The selected ${campaign.model.provider} account (id ${accountId}) reports status ${account.statusKind}.`
           );
-        } else if (account.statusKind === 'limited') {
-          warnings.push(`The selected ${campaign.model.provider} account (id ${accountId}) is currently limited.`);
+        } else if (['limited', 'stale', 'warning'].includes(account.statusKind)) {
+          warnings.push(
+            `The selected ${campaign.model.provider} account (id ${accountId}) reports status ${account.statusKind}.`
+          );
         }
         const others = active.filter((item) => item !== account);
         if (others.length && campaign.model.requireSoleActiveAccount) {
