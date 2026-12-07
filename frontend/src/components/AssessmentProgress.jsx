@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Button, StatusBadge } from './ui.jsx';
 import Sparkline from './operations/Sparkline.jsx';
-import BurndownChart from './BurndownChart.jsx';
+import BurndownChart, { BurnupTable } from './BurndownChart.jsx';
 import { formatDuration } from '../lib/operations.js';
 import { useSecondClock } from '../lib/useOperationsStatus.js';
 import { hasStoredTimeline, useAssessmentProgress } from '../lib/useAssessmentProgress.js';
@@ -18,6 +18,7 @@ import {
   overallProgress,
   recentSpeedFromSamples,
   recentSpeedFromTimeline,
+  roundedDuration,
   runDuration,
   sampleSeries,
   scanProgressRows,
@@ -27,10 +28,11 @@ import {
 import {
   averageSpeed,
   burndownSeries,
+  formatCount,
   knownWork,
   peakSpeedFromSamples,
   peakSpeedFromTimeline,
-  projectRemaining,
+  projectBurnup,
   remainingRows,
   runnersInUse,
 } from '../lib/burndown.js';
@@ -53,16 +55,70 @@ const SEGMENTS = [
   ['waiting', 'waiting', 'var(--pend)'],
 ];
 
-function Tile({ label, value, unit, sub, title }) {
+function Headline({ label, value, unit, color, small = false, title, children }) {
   return (
-    <div className="ops-tile" title={title}>
-      <div className="ops-tile-label mono">{label}</div>
-      <div className="ops-tile-value">
-        {value}
-        {unit && <span className="ops-tile-unit"> {unit}</span>}
+    <div title={title} style={{ minWidth: 0 }}>
+      <div className="ops-tile-label mono" style={{ fontSize: 11.5 }}>
+        {label}
       </div>
-      {sub && <div className="ops-tile-sub">{sub}</div>}
+      <div
+        style={{
+          fontSize: small ? 17 : 34,
+          fontWeight: 700,
+          letterSpacing: small ? 0 : '-0.02em',
+          lineHeight: small ? 1.3 : 1.1,
+          marginTop: small ? 8 : 4,
+          color: color || 'var(--text)',
+          overflowWrap: 'anywhere',
+        }}
+      >
+        {value}
+        {unit && (
+          <span style={{ fontSize: 14, fontWeight: 500, color: 'var(--text-2)', letterSpacing: 0 }}> {unit}</span>
+        )}
+      </div>
+      {children && (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            fontSize: 13,
+            color: 'var(--text-2)',
+            marginTop: 5,
+          }}
+        >
+          {children}
+        </div>
+      )}
     </div>
+  );
+}
+
+function PercentBar({ percent }) {
+  if (percent === null) return null;
+  return (
+    <div
+      role="progressbar"
+      aria-label="Done of the jobs known now"
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={percent}
+      style={{ flex: 1, maxWidth: 140, height: 6, borderRadius: 3, background: 'var(--border)', overflow: 'hidden' }}
+    >
+      <div style={{ width: `${percent}%`, height: '100%', background: 'var(--ok)' }} />
+    </div>
+  );
+}
+
+function Fact({ label, value, color, title }) {
+  return (
+    <span title={title} style={{ whiteSpace: 'nowrap' }}>
+      {label}{' '}
+      <span style={{ fontWeight: 600, fontVariantNumeric: 'tabular-nums', color: color || 'var(--text)' }}>
+        {value}
+      </span>
+    </span>
   );
 }
 
@@ -178,27 +234,41 @@ const timeOfDay = (value) => new Date(value).toLocaleTimeString([], { hour: '2-d
 
 const intervalText = `${Math.round(PROGRESS_POLL_MS / 1000)} s`;
 
-function scopeNote(burndown) {
+function measuredNotes(burndown) {
+  const notes = [];
   if (burndown.source !== 'audit') {
-    return (
+    notes.push(
       `Every line is sampled by this browser every ${intervalText} while this page is open (about one point a minute is kept); ` +
-      'gaps while it was closed are not filled.'
+        'stretches while it was closed are drawn as straight lines between the samples around them.'
+    );
+  } else {
+    notes.push(
+      "Completed and failed jobs come from the engine's job audit log and cover the whole run" +
+        `${burndown.binMinutes ? ` (${burndown.binMinutes}-minute steps)` : ''}.`
+    );
+    notes.push(
+      'The engine keeps no history of its waiting queue, so the known total (finished + running + waiting jobs) is ' +
+        `recorded by this browser every ${intervalText} while this page is open, and kept between visits` +
+        (burndown.observedFrom === null
+          ? '; none was recorded for this run yet.'
+          : `, since ${timeOfDay(burndown.observedFrom)}. Where the page was closed the line is a thin dashed straight ` +
+            'line between the recorded values: not observed.')
     );
   }
-  const audit =
-    "Completed, failed and jobs started come from the engine's job audit log and cover the whole run" +
-    `${burndown.binMinutes ? ` (${burndown.binMinutes}-minute steps)` : ''}.`;
-  const noQueueHistory =
-    'The engine keeps no history of its waiting queue, so known jobs and remaining are recorded by this browser';
-  if (burndown.observedFrom === null) {
-    return `${audit} ${noQueueHistory} while this page is open during the run, and none was recorded for this run yet.${
-      burndown.hasStarts ? ' Jobs started is a lower bound on the known work.' : ''
-    }`;
+  if (burndown.partial) {
+    notes.push(
+      'Some samples miss the queue of a scan that did not report it, so the known total is a lower bound there.'
+    );
   }
-  return (
-    `${audit} ${noQueueHistory}: since ${timeOfDay(burndown.observedFrom)}, every ${intervalText} while this page is open, ` +
-    `kept between visits.${burndown.hasStarts ? ' Before that only jobs started is known, a lower bound on the known work.' : ''}`
+  notes.push(
+    'The total only counts work the scans have enumerated so far; they add jobs as they run, so it grows. ' +
+      'The dashed green line continues the current speed until the total known now is reached: not a finish time.'
   );
+  notes.push(
+    "Job counts are job attempts of the member scans plus the assessment's own jobs; waiting jobs come from the " +
+      `engine's live queue. Speed uses the last ${SPEED_WINDOW_MINUTES} minutes.`
+  );
+  return notes;
 }
 
 export function ProgressChart({ burndown, projection, active, series, backfilling, auditFailed }) {
@@ -206,13 +276,29 @@ export function ProgressChart({ burndown, projection, active, series, backfillin
   return (
     <div>
       <div className="ops-card">
-        <div style={{ ...titleStyle, marginBottom: 8 }}>BURNDOWN</div>
+        <div style={{ ...titleStyle, marginBottom: 6 }}>PROGRESS</div>
         <BurndownChart series={burndown} projection={projection} active={active} />
-        <div style={{ ...noteStyle, marginTop: 8 }}>
-          {scopeNote(burndown)}
-          {burndown.partial &&
-            ' Some samples miss the queue of a scan that did not report it, so known jobs is a lower bound there.'}
-        </div>
+        {active && (
+          <div style={{ ...noteStyle, fontSize: 13, marginTop: 6 }}>
+            Scans keep adding jobs, so the total can still grow.
+          </div>
+        )}
+        <details style={{ marginTop: 6 }}>
+          <summary style={{ ...noteStyle, cursor: 'pointer', color: 'var(--text-3)' }}>How this is measured</summary>
+          <div style={{ ...noteStyle, marginTop: 6, display: 'flex', flexDirection: 'column', gap: 6 }}>
+            {measuredNotes(burndown).map((note) => (
+              <p key={note} style={{ margin: 0 }}>
+                {note}
+              </p>
+            ))}
+          </div>
+          {burndown.points.length > 1 && (
+            <details style={{ marginTop: 6 }}>
+              <summary style={{ ...noteStyle, cursor: 'pointer' }}>Data table</summary>
+              <BurnupTable series={burndown} />
+            </details>
+          )}
+        </details>
       </div>
       {points.length > 1 && (
         <div className="ops-card" style={{ marginTop: 12 }}>
@@ -322,11 +408,12 @@ export function AssessmentProgressView({
     end: finished ? duration?.end : null,
     now,
   });
-  const projection = active ? projectRemaining(burndown.points, speed?.perMinute) : null;
+  const projection = active ? projectBurnup(burndown.points, speed?.perMinute) : null;
   const average = averageSpeed(known.done, duration?.seconds);
   const peak = source === 'audit' ? peakSpeedFromTimeline(timeline) : peakSpeedFromSamples(samples);
   const runners = runnersInUse(operations, assessment);
   const plus = known.partial ? '+' : '';
+  const donePercent = known.total > 0 ? Math.floor((100 * known.done) / known.total) : null;
 
   return (
     <section style={cardStyle} aria-labelledby="assessment-progress-title">
@@ -354,79 +441,116 @@ export function AssessmentProgressView({
         </span>
       </div>
 
-      <div className="ops-tiles" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(140px, 1fr))' }}>
-        <Tile
-          label={finished ? 'Total duration' : 'Elapsed'}
-          value={duration ? formatDuration(duration.seconds) : '—'}
-          sub={finished ? 'created → finished' : 'since created'}
-        />
-        <Tile
-          label="Known jobs"
-          value={`${known.total}${plus}`}
-          sub="finished + running + waiting"
-          title="All jobs known now. Scans add more as they run, so this total grows."
-        />
-        <Tile label="Completed" value={known.done} />
-        <Tile
-          label="Remaining"
-          value={`${known.remaining}${plus}`}
-          sub={
-            overall.jobs.waitingUnknown
+      <div
+        style={{
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))',
+          gap: '14px 20px',
+        }}
+      >
+        <Headline
+          label="Done"
+          value={formatCount(known.done)}
+          color="var(--ok)"
+          unit={`of ${formatCount(known.total)}${plus} known`}
+          title="Completed jobs of all jobs known now. Scans add more as they run, so the total grows."
+        >
+          <PercentBar percent={donePercent} />
+          <span>{donePercent === null ? '—' : `${donePercent}%`}</span>
+        </Headline>
+        {finished ? (
+          <Headline label="Failed" value={formatCount(known.failed)} color={known.failed ? 'var(--fail)' : undefined}>
+            failed job attempts
+          </Headline>
+        ) : (
+          <Headline
+            label="Left"
+            value={`${formatCount(known.remaining)}${plus}`}
+            color="var(--run)"
+            title="Running plus waiting jobs the engine knows now. Scans add more as they run."
+          >
+            {overall.jobs.waitingUnknown
               ? `queue not reported for ${overall.jobs.waitingUnknown} scan${overall.jobs.waitingUnknown === 1 ? '' : 's'}`
               : active && !engineReporting
                 ? 'engine not reporting'
-                : `${known.running} running · ${known.waiting} waiting`
-          }
-          title="Running plus waiting jobs the engine knows now. Scans add more as they run."
-        />
-        <Tile label="Failed" value={known.failed} sub="failed job attempts" />
-        <Tile
-          label="Finished"
-          value={known.percent === null ? '—' : `${Math.floor(known.percent)}%`}
-          sub={`of known jobs${known.partial ? ' (queue partly unknown)' : ''}`}
-          title="Completed or failed jobs as a share of the jobs known now; not a share of the final total."
-        />
-        {!finished && (
-          <Tile
-            label="Speed now"
-            value={speed ? formatPerMinute(speed.perMinute) : '—'}
-            unit="jobs/min"
-            sub={speed ? `last ${Math.round(speed.minutes)} min` : `needs a minute of data`}
-          />
+                : `${formatCount(known.running)} running · ${formatCount(known.waiting)} waiting`}
+          </Headline>
         )}
-        <Tile
-          label="Average speed"
-          value={average ? formatPerMinute(average.perMinute) : '—'}
-          unit="jobs/min"
-          sub="since created"
-        />
-        <Tile
-          label="Peak speed"
-          value={peak ? formatPerMinute(peak.perMinute) : '—'}
-          unit="jobs/min"
-          sub={
-            peak
-              ? `best ${peak.windowMinutes} min, at ${timeOfDay(peak.at)}`
-              : `needs ${SPEED_WINDOW_MINUTES} min of data`
-          }
-        />
-        {active && (
-          <Tile
-            label="Runners in use"
-            value={runners ? runners.mine : '—'}
-            unit={runners ? `of ${runners.engine}` : undefined}
-            sub={runners ? 'this assessment · engine-wide' : 'engine not reporting'}
-          />
+        {finished ? (
+          <Headline label="Total duration" value={duration ? formatDuration(duration.seconds) : '—'}>
+            created → finished
+          </Headline>
+        ) : (
+          <Headline label="Speed" value={speed ? formatPerMinute(speed.perMinute) : '—'} unit="jobs/min">
+            {speed ? `last ${Math.round(speed.minutes)} min` : 'needs a minute of data'}
+          </Headline>
         )}
-        <Tile label="Scans done" value={overall.scans.done} unit={`of ${overall.scans.total}`} />
+        {finished ? (
+          <Headline label="Average speed" value={average ? formatPerMinute(average.perMinute) : '—'} unit="jobs/min">
+            over the whole run
+          </Headline>
+        ) : (
+          <Headline
+            label="Known work done in"
+            value={estimate.kind === 'estimate' ? `~${roundedDuration(estimate.seconds)}` : queue.headline}
+            small={estimate.kind !== 'estimate'}
+            title={queue.note}
+          >
+            {estimate.kind === 'estimate' ? 'at this speed · total can grow' : null}
+          </Headline>
+        )}
       </div>
 
-      {!finished && (
-        <div style={{ marginTop: 12 }} role="status">
-          <div style={{ fontSize: 14, fontWeight: 600 }}>{queue.headline}</div>
-          <div style={{ ...noteStyle, marginTop: 2 }}>{queue.note}</div>
-        </div>
-      )}
+      <div
+        style={{
+          display: 'flex',
+          flexWrap: 'wrap',
+          gap: '4px 18px',
+          marginTop: 12,
+          paddingTop: 10,
+          borderTop: '1px solid var(--border-2, var(--border))',
+          fontSize: 13,
+          color: 'var(--text-2)',
+        }}
+      >
+        {!finished && <Fact label="Elapsed" value={duration ? formatDuration(duration.seconds) : '—'} />}
+        {!finished && (
+          <Fact
+            label="Failed"
+            value={formatCount(known.failed)}
+            color={known.failed ? 'var(--fail)' : undefined}
+            title="Failed job attempts"
+          />
+        )}
+        {active && (
+          <Fact
+            label="Runners"
+            value={runners ? `${runners.mine} of ${runners.engine}` : '—'}
+            title={
+              runners
+                ? 'Runners working for this assessment, of all runners busy in the engine'
+                : 'Engine not reporting'
+            }
+          />
+        )}
+        {!finished && (
+          <Fact
+            label="Avg"
+            value={average ? `${formatPerMinute(average.perMinute)}/min` : '—'}
+            title="Average completed jobs per minute since the assessment was created"
+          />
+        )}
+        <Fact
+          label="Peak"
+          value={peak ? `${formatPerMinute(peak.perMinute)}/min` : '—'}
+          title={
+            peak
+              ? `Best ${peak.windowMinutes} minutes, at ${timeOfDay(peak.at)}`
+              : `Needs ${SPEED_WINDOW_MINUTES} minutes of data`
+          }
+        />
+        <Fact label="Scans done" value={`${overall.scans.done} of ${overall.scans.total}`} />
+      </div>
 
       {engine.total > 0 && (
         <div style={{ ...noteStyle, marginTop: 10 }}>
@@ -471,11 +595,6 @@ export function AssessmentProgressView({
           {error.message || 'Progress could not be refreshed.'}
         </div>
       )}
-      <div style={{ ...noteStyle, fontSize: 11.5, marginTop: 12, color: 'var(--text-3)' }}>
-        Job counts are job attempts of the member scans plus the assessment&apos;s own jobs; waiting jobs come from the
-        engine&apos;s live queue and cover only work it has enumerated so far. Speed uses the last{' '}
-        {SPEED_WINDOW_MINUTES} minutes.
-      </div>
     </section>
   );
 }
