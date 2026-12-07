@@ -684,3 +684,15 @@ def test_scan_and_assessment_units_share_one_host_wide_budget(tmp_path, monkeypa
     runners.release(did_work=False)
     assert hook.run_once(1) is True
     assert runners.snapshot()["running"] == 1
+
+
+def test_engine_concurrency_reports_provider_account_gates(tmp_path, monkeypatch):
+    from open_kritt_engine import workspace as workspace_module
+
+    monkeypatch.setattr(workspace_module, "_PROVIDER_ACCOUNT_GATES", {})
+    worker = FakeWorker(tmp_path)
+    engine = EngineConcurrency(worker, assessment_maximum=lambda: 1, sampler=FakeSampler())
+    with workspace_module.provider_account_lease("claude", str(tmp_path / "home"), data_dir=str(tmp_path)):
+        payload = engine.collect(include_queue=False)
+    assert payload["provider_account_gates"][0]["account"] == "claude-1"
+    assert payload["provider_account_gates"][0]["active"] == 1

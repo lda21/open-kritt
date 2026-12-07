@@ -3383,3 +3383,32 @@ def test_post_processing_marks_rate_limited_batch_interrupted(monkeypatch):
 
     assert fake_db.updates[-1]["status"] == "interrupted"
     assert fake_db.updates[-1]["phase"] == "interrupted"
+
+
+def test_provider_account_gate_snapshot_is_anonymous_and_tracks_peak(monkeypatch, tmp_path):
+    monkeypatch.delenv("ENGINE_RUNTIME_CONFIG_PATH", raising=False)
+    monkeypatch.setattr(workspace_module, "_PROVIDER_ACCOUNT_GATES", {})
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "engine-runtime.env").write_text("ENGINE_WORKERS_PER_ACCOUNT=3\n", encoding="utf-8")
+    home = str(tmp_path / "secret-label@example.com" / ".codex")
+
+    with provider_account_lease("codex", home, data_dir=str(data_dir)):
+        with provider_account_lease("codex", home, data_dir=str(data_dir)):
+            inside = workspace_module.provider_account_gate_snapshot(data_dir=str(data_dir))
+    after = workspace_module.provider_account_gate_snapshot(data_dir=str(data_dir))
+
+    assert inside == [
+        {
+            "provider": "codex",
+            "account": "codex-1",
+            "active": 2,
+            "waiting": 0,
+            "peak": 2,
+            "acquired_total": 2,
+            "limit": 3,
+        }
+    ]
+    assert after[0]["active"] == 0
+    assert after[0]["peak"] == 2
+    assert "secret-label" not in json.dumps(after)

@@ -247,12 +247,23 @@ class EngineConcurrency:
             "database_connections": self.database_connections(),
             "engine_running_units": {"scans": self._scan_allocations(), "assessments": assessments},
         }
+        payload["provider_account_gates"] = self._provider_account_gates()
         if include_queue:
             try:
                 payload["queue"] = queue_counts(getattr(self.worker, "db", None))
             except Exception as exc:  # noqa: BLE001 - metrics are best effort
                 payload["queue"] = {"error": type(exc).__name__}
         return payload
+
+    def _provider_account_gates(self) -> list[dict[str, Any]] | None:
+        """Root model calls per provider account against ENGINE_WORKERS_PER_ACCOUNT (anonymous)."""
+
+        try:
+            from .workspace import provider_account_gate_snapshot
+
+            return provider_account_gate_snapshot(data_dir=self.data_dir)
+        except Exception:  # noqa: BLE001 - metrics are best effort
+            return None
 
     def emit(self) -> dict[str, Any]:
         payload = self.collect()

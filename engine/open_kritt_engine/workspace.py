@@ -101,6 +101,10 @@ class _ProviderAccountGate:
     def __init__(self):
         self.condition = threading.Condition()
         self.active = 0
+        # Read-only counters for provider_account_gate_snapshot (load testing).
+        self.peak = 0
+        self.waiting = 0
+        self.acquired_total = 0
 
 
 @dataclass(frozen=True)
@@ -1478,15 +1482,51 @@ def provider_account_lease(provider: str | None, home: str | None, *, data_dir: 
     with _PROVIDER_ACCOUNT_GATES_LOCK:
         gate = _PROVIDER_ACCOUNT_GATES.setdefault(key, _ProviderAccountGate())
     with gate.condition:
-        while gate.active >= _provider_account_worker_limit(data_dir):
-            gate.condition.wait(timeout=1.0)
+        gate.waiting += 1
+        try:
+            while gate.active >= _provider_account_worker_limit(data_dir):
+                gate.condition.wait(timeout=1.0)
+        finally:
+            gate.waiting -= 1
         gate.active += 1
+        gate.acquired_total += 1
+        gate.peak = max(gate.peak, gate.active)
     try:
         yield
     finally:
         with gate.condition:
             gate.active -= 1
             gate.condition.notify_all()
+
+
+def provider_account_gate_snapshot(*, data_dir: str | None = None) -> list[dict[str, Any]]:
+    """Anonymous per-account root-call gate figures for metrics.
+
+    Accounts are numbered per provider in a stable order; no home path, label
+    or e-mail address is returned. ``peak`` is the most root calls one account
+    held at once since the engine started.
+    """
+
+    with _PROVIDER_ACCOUNT_GATES_LOCK:
+        gates = sorted(_PROVIDER_ACCOUNT_GATES.items())
+    limit = _provider_account_worker_limit(data_dir)
+    numbers: dict[str, int] = {}
+    snapshot = []
+    for (provider, _home), gate in gates:
+        numbers[provider] = numbers.get(provider, 0) + 1
+        with gate.condition:
+            snapshot.append(
+                {
+                    "provider": provider,
+                    "account": f"{provider}-{numbers[provider]}",
+                    "active": gate.active,
+                    "waiting": gate.waiting,
+                    "peak": gate.peak,
+                    "acquired_total": gate.acquired_total,
+                    "limit": limit,
+                }
+            )
+    return snapshot
 
 
 def provider_accounts_all_rate_limited(provider: str | None, *, data_dir: str | None = None) -> bool:
