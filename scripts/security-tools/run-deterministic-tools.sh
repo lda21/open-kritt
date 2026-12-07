@@ -53,6 +53,7 @@ SCRIPT_DIR=${BASH_SOURCE[0]%/*}
 [ "$SCRIPT_DIR" = "${BASH_SOURCE[0]}" ] && SCRIPT_DIR=.
 SCRIPT_DIR=$(cd -- "$SCRIPT_DIR" && pwd -P)
 # shellcheck source=tool-versions.env
+# shellcheck source=tool-versions.env
 . "$SCRIPT_DIR/tool-versions.env"
 
 if [ "$#" -ne 2 ]; then
@@ -174,6 +175,7 @@ resolve_tool() {
 
 RESOLVE_ERROR=''
 
+# shellcheck disable=SC2153 # pins come from tool-versions.env
 pin_of() {
   case "$1" in
     gitleaks) printf '%s' "$GITLEAKS_VERSION" ;;
@@ -522,6 +524,7 @@ if tool_enabled semgrep; then
     # fetched rules it runs from the rules checkout and the ids stay stable (csharp.lang....).
     semgrep_cwd=$WORK
     [ -z "${OPENKRITT_SEMGREP_CONFIG:-}" ] && semgrep_cwd="$DATA_DIR/semgrep-rules"
+    # shellcheck disable=SC2016 # $1/$@ expand in the child shell
     run_tool semgrep "$TOOL_VERSION" "$semgrep_import_format" sast "$semgrep_file" "0" file \
       "$BASH" -c 'cd -- "$1" && shift && exec "$@"' _ "$semgrep_cwd" \
       "$TOOL_PATH" scan "${semgrep_configs[@]}" "$semgrep_flag" --metrics=off --disable-version-check --quiet \

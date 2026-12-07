@@ -57,8 +57,10 @@ the assessment continue.
 Dependency findings carry the project directory (`original.project`) and the manifest
 (`file_path`), so the same package and advisory in two projects stays two findings with
 separate stable ids. Absolute paths in tool output (Semgrep, SARIF file URIs, dotnet,
-Windows drives) are made relative to the manifest `target` when it is an absolute root; npm
-audit uses a relative `target` (the lockfile directory). The runner sets both.
+Windows drives) are made relative to the manifest `target` when it is an absolute root. The
+runner never writes a host path: `target` is a label (the scanned directory's name), and for
+path-bearing formats the importer cuts absolute paths after the first `/<label>/`. npm audit
+keeps the relative lockfile directory as its `target`.
 
 ## Provenance and verification of the tools
 
@@ -67,19 +69,32 @@ Versions are pinned in `scripts/security-tools/tool-versions.env`.
 | Tool | Pin | Source | Verification |
 | --- | --- | --- | --- |
 | gitleaks | 8.30.1 | GitHub release `gitleaks/gitleaks` | SHA-256 of the archive pinned in `tool-checksums.txt`, copied from the release's `checksums.txt`; checked by `fetch-tools.sh` before extraction. |
-| osv-scanner | 2.3.2 | GitHub release `google/osv-scanner` | SHA-256 pinned from the release's `osv-scanner_SHA256SUMS`. |
-| trivy | 0.71.2 | GitHub release `aquasecurity/trivy` | SHA-256 pinned from the release's checksums file. |
+| osv-scanner | 2.7.1 | GitHub release `google/osv-scanner` | SHA-256 pinned from the release's `osv-scanner_SHA256SUMS`. |
+| trivy | 0.77.0 | GitHub release `aquasecurity/trivy` | SHA-256 pinned from the release's checksums file. |
 | semgrep | 1.188.0 | PyPI | Installed in its own virtualenv with `pip install --require-hashes` from `locks/semgrep-1.188.0.txt`. |
 | checkov | 3.4.14 | PyPI | Same, `locks/checkov-3.4.14.txt`. |
-| semgrep rules | commit `8eb1ac1e...` | `github.com/semgrep/semgrep-rules` | Fetched by commit id (content addressed) and checked after checkout. Read the repository's licence before use. |
+| semgrep rules | commit `8eb1ac1e...` | `github.com/semgrep/semgrep-rules` | Fetched by commit id (content addressed) and checked after checkout. See "Semgrep rules licence" below. |
 | .NET SDK | yours | Microsoft | Not fetched; install and verify as Microsoft documents. |
 
-The checksums are trust-on-first-use values taken over HTTPS from the vendors' release
-pages when they were pinned; the vendors' cosign signatures were not verified. The pip lock
-files are not shipped: generate them on a trusted machine with `pip-compile
---generate-hashes` and review them. Without a lock `fetch-tools.sh` refuses semgrep and
-checkov unless `OPENKRITT_ALLOW_UNLOCKED_PIP=1`, which pins only the top-level version. To
-bump a tool, change the version and checksums together.
+Dates are the commit dates of the release tags (the GitHub releases API and atom feed were
+not reachable from the build host, so the publication timestamps were not read): gitleaks
+8.30.1 on 2026-03-12, osv-scanner 2.7.1 on 2026-11-09, Trivy 0.77.0 on 2026-12-01. Each pin
+was the newest stable tag whose checksum file and Linux asset were downloadable at pinning
+time. The checksums are trust-on-first-use values taken over HTTPS from the vendors'
+checksum files; the vendors' cosign signatures were not verified. The pip lock files are
+shipped in `scripts/security-tools/locks/` and are installed with `--require-hashes` in
+separate virtualenvs. Without a lock `fetch-tools.sh` refuses semgrep and checkov unless
+`OPENKRITT_ALLOW_UNLOCKED_PIP=1`, which pins only the top-level version. To bump a tool,
+change the version and checksums (or regenerate the lock) together.
+
+### Semgrep rules licence
+
+The rules repository's `LICENSE` file is a one-line pointer to the Semgrep Rules License on
+semgrep.dev. That host was not reachable from the build host, so its text was not read and
+this page does not state what it permits. Read it before running the rules, in particular
+for internal use by an organisation and for any redistribution, and keep the pinned commit
+so the licence you read is the one that applies. If it does not suit you, skip the rules fetch and
+run Semgrep with rules you are licensed to use.
 
 ## Running the tools
 
@@ -127,7 +142,13 @@ scripts/security-tools/run-deterministic-tools.sh ./monorepo ./tool-output
 the repository: do this only in a disposable sandbox for code you trust to that degree. Add
 a Roslyn security analyzer such as Security Code Scan to the projects to get findings in
 `roslyn-*.sarif`; the log is requested as SARIF 2.1.0 (`version=2`). The Roslyn log also
-contains ordinary compiler diagnostics, which are imported as lower-signal findings.
+contains ordinary compiler diagnostics: by default only security-relevant ones are imported
+(rule ids starting `SCS`, `SEC`, `CA23`, `CA3`, `CA5`, `CA2100`, `CA2109`, `CA2119`,
+`CA2153`, a `Security` category, a `security` tag, or a CWE). Set
+`OPENKRITT_SARIF_SECURITY_RULES` to a comma-separated list of prefixes to replace the
+defaults, or `OPENKRITT_SARIF_COMPILER_FILTER=off` to import everything. The run summary
+reports `skipped.non_security` and the top skipped rules (`non_security_rules`). Only SARIF
+from compiler-style drivers (Roslyn, .NET) is filtered.
 React/TypeScript projects are covered by Semgrep and one `npm audit` per lockfile; the
 PostgreSQL side by whatever IaC and Dockerfiles the repository holds.
 
@@ -251,8 +272,16 @@ entries sorted by ecosystem, package and version and advisories by id.
 - `dotnet list package` reports no fix versions or CVE details; Roslyn logs include compiler
   warnings; Checkov open-source output has no severity.
 - `sca-to-scan-config.mjs` supports OSV-Scanner and npm audit only.
-- Schemas of the Semgrep, NuGet, Checkov and gitleaks outputs were checked against vendor
-  sources; SARIF producer-specific properties (Roslyn tags, Semgrep fingerprints) and the
-  Trivy flags used by `fetch-data.sh` were not exercised against real tools.
+- Run for real, offline after `fetch-data.sh`, on a synthetic multi-project repository:
+  gitleaks 8.30.1, osv-scanner 2.7.1, Trivy 0.77.0 (fs and config), Semgrep 1.188.0 and
+  Checkov 3.4.14. Their trimmed outputs are the fixtures in
+  `engine/tests/fixtures/assessments/tools/real/`. The flags that mattered: Trivy
+  `--skip-db-update --skip-java-db-update --skip-check-update --offline-scan` (`trivy config`
+  accepts only `--skip-check-update`), osv-scanner 2.x `--output-file`, and Semgrep run from the
+  rules checkout so rule ids are stable.
+- Not verified against real tools: `dotnet list package` and Roslyn (the .NET SDK could not
+  be downloaded), `npm audit` and `trivy image` runs (checked against vendor schemas and
+  stub tools only), and SARIF producer-specific properties of Roslyn.
+- `shellcheck` 0.11.0 passes on the three scripts.
 
 Next: [limitations](/assessments/limitations).
