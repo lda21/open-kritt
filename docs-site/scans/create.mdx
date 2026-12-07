@@ -202,6 +202,8 @@ A temporary provider limit moves active work to `rate_limited`. The engine prese
 completed work and returns the scan to `running` when its automatic retry is due. An
 active scan can also move to `paused`; `stopped` and `failed` require an operator to
 resume them. Reaching `jobLimit` also stops a scan after already-started jobs finish;
-raise or remove the limit before resuming it.
+raise or remove the limit before resuming it. The jobs that were not started are listed in
+the scan's [`incomplete_units`](/scan-results/errors-and-re-runs#incomplete-analysis), and
+`configuration.job_limit_action: "complete"` finishes the scan with that list instead.
 
 The following pages break down each part of the form.

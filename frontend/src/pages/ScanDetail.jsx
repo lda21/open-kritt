@@ -434,6 +434,34 @@ export default function ScanDetail() {
           </div>
         )}
 
+        {Array.isArray(scan.incomplete_units) && scan.incomplete_units.length > 0 && (
+          <details
+            style={{
+              marginTop: 14,
+              padding: '10px 12px',
+              borderRadius: 8,
+              color: 'var(--pend)',
+              background: 'var(--pend-bg)',
+              fontSize: 12.5,
+            }}
+          >
+            <summary style={{ cursor: 'pointer' }}>
+              Analysis is incomplete: {scan.incomplete_units.length} unit
+              {scan.incomplete_units.length === 1 ? ' was' : 's were'} not analysed (failed, refused by the provider, or
+              not started). Findings do not cover them.
+            </summary>
+            <ul style={{ margin: '8px 0 0', paddingLeft: 18 }}>
+              {scan.incomplete_units.map((unit, index) => (
+                <li key={`${unit.unit_id}-${index}`}>
+                  <strong>{unit.unit_id}</strong> ({unit.status}
+                  {unit.attempts ? `, ${unit.attempts} attempt${unit.attempts === 1 ? '' : 's'}` : ''}): {unit.scope}
+                  {unit.reason ? ` - ${unit.reason}` : ''}
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
+
         <div
           style={{
             display: 'grid',

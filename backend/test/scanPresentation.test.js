@@ -451,3 +451,51 @@ test('terminal scan cause outranks later cleanup interruptions', () => {
   assert.equal(isDerivativeScanStatusError(cleanup.message), true);
   assert.equal(orderScanErrorsForDisplay([cleanup, terminal])[0], terminal);
 });
+
+test('scan serialization exposes the incomplete-unit list only when the engine recorded it', () => {
+  const base = {
+    id: 59n,
+    workflowId: 2n,
+    postScriptId: 4n,
+    repoFull: 'owner/repo',
+    commitSha: 'HEAD',
+    repoScope: 'full',
+    dependencies: [],
+    configuration: {},
+    model: 'm',
+    harness: 'codex',
+    status: 'completed',
+    agentSkillIds: [],
+    insertedAt: new Date(),
+    updatedAt: new Date(),
+  };
+  const unknown = serializeScan({ ...base, reasoning: null });
+  assert.equal('incomplete_units' in unknown, false);
+  assert.equal('analysis_complete' in unknown, false);
+
+  const complete = serializeScan({ ...base, reasoning: { incomplete_units: [], analysis_complete: true } });
+  assert.deepEqual(complete.incomplete_units, []);
+  assert.equal(complete.analysis_complete, true);
+
+  const unit = {
+    unit_id: 'u-1',
+    scope: 'module A',
+    workflow: 'wf',
+    status: 'refused',
+    reason: 'blocked',
+    attempts: 1,
+  };
+  const incomplete = serializeScan({
+    ...base,
+    reasoning: {
+      code: 'job_limit_reached',
+      incomplete_units: [unit, { unit_id: 'u-2', status: 'weird', attempts: -1 }],
+      analysis_complete: true,
+    },
+  });
+  assert.deepEqual(incomplete.incomplete_units, [
+    unit,
+    { unit_id: 'u-2', scope: '', workflow: null, status: 'failed', reason: '', attempts: 0 },
+  ]);
+  assert.equal(incomplete.analysis_complete, false);
+});

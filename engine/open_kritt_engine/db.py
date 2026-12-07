@@ -10,6 +10,7 @@ from psycopg.types.json import Jsonb
 
 from .artifact_cleanup import POST_WORKSPACE_ID_OFFSET
 from .models import Step, StepResultRow, Workflow
+from .unit_outcomes import ABANDONED_UNIT_PHASES, UNIT_REFUSED_PHASE
 
 RATE_LIMIT_RETRY_BASE_SECONDS = 60.0
 RATE_LIMIT_RETRY_MAX_SECONDS = 10 * 60.0
@@ -372,14 +373,21 @@ class Database:
         scan: dict[str, Any],
         scan_id: int,
         already_started: bool,
+        stop_at_limit: bool = True,
     ) -> bool:
-        """Atomically consume one new logical-job slot for a scan."""
+        """Atomically consume one new logical-job slot for a scan.
+
+        With ``stop_at_limit`` false the caller handles a reached limit itself (the
+        worker lists the units it could not start; see ``finish_scan_at_job_limit``).
+        """
 
         if already_started:
             return True
         limit = scan.get("job_limit")
         started = int(scan.get("jobs_started") or 0)
         if limit is not None and started >= int(limit):
+            if not stop_at_limit:
+                return False
             running = conn.execute(
                 """
                 SELECT count(*) AS count
@@ -760,6 +768,143 @@ class Database:
             (_to_int(row["step_id"]), _to_int(row["prev_id"]), row["prev_table"], int(row["repeat_run"]))
             for row in rows
         }
+
+    def load_abandoned_unit_keys(self, conn, scan_id: int) -> set[tuple[int, int, str | None, int]]:
+        """Keys of unit jobs given up after their retries (failed or refused); never re-queued."""
+
+        rows = conn.execute(
+            """
+            SELECT step_id, coalesce(prev_id, 0) AS prev_id, prev_table, coalesce(repeat_run, 1) AS repeat_run
+            FROM workflows.step_metadata
+            WHERE scan_id = %s
+              AND status = 'failed'
+              AND phase = ANY(%s)
+              AND coalesce(kind, 'step') = 'step'
+            """,
+            (scan_id, list(ABANDONED_UNIT_PHASES)),
+        ).fetchall()
+        return {
+            (_to_int(row["step_id"]), _to_int(row["prev_id"]), row["prev_table"], int(row["repeat_run"]))
+            for row in rows
+        }
+
+    def load_failed_unit_rows(self, conn, scan_id: int) -> list[dict[str, Any]]:
+        """One summary row per job key that failed and never completed.
+
+        ``attempts`` counts the per-attempt failure rows, ``error`` is the job's final
+        error, ``abandoned``/``refused`` tell whether the worker gave the unit up, and
+        ``unit`` is the upstream result row the job was analysing.
+        """
+
+        return conn.execute(
+            """
+            SELECT m.step_id,
+                   coalesce(m.prev_id, 0) AS prev_id,
+                   m.prev_table,
+                   coalesce(m.repeat_run, 1) AS repeat_run,
+                   count(*) FILTER (WHERE m.error LIKE 'attempt %%') AS attempts,
+                   bool_or(m.phase = ANY(%s)) AS abandoned,
+                   bool_or(m.phase = %s) AS refused,
+                   (array_agg(m.error ORDER BY (m.error LIKE 'attempt %%'), m.id DESC))[1] AS error,
+                   max(s.name) AS step_name,
+                   (array_agg(r.json_answer) FILTER (WHERE r.id IS NOT NULL))[1] AS unit
+            FROM workflows.step_metadata m
+            LEFT JOIN public.steps s ON s.id = m.step_id
+            LEFT JOIN workflows.step_results r
+              ON m.prev_table = 'workflows.step_results' AND r.id = m.prev_id
+            WHERE m.scan_id = %s
+              AND m.status = 'failed'
+              AND coalesce(m.kind, 'step') = 'step'
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM workflows.step_metadata c
+                  WHERE c.scan_id = m.scan_id
+                    AND c.step_id = m.step_id
+                    AND coalesce(c.prev_id, 0) = coalesce(m.prev_id, 0)
+                    AND c.prev_table IS NOT DISTINCT FROM m.prev_table
+                    AND coalesce(c.repeat_run, 1) = coalesce(m.repeat_run, 1)
+                    AND c.status = 'completed'
+                    AND coalesce(c.kind, 'step') = 'step'
+              )
+            GROUP BY m.step_id, coalesce(m.prev_id, 0), m.prev_table, coalesce(m.repeat_run, 1)
+            ORDER BY m.step_id, coalesce(m.prev_id, 0), coalesce(m.repeat_run, 1)
+            """,
+            (list(ABANDONED_UNIT_PHASES), UNIT_REFUSED_PHASE, scan_id),
+        ).fetchall()
+
+    def record_scan_analysis_outcome(self, conn, scan_id: int, record: dict[str, Any]) -> None:
+        """Merge ``incomplete_units``/``analysis_complete`` into the scan's reasoning."""
+
+        conn.execute(
+            """
+            UPDATE public.scans
+            SET reasoning = CASE
+                    WHEN jsonb_typeof(reasoning) = 'object' THEN reasoning
+                    ELSE '{}'::jsonb
+                END || %s::jsonb,
+                updated_at = now()
+            WHERE id = %s
+            """,
+            (_json(record), scan_id),
+        )
+
+    def finish_scan_at_job_limit(
+        self,
+        conn,
+        scan_id: int,
+        *,
+        continue_to_post_processing: bool,
+        record: dict[str, Any],
+    ) -> bool:
+        """End workflow analysis of a scan whose job limit is used up.
+
+        Does nothing while step jobs are still running or if the limit is no longer
+        reached (for example after it was raised). Otherwise the scan is stopped (the
+        default, so the limit can be raised and the scan resumed) or, with
+        ``continue_to_post_processing``, moved on to post-processing. Either way the
+        reasoning records the limit and the units that were not analysed.
+        """
+
+        scan = conn.execute(
+            """
+            SELECT id, job_limit, jobs_started
+            FROM public.scans
+            WHERE id = %s
+              AND status IN ('prewarming_cache', 'running')
+            FOR UPDATE
+            """,
+            (scan_id,),
+        ).fetchone()
+        if not scan or scan.get("job_limit") is None:
+            return False
+        limit = int(scan["job_limit"])
+        started = int(scan.get("jobs_started") or 0)
+        if started < limit:
+            return False
+        running = conn.execute(
+            """
+            SELECT count(*) AS count
+            FROM workflows.step_metadata
+            WHERE scan_id = %s
+              AND status = 'running'
+            """,
+            (scan_id,),
+        ).fetchone()
+        if int((running or {}).get("count") or 0) > 0:
+            return False
+        reasoning = {"code": "job_limit_reached", "limit": limit, "used": started, **record}
+        row = conn.execute(
+            """
+            UPDATE public.scans
+            SET status = %s,
+                reasoning = %s,
+                updated_at = now()
+            WHERE id = %s
+            RETURNING id
+            """,
+            ("post_processing" if continue_to_post_processing else "stopped", _json(reasoning), scan_id),
+        ).fetchone()
+        return row is not None
 
     def load_metadata_keys(
         self, conn, scan_id: int, statuses: tuple[str, ...]
@@ -1514,6 +1659,7 @@ class Database:
             scan=scan,
             scan_id=scan_id,
             already_started=previous is not None,
+            stop_at_limit=False,
         ):
             return None
         return self.insert_metadata(
