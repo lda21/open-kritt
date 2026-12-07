@@ -27,6 +27,7 @@ from .prompting import (
     scan_context,
     scan_revision,
 )
+from .result_ordering import finding_order_key, stable_finding_order
 from .runtime_config import runtime_int
 from .schema import EXTRACTOR_HELPER_FIELD, OutputValidationError, output_schema, validate_payload
 from .workspace import (
@@ -181,8 +182,9 @@ def _vuln_item(row: dict[str, Any], *, include_rank: bool = False) -> dict[str, 
 def dedupe_batch(
     vulnerabilities: list[dict[str, Any]], batch_size: int = BATCH_SIZE
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    anchors = [row for row in vulnerabilities if row.get("dedupe_is_canonical") is True]
-    targets = [row for row in vulnerabilities if row.get("dedupe_is_canonical") is None]
+    # Deterministic-order hook: batches must not depend on job completion order.
+    anchors = stable_finding_order([row for row in vulnerabilities if row.get("dedupe_is_canonical") is True])
+    targets = stable_finding_order([row for row in vulnerabilities if row.get("dedupe_is_canonical") is None])
     return anchors, targets[:batch_size]
 
 
@@ -193,7 +195,7 @@ def ranker_batch(
     anchors = [row for row in canonicals if row.get("bounty_rank") is not None]
     anchors.sort(key=lambda row: (_int(row.get("bounty_rank") or 0), _int(row["id"])))
     targets = [row for row in canonicals if row.get("bounty_rank") is None]
-    targets.sort(key=lambda row: (_int(row.get("rank") or 0), _int(row["id"])))
+    targets.sort(key=finding_order_key)  # deterministic-order hook (not completion order)
     return anchors, targets[:batch_size]
 
 
