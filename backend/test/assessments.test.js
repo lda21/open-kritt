@@ -718,6 +718,9 @@ test('serializers return string ids, camelCase fields and safe defaults', () => 
   assert.equal(finding.sourceToolRunId, null);
   assert.equal(finding.validation, null);
   assert.deepEqual(finding.asvsRequirements, []);
+  assert.equal(finding.dedupeDetails, null, 'findings de-duplicated before dedupe_details existed stay readable');
+  const details = { version: 2, member_ids: [6, 7], related: [] };
+  assert.deepEqual(serializeFinding({ id: 6n, assessmentId: 4n, dedupeDetails: details }).dedupeDetails, details);
 
   const requirement = serializeRequirement({
     requirementId: 'V1.2.4',

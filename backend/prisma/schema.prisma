@@ -526,6 +526,7 @@ model AssessmentFinding {
   canonicalId           BigInt?  @map("canonical_id")
   dedupeMethod          String?  @map("dedupe_method")
   dedupeReason          String?  @map("dedupe_reason")
+  dedupeDetails         Json?    @map("dedupe_details")
   validationVerdict     String?  @map("validation_verdict")
   validation            Json?
   cwe                   String?

@@ -22,7 +22,7 @@ FINDING_COLUMNS = (
     "id, assessment_id, source_kind, source_scan_id, source_vulnerability_id, source_workflow_id, "
     "source_workflow_name, source_tool_run_id, finding, fingerprint, cluster_id, is_canonical, canonical_id, "
     "dedupe_method, dedupe_reason, validation_verdict, validation, cwe, cwe_status, asvs_requirements, "
-    "finding_class, impact_level, rank, severity"
+    "finding_class, impact_level, rank, severity, dedupe_details"
 )
 JOB_COLUMNS = (
     "id, assessment_id, stage, target_key, kind, target, status, attempts, available_at, rate_limit_deferrals, "
@@ -58,6 +58,7 @@ FINDING_UPDATE_FIELDS = frozenset(
         "canonical_id",
         "dedupe_method",
         "dedupe_reason",
+        "dedupe_details",
         "validation_verdict",
         "validation",
         "cwe",
@@ -69,7 +70,9 @@ FINDING_UPDATE_FIELDS = frozenset(
         "severity",
     }
 )
-JSON_FIELDS = frozenset({"output_json", "raw_token_usage", "validation", "severity", "finding", "summary", "target"})
+JSON_FIELDS = frozenset(
+    {"output_json", "raw_token_usage", "validation", "severity", "finding", "summary", "target", "dedupe_details"}
+)
 STEP_ANSWER_BATCH = 500
 
 

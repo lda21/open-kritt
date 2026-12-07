@@ -41,7 +41,7 @@ is never rerun and an interrupted engine resumes where it stopped.
 | --- | --- | --- |
 | `collect` | deterministic | Normalizes the member-scan findings into one contract (title, class, CWE, ASVS ids, locations, preconditions). Re-checks that every member scan is still completed and on the same revision. |
 | `tool_normalize` | deterministic | Parses the imported [tool output](/assessments/deterministic-tools) into findings. Secret-bearing fields are removed again before anything is stored. |
-| `dedupe` | model | Merges findings that share one root cause. An exact pass always merges findings with the same fingerprint (normalized path, 10-line bucket, CWE and class; for tool findings also rule, component and version). Candidate groups of up to 25 findings are then confirmed by the model. See [de-duplication](#de-duplication). |
+| `dedupe` | model | Merges genuine duplicates only. An exact pass always merges findings with the same fingerprint (normalized path, 10-line bucket, CWE and class; for tool findings also rule, component and version), and a pre-merge pass merges findings at the same location (lines within 2) with the same known CWE. Candidate groups of up to 25 findings are then sorted by the model into duplicates, control-gap groups and related links, and the engine re-checks every proposed merge. See [de-duplication](#de-duplication). |
 | `validation` | model | One job per de-duplicated finding: an independent validator re-derives the issue from the code. Tool advisories for one component in one manifest share a job (up to 8 per job). |
 | `ranking` | model | Ranks validated findings with the [neutral severity ranker](/severity-ranker/neutral-mode), 20 at a time, into one unique, consecutive order. With the version 2 ranker the engine computes technical severity from CVSS 4.0 base metrics or an explicit rubric and keeps exploitability, confidence and business risk separate; see [evidence-based scoring](/severity-ranker/neutral-mode#evidence-based-scoring-version-2). |
 | `applicability` | model | One job: builds a technology profile and decides for every ASVS section whether it applies. |
@@ -55,7 +55,7 @@ is never rerun and an interrupted engine resumes where it stopped.
 
 | Switch | Effect when `false` |
 | --- | --- |
-| `dedupe` | Only the exact, deterministic pass merges findings. |
+| `dedupe` | Only the deterministic passes (exact fingerprint and pre-merge) merge findings. |
 | `validation` | No finding is validated, so findings stay `not_validated` and block `pass` decisions on the requirements they map to. |
 | `ranking` | Findings are not ranked. |
 | `requirements` | Neither `applicability` nor `requirements` runs. Consolidation still runs, so every requirement is `not_tested` with reason `not_assessed` unless a confirmed finding makes it `fail`. |
@@ -155,9 +155,50 @@ last attempt that cluster is not merged.
 
 Groups larger than 25 are split into blocks that keep findings with the same CWE together.
 
+### Duplicates, control-gap instances and related findings
+
+The model sorts each candidate group into three kinds of relation:
+
+| Relation | Meaning | Effect |
+| --- | --- | --- |
+| Duplicate (`clusters`) | The same weakness at the same sink or location, reported more than once (for example by several workflows, or as a route and the handler it calls). One fix at that place resolves all of them. | Merged into one canonical finding. |
+| Control-gap instance (`control_gap_groups`) | The same missing or misconfigured control at different endpoints or locations, for example a missing anti-forgery check on several forms. | Each instance stays a separate finding with its own validation and severity; the group names the shared control. |
+| Related (`related`) | Separate findings that belong together: a first-party flaw and an advisory for the component it uses (`vulnerability_and_advisory`), one finding enabling another (`chain`), or different advisories for one component (`same_component`). | Linked, not merged. |
+
+**Pre-merge.** Before the model runs, findings in the same file whose primary lines are within
+2 of each other and that have the same known CWE are merged deterministically
+(`dedupeMethod: pre_merge`), unless the post-check below would split them. Component findings
+and findings with an unknown CWE are never pre-merged.
+
+**Post-check.** The engine re-checks every cluster the model proposes and splits it again
+when two members:
+
+- are about different known components;
+- pair a component advisory with a first-party finding (they become a `vulnerability_and_advisory` link);
+- are at different locations and either is a `missing_control` or `insecure_configuration`
+  finding (they become a control-gap group);
+- are at different locations and differ in weakness family or impact class (for example
+  information exposure in one handler and missing authorization in another);
+- are in different files with no shared evidence location (for example reflected and stored
+  cross-site scripting at different sinks);
+- are at the same location but differ in both weakness family and impact class.
+
+Two findings are at the same location when their primary lines in one file are within 5 lines,
+or when one cites the other's primary location in its evidence. A split is recorded on the
+finding (`post_check`, with the reasons), the separated parts are linked as related findings,
+and the finding is flagged for review.
+
+**Traceability.** Each canonical finding stores `dedupeDetails`: every merged member with its
+location and the workflow or tool that reported it, the distinct affected locations, the union
+of impact classes and CWEs, its control-gap group, related findings, post-check decisions and
+the review flag. Non-canonical findings point at their canonical finding. Findings
+de-duplicated before this field existed have `dedupeDetails: null` and render as before.
+
 The report lists every finding merged into a canonical finding under **Merged duplicates**,
-with its title, CWE, source and location, so an issue named only by a merged finding stays
-visible.
+with its title, CWE, source, location and evidence locations, so an issue named only by a
+merged finding stays visible. It also has sections for **Control-gap groups**, **Related
+findings**, and **Affected locations and de-duplication review** (canonical findings with more
+than one location or a review flag).
 
 ## Finding validation
 

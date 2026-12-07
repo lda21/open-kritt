@@ -684,14 +684,21 @@ class AssessmentProcessor:
         if stage == "dedupe":
             findings = self.store.load_findings(conn, assessment_id)
             confirmed: list[dict[str, Any]] = []
+            gap_groups: list[dict[str, Any]] = []
+            related: list[dict[str, Any]] = []
             for job in self.store.load_jobs(conn, assessment_id, "dedupe"):
                 if job.get("kind") == "model" and job["status"] == "completed":
-                    confirmed.extend((job.get("output_json") or {}).get("clusters") or [])
+                    output = job.get("output_json") or {}
+                    confirmed.extend(output.get("clusters") or [])
+                    gap_groups.extend(output.get("control_gap_groups") or [])
+                    related.extend(output.get("related") or [])
             clusters = build_global_clusters(
                 findings,
                 exact=exact_groups(findings),
                 confirmed=confirmed,
                 cluster_prefix=f"assessment-{assessment_id}",
+                control_gap_groups=gap_groups,
+                related=related,
             )
             for finding_id, fields in clusters.items():
                 self.store.update_finding(
@@ -702,6 +709,7 @@ class AssessmentProcessor:
                     is_canonical=fields["is_canonical"],
                     dedupe_method=fields["dedupe_method"],
                     dedupe_reason=fields["dedupe_reason"],
+                    dedupe_details=fields["dedupe_details"],
                 )
         elif stage == "requirements":
             self._consolidate(conn, assessment)
@@ -1104,9 +1112,9 @@ class AssessmentProcessor:
         return ModelJobSpec(
             prompt=build_dedupe_prompt(target_context=target_context(assessment), records=records),
             schema=dedupe_schema(),
-            check=lambda payload, final: {
-                "clusters": validate_dedupe_output(payload, ids=record_ids, components=components, final_attempt=final)
-            },
+            check=lambda payload, final: validate_dedupe_output(
+                payload, ids=record_ids, components=components, final_attempt=final
+            ),
             apply=lambda conn, output: None,
         )
 

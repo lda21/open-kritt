@@ -284,6 +284,224 @@ def test_exact_only_clusters_say_so_and_unknown_ids_are_ignored():
     assert set(clusters) == {1, 2}
 
 
+def csrf(identifier, path, line, *, title="Missing anti-forgery token", summary="A forged request changes state."):
+    return record(
+        identifier,
+        path=path,
+        line=line,
+        cwe="CWE-352",
+        finding_class="missing_control",
+        title=title,
+        summary=summary,
+        vulnerability_type="Cross-site request forgery",
+    )
+
+
+def test_control_gap_instances_at_different_endpoints_are_split_and_grouped():
+    records = [
+        csrf(1, "src/views/profile.py", 40),
+        csrf(2, "src/views/settings.py", 12),
+        csrf(3, "src/views/admin.py", 88),
+    ]
+    clusters = build_global_clusters(
+        records,
+        exact=[[1], [2], [3]],
+        confirmed=[{"ids": [1, 2, 3], "reason": "the same missing anti-forgery middleware"}],
+        cluster_prefix="a1",
+    )
+    assert {clusters[item]["canonical_id"] for item in (1, 2, 3)} == {1, 2, 3}
+    assert all(clusters[item]["dedupe_method"] == "singleton" for item in (1, 2, 3))
+    details = clusters[1]["dedupe_details"]
+    assert details["control_gap_group"]["finding_ids"] == [1, 2, 3]
+    assert details["control_gap_group"]["id"] == clusters[3]["dedupe_details"]["control_gap_group"]["id"]
+    assert details["review"] is True
+    assert details["post_check"][0]["action"] == "split"
+    assert details["post_check"][0]["reasons"] == ["control_gap_instance"]
+
+
+def test_model_control_gap_groups_name_the_control_and_keep_instances_separate():
+    records = [csrf(1, "src/views/profile.py", 40), csrf(2, "src/views/settings.py", 12)]
+    clusters = build_global_clusters(
+        records,
+        exact=[[1], [2]],
+        confirmed=[{"ids": [1], "reason": "alone"}, {"ids": [2], "reason": "alone"}],
+        cluster_prefix="a1",
+        control_gap_groups=[{"ids": [1, 2], "control": "anti-forgery tokens", "reason": "no middleware"}],
+    )
+    assert clusters[1]["canonical_id"] == 1 and clusters[2]["canonical_id"] == 2
+    assert clusters[2]["dedupe_details"]["control_gap_group"]["control"] == "anti-forgery tokens"
+    assert clusters[2]["dedupe_details"]["review"] is False
+
+
+def test_forged_request_to_a_command_endpoint_is_not_merged_with_a_login_form_instance():
+    records = [
+        csrf(1, "src/views/login.py", 20, summary="A forged login request signs the victim in."),
+        csrf(
+            2,
+            "src/views/tools.py",
+            55,
+            summary="A forged request to this endpoint executes arbitrary OS commands on the server.",
+        ),
+    ]
+    clusters = build_global_clusters(
+        records,
+        exact=[[1], [2]],
+        confirmed=[{"ids": [1, 2], "reason": "same missing token"}],
+        cluster_prefix="a2",
+        related=[{"ids": [2, 1], "relation": "chain", "reason": "forgery reaches command execution"}],
+    )
+    assert clusters[1]["canonical_id"] == 1 and clusters[2]["canonical_id"] == 2
+    assert clusters[2]["dedupe_details"]["impact_classes"][0] == "code_execution"
+    assert {"finding_id": 1, "relation": "chain", "reason": "forgery reaches command execution"} in clusters[2][
+        "dedupe_details"
+    ]["related"]
+
+
+def test_first_party_code_injection_and_a_component_advisory_are_linked_not_merged():
+    advisory = component(2, name="example-template", advisory="GHSA-2c3x-4f5g-6h7j")
+    flaw = record(
+        1,
+        path="src/render.py",
+        line=31,
+        cwe="CWE-94",
+        title="Code injection through the template API",
+        summary="User input reaches example-template compile (GHSA-2c3x-4f5g-6h7j); code injection.",
+        vulnerability_type="Code injection",
+    )
+    clusters = build_global_clusters(
+        [flaw, advisory],
+        exact=[[1], [2]],
+        confirmed=[{"ids": [1, 2], "reason": "same advisory"}],
+        cluster_prefix="a3",
+    )
+    assert clusters[1]["canonical_id"] == 1 and clusters[2]["canonical_id"] == 2
+    related = clusters[1]["dedupe_details"]["related"]
+    assert related == [
+        {"finding_id": 2, "relation": "vulnerability_and_advisory", "reason": "vulnerability_and_advisory"}
+    ]
+
+
+def test_reflected_and_stored_cross_site_scripting_at_different_sinks_stay_separate():
+    reflected = record(
+        1, path="src/views/search.py", line=14, cwe="CWE-79", vulnerability_type="Reflected cross-site scripting"
+    )
+    stored = record(
+        2, path="src/views/comments.py", line=90, cwe="CWE-79", vulnerability_type="Stored cross-site scripting"
+    )
+    clusters = build_global_clusters(
+        [reflected, stored],
+        exact=[[1], [2]],
+        confirmed=[{"ids": [1, 2], "reason": "both are XSS"}],
+        cluster_prefix="a4",
+    )
+    assert clusters[1]["canonical_id"] == 1 and clusters[2]["canonical_id"] == 2
+    assert clusters[1]["dedupe_details"]["post_check"][0]["reasons"] == ["different_location"]
+    assert clusters[1]["dedupe_details"]["distinct_locations"] == ["src/views/search.py:14"]
+
+
+def test_information_exposure_and_authorization_at_different_locations_are_split():
+    exposure = record(
+        1,
+        path="src/api/users.py",
+        line=30,
+        cwe="CWE-200",
+        title="Verbose error discloses internal paths",
+        vulnerability_type="Information exposure",
+    )
+    access = record(
+        2,
+        path="src/api/orders.py",
+        line=70,
+        cwe="CWE-862",
+        title="Missing authorization on order lookup",
+        vulnerability_type="Missing authorization",
+    )
+    clusters = build_global_clusters(
+        [exposure, access],
+        exact=[[1], [2]],
+        confirmed=[{"ids": [1, 2], "reason": "same API module"}],
+        cluster_prefix="a5",
+    )
+    assert clusters[1]["canonical_id"] == 1 and clusters[2]["canonical_id"] == 2
+    assert clusters[1]["dedupe_details"]["post_check"][0]["reasons"] == ["different_location_and_impact"]
+    assert clusters[2]["dedupe_details"]["related"][0]["relation"] == "split_for_review"
+
+
+def test_same_location_and_cwe_from_several_analyses_is_pre_merged():
+    first = {**record(1, line=40), "source_workflow_name": "analysis-a"}
+    second = {**record(2, line=41, confidence="high"), "source_workflow_name": "analysis-b"}
+    far = {**record(3, line=60), "source_workflow_name": "analysis-c"}
+    clusters = build_global_clusters([first, second, far], exact=[[1], [2], [3]], confirmed=[], cluster_prefix="a6")
+    assert clusters[1]["canonical_id"] == 2 and clusters[1]["dedupe_method"] == "pre_merge"
+    assert clusters[3]["dedupe_method"] == "singleton"
+    details = clusters[2]["dedupe_details"]
+    assert details["sources"] == ["analysis-a", "analysis-b"]
+    assert [entry["finding_id"] for entry in details["affected_locations"]] == [1, 2]
+    assert clusters[1]["dedupe_details"] == {"version": 2, "canonical_id": 2, "cluster_id": "a6:2"}
+    assert (
+        build_global_clusters([first, second], exact=[[1], [2]], confirmed=[], cluster_prefix="x", pre_merge=False)[1][
+            "dedupe_method"
+        ]
+        == "singleton"
+    )
+
+
+def test_pre_merge_skips_unknown_cwes_and_component_findings():
+    unknown = [record(1, line=40, cwe="CWE-unknown"), record(2, line=41, cwe="CWE-unknown")]
+    clusters = build_global_clusters(unknown, exact=[[1], [2]], confirmed=[], cluster_prefix="p")
+    assert clusters[1]["canonical_id"] != clusters[2]["canonical_id"]
+
+
+def test_merged_duplicates_keep_every_location_and_the_union_of_impacts():
+    first = {**record(1, line=10, cwe="CWE-89"), "source_workflow_name": "analysis-a"}
+    second = {
+        **record(
+            2, path="src/routes.py", line=5, cwe="CWE-89", evidence_locations=["src/routes.py:5", "src/app.py:10"]
+        ),
+        "source_workflow_name": "analysis-b",
+    }
+    clusters = build_global_clusters(
+        [first, second],
+        exact=[[1], [2]],
+        confirmed=[{"ids": [1, 2], "reason": "route and handler of one query"}],
+        cluster_prefix="a8",
+    )
+    canonical = clusters[1]["canonical_id"]
+    details = clusters[canonical]["dedupe_details"]
+    assert clusters[1]["dedupe_method"] == "llm"
+    assert details["distinct_locations"] == ["src/app.py:10", "src/routes.py:5"]
+    assert details["impact_classes"] == ["data_access"]
+    assert details["cwes"] == ["CWE-89"]
+    assert details["review"] is False
+
+
+def test_validate_dedupe_output_returns_groups_and_links_and_checks_their_ids():
+    answer = helper(
+        [{"ids": [1], "reason": "a"}, {"ids": [2], "reason": "b"}, {"ids": [3], "reason": "c"}],
+        control_gap_groups=[{"ids": [2, 1], "control": "anti-forgery tokens", "reason": "shared"}],
+        related=[{"ids": [3, 1], "relation": "chain", "reason": "enables"}],
+    )
+    result = validate_dedupe_output(answer, ids=[1, 2, 3])
+    assert result["control_gap_groups"] == [{"ids": [1, 2], "control": "anti-forgery tokens", "reason": "shared"}]
+    assert result["related"] == [{"ids": [3, 1], "relation": "chain", "reason": "enables"}]
+    bad = helper(
+        [{"ids": [1, 2, 3], "reason": "a"}],
+        related=[{"ids": [1, 9], "relation": "chain", "reason": "unknown"}],
+    )
+    with pytest.raises(AssessmentOutputError) as raised:
+        validate_dedupe_output(bad, ids=[1, 2, 3])
+    assert "related[0] contains unknown ids [9]" in raised.value.errors
+
+
+def test_old_dedupe_outputs_with_only_clusters_still_finalize():
+    records = [record(1, line=10), record(2, line=200, cwe="CWE-22")]
+    clusters = build_global_clusters(
+        records, exact=[[1], [2]], confirmed=[{"ids": [1], "reason": "alone"}], cluster_prefix="old"
+    )
+    assert clusters[1]["dedupe_details"]["control_gap_group"] is None
+    assert clusters[1]["dedupe_details"]["related"] == []
+
+
 # ---------------------------------------------------------------------------
 # Model job
 # ---------------------------------------------------------------------------
@@ -304,14 +522,19 @@ def test_dedupe_prompt_lists_items_without_empty_fields():
     assert dedupe_item(record(3))["trigger_flow"] == '["a", "b"]'
 
 
-def helper(clusters):
-    return {"_kritt_extractor_helper": True, "clusters": clusters}
+def helper(clusters, *, control_gap_groups=(), related=()):
+    return {
+        "_kritt_extractor_helper": True,
+        "clusters": clusters,
+        "control_gap_groups": list(control_gap_groups),
+        "related": list(related),
+    }
 
 
 def test_validate_dedupe_output_accepts_a_full_partition():
     clusters = validate_dedupe_output(
         helper([{"ids": [3, 1], "reason": "same root cause"}, {"ids": [2], "reason": "different flaw"}]), ids=[1, 2, 3]
-    )
+    )["clusters"]
     assert clusters == [{"ids": [1, 3], "reason": "same root cause"}, {"ids": [2], "reason": "different flaw"}]
 
 
@@ -335,13 +558,13 @@ def test_mixed_component_cluster_is_feedback_then_left_unmerged():
     with pytest.raises(AssessmentOutputError) as raised:
         validate_dedupe_output(answer, ids=[1, 2, 3], components=components)
     assert "mixes findings about different components (first-lib, second-lib)" in raised.value.errors[0]
-    clusters = validate_dedupe_output(answer, ids=[1, 2, 3], components=components, final_attempt=True)
+    clusters = validate_dedupe_output(answer, ids=[1, 2, 3], components=components, final_attempt=True)["clusters"]
     assert all(len(cluster["ids"]) == 1 for cluster in clusters)
     allowed = validate_dedupe_output(
         helper([{"ids": [1, 3], "reason": "same"}, {"ids": [2], "reason": "alone"}]),
         ids=[1, 2, 3],
         components=components,
-    )
+    )["clusters"]
     assert allowed[0]["ids"] == [1, 3]
 
 

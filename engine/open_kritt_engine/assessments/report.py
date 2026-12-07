@@ -232,10 +232,37 @@ def _merged_findings(members: list[dict[str, Any]], tool_names: dict[int, str]) 
                 "title": finding.get("title"),
                 "cwe": member.get("cwe"),
                 "location": _finding_location(finding),
+                "evidence_locations": list(finding.get("evidence_locations") or [])[:10],
                 "source": source,
             }
         )
     return out
+
+
+def _dedupe_view(record: dict[str, Any]) -> dict[str, Any] | None:
+    """Traceability of the de-duplication decision for a canonical finding (``None`` before it was recorded)."""
+
+    details = record.get("dedupe_details")
+    if not isinstance(details, dict) or "member_ids" not in details:
+        return None
+    gap = details.get("control_gap_group") if isinstance(details.get("control_gap_group"), dict) else None
+    return {
+        "affected_locations": list(details.get("affected_locations") or []),
+        "distinct_locations": list(details.get("distinct_locations") or []),
+        "impact_classes": list(details.get("impact_classes") or []),
+        "cwes": list(details.get("cwes") or []),
+        "control_gap_group": gap,
+        "related": [item for item in details.get("related") or [] if isinstance(item, dict)],
+        "split_reasons": sorted(
+            {
+                str(reason)
+                for check in details.get("post_check") or []
+                if isinstance(check, dict)
+                for reason in check.get("reasons") or []
+            }
+        ),
+        "review": bool(details.get("review")),
+    }
 
 
 def canonical_findings_section(findings: list[dict[str, Any]], tool_runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -270,6 +297,7 @@ def canonical_findings_section(findings: list[dict[str, Any]], tool_runs: list[d
                 "location": _finding_location(finding),
                 "evidence_locations": list(finding.get("evidence_locations") or [])[:10],
                 "dedupe_method": record.get("dedupe_method"),
+                "dedupe": _dedupe_view(record),
                 "provenance": _provenance(record, members_by_canonical.get(int(record["id"]), []), tool_names),
                 "merged_findings": _merged_findings(members_by_canonical.get(int(record["id"]), []), tool_names),
                 "severity_reasoning": severity.get("reasoning"),
@@ -621,7 +649,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         )
         lines.extend(
             _table(
-                ["Canonical", "Merged finding", "CWE", "Found by", "Location"],
+                ["Canonical", "Merged finding", "CWE", "Found by", "Location", "Evidence"],
                 [
                     [
                         f"#{item['id']} {item.get('title') or ''}",
@@ -629,9 +657,72 @@ def render_markdown(report: dict[str, Any]) -> str:
                         member.get("cwe"),
                         member.get("source"),
                         member.get("location"),
+                        member.get("evidence_locations") or [],
                     ]
                     for item in merged
                     for member in item["merged_findings"]
+                ],
+            )
+        )
+    traced = [item for item in findings["items"] if item.get("dedupe")]
+    gaps: dict[str, dict[str, Any]] = {}
+    for item in traced:
+        gap = item["dedupe"].get("control_gap_group")
+        if gap and gap.get("id"):
+            gaps.setdefault(str(gap["id"]), gap)
+    if gaps:
+        lines.extend(
+            [
+                "### Control-gap groups",
+                "",
+                "One missing or misconfigured control affects several places. Each instance is its own finding "
+                "with its own impact; fixing the shared control resolves the group.",
+                "",
+            ]
+        )
+        lines.extend(
+            _table(
+                ["Group", "Control", "Findings"],
+                [
+                    [gap_id, gap.get("control") or "-", [f"#{value}" for value in gap.get("finding_ids") or []]]
+                    for gap_id, gap in sorted(gaps.items())
+                ],
+            )
+        )
+    related_rows = [
+        [f"#{item['id']}", f"#{link.get('finding_id')}", link.get("relation"), link.get("reason")]
+        for item in traced
+        for link in item["dedupe"].get("related") or []
+        if int(item["id"]) < int(link.get("finding_id") or 0)
+    ]
+    if related_rows:
+        lines.extend(
+            [
+                "### Related findings",
+                "",
+                "Separate findings that belong together (an advisory and a first-party flaw, a chain, the same "
+                "component, or a proposed duplicate the engine split for review).",
+                "",
+            ]
+        )
+        lines.extend(_table(["Finding", "Related to", "Relation", "Reason"], related_rows))
+    spread = [
+        item for item in traced if len(item["dedupe"].get("distinct_locations") or []) > 1 or item["dedupe"]["review"]
+    ]
+    if spread:
+        lines.extend(["### Affected locations and de-duplication review", ""])
+        lines.extend(
+            _table(
+                ["Finding", "Locations", "Impacts", "Split reasons", "Review"],
+                [
+                    [
+                        f"#{item['id']} {item.get('title') or ''}",
+                        item["dedupe"].get("distinct_locations") or [],
+                        item["dedupe"].get("impact_classes") or [],
+                        item["dedupe"].get("split_reasons") or [],
+                        "yes" if item["dedupe"]["review"] else "no",
+                    ]
+                    for item in spread
                 ],
             )
         )
