@@ -544,3 +544,21 @@ model AssessmentJob {
   @@map("assessment_jobs")
   @@schema("workflows")
 }
+
+/// A stored repository-source credential (Azure DevOps PAT), encrypted at rest
+/// with AES-256-GCM. Only key id, nonce, ciphertext and tag are stored; the key
+/// is in a key file outside the database. Never serialize this model.
+model RepositoryCredential {
+  provider   String   @id
+  algorithm  String   @default("aes-256-gcm")
+  keyId      String   @map("key_id")
+  nonce      String
+  ciphertext String
+  authTag    String   @map("auth_tag")
+  allowlist  Json     @default("[]")
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt  DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+
+  @@map("repository_credentials")
+  @@schema("workflows")
+}

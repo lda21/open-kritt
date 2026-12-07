@@ -10,6 +10,7 @@ import {
   validateProspectiveScanRuntimeSettings,
   ValidationError,
 } from '../lib/validation.js';
+import { pinAzureDevOpsRevisions } from '../lib/scanRevisions.js';
 import { assembleScans, assembleScan } from '../lib/repo.js';
 import { repoDisplayName, serializeVulnerability } from '../lib/serialize.js';
 import { SCAN_STATUSES, extractExtraKeys } from '../lib/constants.js';
@@ -686,7 +687,8 @@ router.get('/:id/export', async (req, res, next) => {
 // POST /api/scans — create a scan now or place it behind active scans.
 router.post('/', async (req, res, next) => {
   try {
-    const valid = validateScan(req.body, { localNames: localRepoNames() });
+    // Azure DevOps sources are pinned to their full commit SHA here.
+    const valid = await pinAzureDevOpsRevisions(validateScan(req.body, { localNames: localRepoNames() }));
     await assertModelSelectionAvailable(valid);
     await assertSelectionAvailable(assertModelSelectionAvailable, valid.postProcessingSelection, 'post_processing');
     const codexAccessProgram = validateCodexAccessProgram(req.body, valid.configuration);

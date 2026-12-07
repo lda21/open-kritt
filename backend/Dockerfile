@@ -2,6 +2,10 @@ FROM node:24.1.0-alpine3.20
 
 WORKDIR /app
 
+# git is used only for `git ls-remote` against Azure DevOps (branch/tag listing and
+# ref resolution on the Create Scan page). No repository is cloned here.
+RUN apk add --no-cache git
+
 # Install deps + generate the Prisma client at build time. (The compose file also
 # bind-mounts the source for live editing, with an anonymous volume keeping
 # node_modules, so deps are installed again on first start to be safe.)

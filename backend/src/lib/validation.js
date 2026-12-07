@@ -37,6 +37,7 @@ import {
   multiOutputDepthKey,
   isMultiOutputDepthKey,
 } from './constants.js';
+import { looksLikeAzureDevOpsUrl, parseAzureDevOpsUrl } from './azureDevOps.js';
 import {
   DEFAULT_SEVERITY_RANKER_MODE,
   parseSeverityRankerMode,
@@ -873,6 +874,10 @@ export function validateScanJobLimit(value, field = 'jobLimit') {
   return limit;
 }
 
+// A git ref (branch, tag, refs/heads/..., refs/tags/...) or a commit SHA: no
+// leading '-', whitespace, control or git-special characters.
+const AZURE_DEVOPS_REF_RE = /^(?!-)(?!\/)[^\s\p{Cc}~^:?*[\\]{1,255}(?<!\/)$/u;
+
 // Normalize + validate a single repo reference (the scan target or a dependency).
 // `localNames` is a Set of available local repo folder names (or null to skip the
 // existence check). Pushes precise field errors under `prefix`.
@@ -884,6 +889,16 @@ function normalizeRepoRef(raw, localNames, push, prefix) {
   if (!REPO_KINDS.includes(kind)) {
     push(`${prefix}.kind`, `Repo kind must be one of: ${REPO_KINDS.join(', ')}.`);
     return { kind, repoFull: rawRepoFull, commitSha: commitSha || 'HEAD' };
+  }
+  if (kind === 'remote' && looksLikeAzureDevOpsUrl(rawRepoFull)) {
+    // Azure DevOps: stored as the canonical dev.azure.com URL. A branch/tag here
+    // is pinned to its full commit SHA by the scan route before the scan is saved.
+    const parsed = parseAzureDevOpsUrl(rawRepoFull);
+    if (!parsed.ok) push(`${prefix}.repo_full`, parsed.message);
+    const ref = commitSha || 'HEAD';
+    if (!AZURE_DEVOPS_REF_RE.test(ref) || ref.includes('..') || ref.endsWith('.lock'))
+      push(`${prefix}.commit_sha`, 'Use a branch, tag or full commit SHA.');
+    return { kind, repoFull: parsed.ok ? parsed.canonicalUrl : rawRepoFull, commitSha: ref, provider: 'azure-devops' };
   }
   if (kind === 'remote') {
     const repoFull = normalizeGithubRepo(rawRepoFull);
@@ -1008,6 +1023,7 @@ export function validateScan(body, { localNames = null } = {}) {
     repoKind: target.kind,
     repoFull: target.repoFull,
     commitSha: target.commitSha,
+    repoProvider: target.provider || null,
     repoScope: (body?.repo_scope ?? 'full repository').toString().trim() || 'full repository',
     dependencies, // [{ kind, repoFull, commitSha }]
     configuration,
