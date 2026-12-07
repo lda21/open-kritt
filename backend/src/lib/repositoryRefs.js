@@ -1,8 +1,8 @@
 // Branch/tag listing and ref -> commit resolution for remote repositories.
 //
-// One module with a provider switch: `github` here; other providers (for
-// example Azure DevOps) add their own branch in `providerFor` and in the two
-// provider tables below. Every provider returns the same shapes:
+// One module with a provider switch: `github` (below) and `azure-devops`
+// (repositoryRefsAzureDevOps.js: stored token, allowlist checked first, fails
+// closed). Every provider returns the same shapes:
 //   listRepositoryRefs(repository)   -> { branches: [{name, commit}], tags: [{name, commit}], defaultBranch }
 //   resolveRepositoryRef(repo, ref)  -> { commit (40-hex), ref, kind: 'branch' | 'tag' | 'commit' }
 // Errors are RepositoryRefError with a stable `code` and an HTTP status.
@@ -18,7 +18,9 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
+import { isAzureDevOpsRepository, looksLikeAzureDevOpsUrl } from './azureDevOps.js';
 import { isValidGithubRepoInput, normalizeGithubRepo } from './constants.js';
+import * as azureDevOpsRefs from './repositoryRefsAzureDevOps.js';
 
 export const GIT_TIMEOUT_MS = 20_000;
 export const MAX_LS_REMOTE_BYTES = 16 * 1024 * 1024;
@@ -60,10 +62,14 @@ export function providerFor(repository) {
   const text = typeof repository === 'string' ? repository.trim() : '';
   if (!text) throw new RepositoryRefError('repository_required', 'A repository is required.');
   if (text.length > 500) throw new RepositoryRefError('repository_invalid', 'The repository is too long.');
+  if (isAzureDevOpsRepository(text) || looksLikeAzureDevOpsUrl(text)) {
+    return { provider: 'azure-devops', repoFull: text };
+  }
   if (isValidGithubRepoInput(text)) return { provider: 'github', repoFull: normalizeGithubRepo(text) };
   throw new RepositoryRefError(
     'repository_unsupported',
-    'Use a GitHub repository (owner/repo or https://github.com/owner/repo).'
+    'Use a GitHub repository (owner/repo or https://github.com/owner/repo) or an Azure DevOps repository URL ' +
+      '(https://dev.azure.com/org/project/_git/repo).'
   );
 }
 
@@ -200,17 +206,42 @@ const PROVIDERS = {
   },
 };
 
-export async function listRepositoryRefs(repository, { runGit = defaultRunGit } = {}) {
+export async function listRepositoryRefs(repository, { runGit = defaultRunGit, azureDevOps = azureDevOpsRefs } = {}) {
   const { provider, repoFull } = providerFor(repository);
+  if (provider === 'azure-devops') return azureDevOps.listRepositoryRefs(repoFull);
   return PROVIDERS[provider].list(repoFull, runGit);
+}
+
+/** Check that the repository answers (and, for Azure DevOps, that the stored token and allowlist admit it). */
+export async function testRepositoryConnection(
+  repository,
+  { runGit = defaultRunGit, azureDevOps = azureDevOpsRefs } = {}
+) {
+  const { provider, repoFull } = providerFor(repository);
+  if (provider === 'azure-devops') return azureDevOps.testConnection(repoFull);
+  const refs = await PROVIDERS[provider].list(repoFull, runGit);
+  return { ok: true, ...(refs.defaultBranch ? { defaultBranch: refs.defaultBranch } : {}) };
 }
 
 /**
  * Resolve a branch, tag, full commit SHA or HEAD (the default branch) to one commit.
  * A full commit SHA is returned as given (lower-cased) without a network call.
  */
-export async function resolveRepositoryRef(repository, ref, { kind = null, runGit = defaultRunGit } = {}) {
+export async function resolveRepositoryRef(
+  repository,
+  ref,
+  { kind = null, runGit = defaultRunGit, azureDevOps = azureDevOpsRefs } = {}
+) {
   const { provider, repoFull } = providerFor(repository);
+  if (provider === 'azure-devops') {
+    // The Azure DevOps provider validates the ref itself; a kind hint disambiguates a branch/tag name.
+    const text = typeof ref === 'string' ? ref.trim() : '';
+    const qualified =
+      text && !isFullCommitSha(text) && !text.startsWith('refs/') && (kind === 'branch' || kind === 'tag')
+        ? `refs/${kind === 'branch' ? 'heads' : 'tags'}/${text}`
+        : text;
+    return azureDevOps.resolveRepositoryRef(repoFull, qualified);
+  }
   const text = typeof ref === 'string' && ref.trim() ? ref.trim() : 'HEAD';
   if (isFullCommitSha(text)) return { commit: text.toLowerCase(), ref: text.toLowerCase(), kind: 'commit' };
   if (text !== 'HEAD' && !REF_NAME_RE.test(text)) {

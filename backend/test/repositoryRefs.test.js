@@ -8,6 +8,7 @@ import {
   providerFor,
   RepositoryRefError,
   resolveRepositoryRef,
+  testRepositoryConnection,
 } from '../src/lib/repositoryRefs.js';
 
 const A = 'a'.repeat(40);
@@ -121,4 +122,44 @@ test('resolveRepositoryRef rejects unknown or unsafe refs and maps git failures 
   );
   assert.equal(isFullCommitSha('HEAD'), false);
   assert.equal(isFullCommitSha(A), true);
+});
+
+test('Azure DevOps repositories go to the Azure DevOps provider; a kind hint qualifies the ref', async () => {
+  const ado = 'https://dev.azure.com/contoso/Orders/_git/api';
+  const calls = [];
+  const azureDevOps = {
+    listRepositoryRefs: async (repository) => {
+      calls.push(['list', repository]);
+      return { branches: [], tags: [], defaultBranch: null };
+    },
+    resolveRepositoryRef: async (repository, ref) => {
+      calls.push(['resolve', repository, ref]);
+      return { commit: A, ref, kind: 'branch' };
+    },
+    testConnection: async (repository) => {
+      calls.push(['test', repository]);
+      return { ok: true };
+    },
+  };
+  const runGit = async () => assert.fail('the GitHub git runner is not used for Azure DevOps');
+  assert.equal(providerFor(ado).provider, 'azure-devops');
+  await listRepositoryRefs(ado, { azureDevOps, runGit });
+  await resolveRepositoryRef(ado, 'release', { kind: 'tag', azureDevOps, runGit });
+  await resolveRepositoryRef(ado, 'main', { azureDevOps, runGit });
+  await resolveRepositoryRef(ado, A, { kind: 'branch', azureDevOps, runGit });
+  await testRepositoryConnection(ado, { azureDevOps, runGit });
+  assert.deepEqual(calls, [
+    ['list', ado],
+    ['resolve', ado, 'refs/tags/release'],
+    ['resolve', ado, 'main'],
+    ['resolve', ado, A],
+    ['test', ado],
+  ]);
+  // Lookalike hosts are still routed to the Azure DevOps provider, which refuses them (fail closed).
+  assert.equal(providerFor('https://dev.azure.com.evil.example/x/y/_git/z').provider, 'azure-devops');
+});
+
+test('GitHub connection test lists the refs once', async () => {
+  const result = await testRepositoryConnection('org/repo', { runGit: async () => LS_REMOTE });
+  assert.deepEqual(result, { ok: true, defaultBranch: 'main' });
 });

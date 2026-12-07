@@ -155,6 +155,8 @@ export const api = {
   listRepositoryRefs: (repository) => request('/repositories/refs', { method: 'POST', body: { repository } }),
   resolveRepositoryRef: (repository, ref, kind) =>
     request('/repositories/resolve-ref', { method: 'POST', body: { repository, ref, ...(kind ? { kind } : {}) } }),
+  testRepositoryConnection: (repository) =>
+    request('/repositories/test-connection', { method: 'POST', body: { repository } }),
   // security assessments
   createAssessment: (body) => request('/assessments', { method: 'POST', body }),
   launchAssessment: (body) => request('/assessments/launch', { method: 'POST', body }),
@@ -215,6 +217,10 @@ export const api = {
   // vulnerabilities
   vulnerability: (id) => request(`/vulnerabilities/${id}`),
   updateVulnerability: (id, body) => request(`/vulnerabilities/${id}`, { method: 'PATCH', body }),
+  // Azure DevOps token (write-only) and repository allowlist
+  azureDevOpsSettings: () => request('/settings/azure-devops', { cache: 'no-store' }),
+  saveAzureDevOpsSettings: (body) => request('/settings/azure-devops', { method: 'PUT', body }),
+  removeAzureDevOpsCredential: () => request('/settings/azure-devops', { method: 'DELETE' }),
   // local repos available to scan
   localRepos: () => request('/local-repos'),
   localRepoStats: (name, options) => request(`/local-repos/${encodeURIComponent(name)}/stats`, options),

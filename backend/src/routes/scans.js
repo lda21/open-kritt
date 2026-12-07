@@ -10,6 +10,7 @@ import {
   validateProspectiveScanRuntimeSettings,
   ValidationError,
 } from '../lib/validation.js';
+import { pinAzureDevOpsRevisions } from '../lib/scanRevisions.js';
 import { assembleScans, assembleScan } from '../lib/repo.js';
 import { repoDisplayName, serializeVulnerability } from '../lib/serialize.js';
 import { SCAN_STATUSES, extractExtraKeys } from '../lib/constants.js';
@@ -687,8 +688,9 @@ router.get('/:id/export', async (req, res, next) => {
  * Validate a scan create request and check its model selections against the
  * catalogs (outside any transaction). Returns what insertScan needs.
  */
-export async function prepareScanCreate(body) {
-  const valid = validateScan(body, { localNames: localRepoNames() });
+export async function prepareScanCreate(body, { pinRevisions = pinAzureDevOpsRevisions } = {}) {
+  // Azure DevOps sources are pinned to their full commit SHA here.
+  const valid = await pinRevisions(validateScan(body, { localNames: localRepoNames() }));
   await assertModelSelectionAvailable(valid);
   await assertSelectionAvailable(assertModelSelectionAvailable, valid.postProcessingSelection, 'post_processing');
   const codexAccessProgram = validateCodexAccessProgram(body, valid.configuration);

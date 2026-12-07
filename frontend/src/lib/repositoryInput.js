@@ -1,4 +1,6 @@
-// Repository input helpers shared by the scan and assessment forms.
+// Repository input helpers shared by the scan and assessment forms: GitHub
+// (owner/repo or URL) and Azure DevOps (dev.azure.com / visualstudio.com URL).
+import { looksLikeAzureDevOpsUrl, parseAzureDevOpsUrl } from './azureDevOps.js';
 
 const GITHUB_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\.git)?$/;
 
@@ -21,12 +23,32 @@ export function normalizeGithubRepo(input) {
   }
 }
 
+export function isAzureDevOpsInput(input) {
+  return looksLikeAzureDevOpsUrl(input);
+}
+
 export function isValidRemoteRepo(input) {
+  // An Azure DevOps URL is valid when it passes the strict URL rules.
+  if (looksLikeAzureDevOpsUrl(input)) return parseAzureDevOpsUrl(input).ok;
   return GITHUB_REPO_RE.test(normalizeGithubRepo(input));
 }
 
+// The repository value sent to the API: canonical Azure DevOps URL or GitHub owner/repo.
+export function normalizeRemoteRepo(input) {
+  if (looksLikeAzureDevOpsUrl(input)) {
+    const parsed = parseAzureDevOpsUrl(input);
+    return parsed.ok ? parsed.canonicalUrl : `${input ?? ''}`.trim();
+  }
+  return normalizeGithubRepo(input);
+}
+
 export function formatRemoteRepoInput(input) {
-  return isValidRemoteRepo(input) ? normalizeGithubRepo(input) : input;
+  return isValidRemoteRepo(input) ? normalizeRemoteRepo(input) : input;
+}
+
+export function remoteRepoError(input) {
+  if (looksLikeAzureDevOpsUrl(input)) return parseAzureDevOpsUrl(input).message;
+  return 'Use owner/repo, a GitHub URL or an Azure DevOps URL.';
 }
 
 /** Local repositories as SearchSelect items (id = folder name). */

@@ -1,5 +1,6 @@
 // Pure helpers for the "New assessment" flow and the assessment controls.
 import { combineSeverityRanker } from './severityRanker.js';
+import { normalizeRemoteRepo } from './repositoryInput.js';
 
 export const PORTFOLIO_WORKFLOW = 'external-flow-analysis';
 export const PORTFOLIO_PREFIX = 'security-coverage-';
@@ -147,7 +148,7 @@ export function buildLaunchPayload(form, refs, codexAccessProgram) {
     repository: remote
       ? {
           kind: 'remote',
-          repository: form.repoUrl.trim(),
+          repository: normalizeRemoteRepo(form.repoUrl.trim()),
           ref: form.revision?.ref || form.ref,
           refKind: form.revision?.kind || form.refKind,
           commit: form.revision?.status === 'resolved' ? form.revision.commit : null,

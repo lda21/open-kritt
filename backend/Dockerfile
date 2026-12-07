@@ -2,7 +2,8 @@ FROM node:24.1.0-alpine3.20
 
 WORKDIR /app
 
-# git: `git ls-remote` lists branches/tags and pins a ref to a commit (src/lib/repositoryRefs.js).
+# git is used only for `git ls-remote` (branch/tag listing and ref resolution for GitHub and
+# Azure DevOps, src/lib/repositoryRefs.js). No repository is cloned here.
 RUN apk add --no-cache git
 
 # Install deps + generate the Prisma client at build time. (The compose file also

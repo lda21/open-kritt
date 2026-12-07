@@ -1,9 +1,9 @@
 ---
 title: 'Local vs remote targets'
-description: "Scan a GitHub repository or a folder you've mounted."
+description: "Scan a GitHub or Azure DevOps repository, or a folder you've mounted."
 ---
 
-A scan targets either a **remote** repository (cloned from GitHub) or a **local** one (a
+A scan targets either a **remote** repository (cloned from GitHub or Azure DevOps) or a **local** one (a
 folder you've made available to the engine). Toggle between them at the top of the target
 section.
 
@@ -16,6 +16,12 @@ Choose **Remote** and provide:
 
 The engine clones the repo and checks out that commit, so scans are reproducible against a
 fixed point in history.
+
+For an **Azure DevOps** (Azure Repos) repository, paste its
+`https://dev.azure.com/{organization}/{project}/_git/{repository}` URL instead. The form then
+offers **Test connection**, a branch/tag picker or a specific commit, and pins the scan to the
+resolved commit. It needs a read-only token and repository allowlist in Settings; see
+[Azure DevOps repositories](/scans/azure-devops).
 
 ## Local targets
 
@@ -85,8 +91,9 @@ that point have not been counted or checked for snapshot compatibility.
 
 ### Snapshot a checkout from any Git host
 
-Remote targets are GitHub only. For a repository on another host (for example Azure DevOps,
-GitLab or a self-hosted server), clone it yourself on a trusted host with your own
+Remote targets are GitHub or [Azure DevOps](/scans/azure-devops). For a repository on another
+host (for example GitLab or a self-hosted server), or an Azure DevOps repository you prefer not
+to connect, clone it yourself on a trusted host with your own
 credentials, then export one commit as a clean, immutable snapshot folder:
 
 ```bash

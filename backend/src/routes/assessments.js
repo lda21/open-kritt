@@ -312,7 +312,12 @@ export async function prepareLaunch(body, { resolveRef = resolveRepositoryRef, p
           await resolveRef(launch.repository.repository, launch.repository.ref, { kind: launch.repository.refKind })
         ).commit;
       } catch (error) {
-        if (error instanceof RepositoryRefError) {
+        // RepositoryRefError, GitRemoteError and the Azure DevOps credential/allowlist errors carry a
+        // code and an HTTP status; their messages never contain the token.
+        if (
+          error instanceof RepositoryRefError ||
+          (typeof error?.code === 'string' && Number.isInteger(error?.status))
+        ) {
           throw new ValidationError([{ field: 'repository.ref', message: error.message }]);
         }
         throw error;

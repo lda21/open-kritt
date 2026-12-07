@@ -9,6 +9,7 @@ import {
   ScanRankerModeSection,
   scanLaunchChoiceRequired,
 } from './CreateScan.jsx';
+import { isValidRemoteRepo, normalizeRemoteRepo, remoteRepoError } from '../lib/repositoryInput.js';
 
 describe('scan launch choice', () => {
   it('recognizes only the structured active-scan conflict', () => {
@@ -176,5 +177,23 @@ describe('scan severity ranker mode', () => {
     expect(html).toContain('role="alert"');
     expect(html).toContain('Selected rankers use different modes.');
     expect(html).not.toContain('Follows the selected rankers.');
+  });
+});
+
+describe('remote repository input', () => {
+  it('accepts GitHub and Azure DevOps repositories and sends their canonical form', () => {
+    expect(isValidRemoteRepo('https://github.com/org/repo')).toBe(true);
+    expect(normalizeRemoteRepo('https://github.com/org/repo.git')).toBe('org/repo');
+    expect(isValidRemoteRepo('https://contoso@dev.azure.com/contoso/My%20Project/_git/api')).toBe(true);
+    expect(normalizeRemoteRepo('https://contoso.visualstudio.com/My%20Project/_git/api')).toBe(
+      'https://dev.azure.com/contoso/My%20Project/_git/api'
+    );
+  });
+
+  it('explains why an Azure DevOps URL is refused', () => {
+    expect(isValidRemoteRepo('https://u:pat@dev.azure.com/contoso/p/_git/r')).toBe(false);
+    expect(remoteRepoError('https://u:pat@dev.azure.com/contoso/p/_git/r')).toMatch(/credentials/);
+    expect(remoteRepoError('https://dev.azure.com.evil.example/contoso/p/_git/r')).toMatch(/dev\.azure\.com/);
+    expect(remoteRepoError('gitlab.com/x')).toMatch(/GitHub/);
   });
 });

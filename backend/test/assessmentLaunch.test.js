@@ -455,3 +455,34 @@ test('memberScanBody sends local folders without a commit', () => {
   assert.equal(body.repo_kind, 'local');
   assert.equal('commit_sha' in body, false);
 });
+
+test('prepareLaunch refuses an Azure DevOps repository outside the allowlist and passes its pinned commit on', async () => {
+  const ado = 'https://dev.azure.com/contoso/Orders/_git/api';
+  await assert.rejects(
+    prepareLaunch(launchBody({ repository: { repository: ado, ref: 'main', refKind: 'branch' } }), {
+      resolveRef: async () => {
+        const error = new Error('This repository is not on the Azure DevOps allowlist.');
+        error.code = 'azure_devops_repository_not_allowed';
+        error.status = 403;
+        throw error;
+      },
+      prepareScan: async () => assert.fail('no scan is prepared for a refused repository'),
+    }),
+    (error) =>
+      error instanceof ValidationError &&
+      error.errors[0].field === 'repository.ref' &&
+      /allowlist/.test(error.errors[0].message)
+  );
+  const bodies = [];
+  const result = await prepareLaunch(launchBody({ repository: { repository: ado, ref: 'main', refKind: 'branch' } }), {
+    resolveRef: async (repository, ref, { kind }) => {
+      assert.deepEqual([repository, ref, kind], [ado, 'main', 'branch']);
+      return { commit: SHA, ref: 'main', kind: 'branch' };
+    },
+    prepareScan: fakePrepare(bodies),
+  });
+  assert.equal(result.commit, SHA);
+  // Every member scan body carries the Azure DevOps URL and the pinned commit; prepareScanCreate then
+  // pins (and allowlist-checks) it again through pinAzureDevOpsRevisions like any new scan.
+  assert.ok(bodies.every((body) => body.repo_full === ado && body.commit_sha === SHA));
+});

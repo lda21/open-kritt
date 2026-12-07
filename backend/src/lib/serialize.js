@@ -1,5 +1,6 @@
 // Helpers that turn raw DB rows into the clean JSON shapes the frontend consumes.
 
+import { azureDevOpsDisplayName, isAzureDevOpsRepository } from './azureDevOps.js';
 import {
   normalizeOutputFormat,
   extractExtraKeys,
@@ -229,6 +230,8 @@ export function serializeSeverityRanker(r, { isDefault = false } = {}) {
 export function repoDisplayName(repoFull, repoKind) {
   if (!repoFull) return repoFull;
   if (repoKind === 'local') return repoFull;
+  const azureDevOps = azureDevOpsDisplayName(repoFull);
+  if (azureDevOps) return azureDevOps;
   try {
     const u = new URL(repoFull);
     const segs = u.pathname.split('/').filter(Boolean);
@@ -243,6 +246,12 @@ export function repoDisplayName(repoFull, repoKind) {
   return repoFull;
 }
 
+// The source provider of a repo reference: local, azure-devops or github.
+export function repoProvider(repoFull, repoKind) {
+  if (repoKind === 'local') return 'local';
+  return isAzureDevOpsRepository(repoFull) ? 'azure-devops' : 'github';
+}
+
 // Normalize stored dependencies into [{ kind, repoFull, commitSha, display }].
 function serializeDependencies(scan) {
   const detail = Array.isArray(scan.dependenciesDetail) ? scan.dependenciesDetail : null;
@@ -251,7 +260,13 @@ function serializeDependencies(scan) {
       const kind = d.kind || 'remote';
       const repoFull = d.repo_full ?? d.repoFull ?? '';
       const commitSha = d.commit_sha ?? d.commitSha ?? null;
-      return { kind, repoFull, commitSha, display: repoDisplayName(repoFull, kind) };
+      return {
+        kind,
+        repoFull,
+        commitSha,
+        display: repoDisplayName(repoFull, kind),
+        provider: repoProvider(repoFull, kind),
+      };
     });
   }
   // Legacy text[] — treat each as a remote address.
@@ -362,6 +377,7 @@ export function serializeScan(
     repoFull: scan.repoFull,
     repoKind: scan.repoKind ?? 'remote',
     repoDisplay: repoDisplayName(scan.repoFull, scan.repoKind),
+    repoProvider: repoProvider(scan.repoFull, scan.repoKind ?? 'remote'),
     commitSha: commit,
     commitShort: commit.length > 7 ? commit.slice(0, 7) : commit,
     repoScope: scan.repoScope,

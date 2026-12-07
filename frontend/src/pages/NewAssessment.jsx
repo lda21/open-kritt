@@ -13,6 +13,7 @@ import { Field, FieldError, Input, Label, Pills } from '../components/formContro
 import { reconcileCodexAccessProgram, selectableCodexAccessPrograms } from '../lib/codexAccessPrograms.js';
 import { configuredModelCatalog, configuredModelProviders } from '../lib/modelProviders.js';
 import { requiredScanExtraKeys } from '../lib/scanExtras.js';
+import { isValidRemoteRepo } from '../lib/repositoryInput.js';
 import { useUnsavedChangesPrompt } from '../lib/useUnsavedChangesPrompt.js';
 import {
   DEFAULT_ASSESSMENT_JOB_LIMIT,
@@ -96,6 +97,7 @@ export function launchBlocker(form, refs, { modelValid, missingExtra = [] }) {
   if (form.source === 'new') {
     if (form.repoKind === 'remote') {
       if (!form.repoUrl.trim()) return 'Enter a repository';
+      if (!isValidRemoteRepo(form.repoUrl.trim())) return 'Fix the repository';
       if (!pinnedCommit(form))
         return form.revision?.status === 'resolving' ? 'Resolving revision…' : 'Choose a revision';
     } else if (!form.repoLocal) return 'Select a local repository';

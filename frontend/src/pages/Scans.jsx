@@ -6,7 +6,7 @@ import { usePageChrome } from '../context/ui.jsx';
 import { CardLinkOverlay, Spinner, ErrorState, EmptyState, StatusBadge, Button } from '../components/ui.jsx';
 import LinkifiedText from '../components/LinkifiedText.jsx';
 import { duplicateScanPath } from '../lib/scanDuplication.js';
-import { isScanDeletable } from '../lib/scanPresentation.js';
+import { isScanDeletable, repoSourceLabel } from '../lib/scanPresentation.js';
 import { useModalDialog } from '../lib/useModalDialog.js';
 import {
   providerCapacityAutoscalePresentation,
@@ -301,7 +301,9 @@ function NewScanDialog({ onClose }) {
                         modelOverrideCount
                           ? `${modelOverrideCount} depth override${modelOverrideCount === 1 ? '' : 's'}`
                           : null,
-                        scan.repoKind === 'local' ? 'local snapshot' : null,
+                        scan.repoKind === 'local' || scan.repoProvider === 'azure-devops'
+                          ? repoSourceLabel(scan)
+                          : null,
                         scan.age ? `${scan.age} ago` : null,
                       ]
                         .filter(Boolean)
@@ -488,6 +490,7 @@ function ScanCard({ scan, to, onResume, onToggleError, onDelete, busy, errorExpa
         {modelOverrideCount
           ? ` · ${modelOverrideCount} depth override${modelOverrideCount === 1 ? '' : 's'}`
           : ''} · {scan.repoKind === 'local' ? 'local snapshot' : scan.commitShort}
+        {scan.repoProvider === 'azure-devops' ? ' · Azure DevOps' : ''}
       </div>
 
       {providerAutoscale && (

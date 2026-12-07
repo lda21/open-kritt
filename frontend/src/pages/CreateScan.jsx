@@ -23,14 +23,16 @@ import { useUnsavedChangesPrompt } from '../lib/useUnsavedChangesPrompt.js';
 import { useModalDialog } from '../lib/useModalDialog.js';
 import { useNewestFirst, usePagination } from '../lib/usePagination.js';
 import Pagination from '../components/Pagination.jsx';
-import RepositoryRevisionInput from '../components/RepositoryRevisionInput.jsx';
+// Azure DevOps intake: ADO targets use the shared revision picker and are pinned to the resolved commit.
+import RepositoryRevisionInput, { pinnedCommit, usesRevisionPicker } from '../components/RepositoryRevisionInput.jsx';
 import { Field, FieldError, Input, Label, Pills } from '../components/formControls.jsx';
 import {
   formatRemoteRepoInput,
   isValidRemoteRepo,
   localRepoItems,
   localRepoMeta,
-  normalizeGithubRepo,
+  normalizeRemoteRepo,
+  remoteRepoError,
 } from '../lib/repositoryInput.js';
 import SeverityRankerModeSelector, { SeverityRankerModeBadge } from '../components/SeverityRankerModeSelector.jsx';
 import { DEFAULT_RANKER_MODE, scanRankerModeState, selectedRankerModes } from '../lib/severityRankerMode.js';
@@ -410,7 +412,11 @@ export default function CreateScan() {
   };
 
   const repoUrlValid = isValidRemoteRepo(form.repoUrl.trim());
-  const targetValid = form.repoKind === 'remote' ? repoUrlValid : !!form.repoLocal;
+  // Azure DevOps intake: the target must be pinned to a resolved 40-hex commit.
+  const azureTarget = usesRevisionPicker(form);
+  const azureCommit = azureTarget ? pinnedCommit(form) || '' : '';
+  const targetValid =
+    form.repoKind === 'remote' ? repoUrlValid && (!azureTarget || Boolean(azureCommit)) : !!form.repoLocal;
 
   const dependencyEmpty = (dep) => {
     if ((dep.kind || 'remote') === 'local') return !dep.repo_full;
@@ -431,7 +437,7 @@ export default function CreateScan() {
         (dep.kind || 'remote') === 'remote'
           ? {
               kind: 'remote',
-              repo_full: normalizeGithubRepo(dep.repo_full),
+              repo_full: normalizeRemoteRepo(dep.repo_full),
               commit_sha: `${dep.commit_sha || ''}`.trim() || 'HEAD',
             }
           : { kind: 'local', repo_full: dep.repo_full, commit_sha: null }
@@ -509,8 +515,9 @@ export default function CreateScan() {
       postScriptId: selectedPostScriptIds[0],
       agentSkillIds: form.agentSkillIds,
       repo_kind: form.repoKind,
-      repo_full: form.repoKind === 'remote' ? normalizeGithubRepo(form.repoUrl) : form.repoLocal,
-      commit_sha: form.repoKind === 'remote' ? form.commit_sha.trim() || 'HEAD' : undefined,
+      repo_full: form.repoKind === 'remote' ? normalizeRemoteRepo(form.repoUrl) : form.repoLocal,
+      commit_sha:
+        form.repoKind === 'remote' ? (azureTarget ? azureCommit : form.commit_sha.trim() || 'HEAD') : undefined,
       repo_scope: form.repo_scope,
       dependencies: normalizedDependencies(),
       configuration,
@@ -750,7 +757,7 @@ export default function CreateScan() {
                         }}
                       />
                       {dep.repo_full && !isValidRemoteRepo(dep.repo_full) && (
-                        <FieldError>Use owner/repo or a GitHub URL.</FieldError>
+                        <FieldError>{remoteRepoError(dep.repo_full)}</FieldError>
                       )}
                     </Field>
                     <Field label="commit_sha" small>
