@@ -55,6 +55,7 @@ from .prompting import harness_prompt, native_agent_skills_prompt, render_prompt
 from .provider_credentials import provider_environment
 from .queue import build_pending_jobs, configured_step_ids
 from .runtime_config import runtime_bool, runtime_config_path, runtime_float, runtime_int, runtime_value
+from .scan_admission import claim_scan_options
 from .schema import OutputValidationError, output_schema, validate_payload
 from .storage_cleanup import prune_docker_build_cache, prune_stopped_scan_containers, prune_unused_docker_images
 from .workspace import (
@@ -1001,7 +1002,11 @@ class Worker:
             with self.db.connect() as conn:
                 claim_scans = getattr(self.db, "claim_scans", None)
                 if callable(claim_scans):
-                    scans = claim_scans(conn, max_concurrent_scans=self.runtime_max_concurrent_scans())
+                    scans = claim_scans(
+                        conn,
+                        max_concurrent_scans=self.runtime_max_concurrent_scans(),
+                        **claim_scan_options(getattr(self.config, "data_dir", None)),  # queued-scan admission hook
+                    )
                 else:
                     scan = self.db.claim_scan(conn)
                     scans = [scan] if scan else []
