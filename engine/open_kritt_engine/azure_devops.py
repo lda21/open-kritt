@@ -259,8 +259,10 @@ def load_stored_credential(database_url: str | None = None) -> dict[str, Any] | 
     url = database_url or os.getenv("DATABASE_URL")
     if not url:
         raise AzureDevOpsError("DATABASE_URL is not set, so the Azure DevOps token cannot be read.")
+    from .config import psycopg_database_url
+
     try:
-        with psycopg.connect(url, connect_timeout=10) as conn:
+        with psycopg.connect(psycopg_database_url(url), connect_timeout=10) as conn:
             row = conn.execute(
                 "SELECT algorithm, key_id, nonce, ciphertext, auth_tag, allowlist "
                 "FROM workflows.repository_credentials WHERE provider = %s",

@@ -413,3 +413,30 @@ def _contains(cmd: list[str], sub: list[str]) -> bool:
 def _network_args(cmd: list[str]) -> list[str]:
     index = cmd.index("--network")
     return cmd[index : index + 2]
+
+
+def test_load_stored_credential_strips_prisma_schema_parameter(monkeypatch):
+    """The engine's DATABASE_URL carries Prisma's ?schema=, which libpq rejects."""
+    import sys
+    import types
+
+    seen = {}
+
+    class _Conn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def execute(self, *_args):
+            return types.SimpleNamespace(fetchone=lambda: None)
+
+    def connect(url, **_kwargs):
+        seen["url"] = url
+        return _Conn()
+
+    fake = types.SimpleNamespace(connect=connect, Error=Exception)
+    monkeypatch.setitem(sys.modules, "psycopg", fake)
+    assert azure_devops.load_stored_credential("postgresql://u:p@db:5432/x?schema=public&sslmode=disable") is None
+    assert seen["url"] == "postgresql://u:p@db:5432/x?sslmode=disable"
