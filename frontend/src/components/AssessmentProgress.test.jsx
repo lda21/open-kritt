@@ -64,12 +64,13 @@ describe('AssessmentProgressView', () => {
     expect(markup).toContain('RUN PROGRESS');
     expect(markup).toContain('Refreshes every 20 s');
     expect(markup).toContain('updated 5 s ago');
-    expect(markup).toContain('Known queue drains in ~');
+    expect(markup).toContain('Known work done in');
     expect(markup).toContain('not a finish time');
     expect(markup).toContain('36 waiting');
     expect(markup).toContain('30 of 400 job limit started');
     expect(markup).toContain('job audit log');
-    expect(markup).toContain('BURNDOWN');
+    expect(markup).toContain('How this is measured');
+    expect(markup).toContain('PROGRESS');
     expect(markup).toContain('REMAINING BY SCAN');
   });
 
@@ -111,10 +112,11 @@ describe('AssessmentProgressView', () => {
     expect(markup).toContain('Total duration');
     expect(markup).toContain('2 h 05 min');
     expect(markup).toContain('Show run timeline');
-    expect(markup).not.toContain('Known queue drains');
+    expect(markup).not.toContain('Known work done in');
+    expect(markup).not.toContain('Scans keep adding jobs');
   });
 
-  it('draws a burndown with recorded scope, a labelled projection and the summary figures', () => {
+  it('draws a burn-up with the known total, direct labels, a projection and the summary figures', () => {
     const now = T0 + 30 * MIN;
     const starts = Array.from({ length: 60 }, (_, index) => ({
       id: String(1000 + index),
@@ -158,15 +160,18 @@ describe('AssessmentProgressView', () => {
         now={now}
       />
     );
-    expect(markup).toContain('Known jobs');
-    expect(markup).toContain('Jobs started');
-    expect(markup).toContain('(lower bound)');
-    expect(markup).toContain('projection for currently known work only');
-    expect(markup).toContain('before known-job tracking');
-    expect(markup).toContain('elapsed since the assessment started');
-    expect(markup).toContain('Runners in use');
-    expect(markup).toContain('Peak speed');
-    expect(markup).toContain('Average speed');
+    // Direct labels instead of a legend; the duplicate "jobs started" line is gone.
+    expect(markup).toContain('Known total 88');
+    expect(markup).toContain('Completed 58');
+    expect(markup).toContain('30 left</text>');
+    expect(markup).not.toContain('lower bound');
+    expect(markup).not.toContain('before known-job tracking');
+    expect(markup).toContain('total tracked from here');
+    expect(markup).toMatch(/Done in ~[^<]+ at this speed/);
+    expect(markup).toContain('Scans keep adding jobs, so the total can still grow.');
+    expect(markup).toContain('Runners');
+    expect(markup).toContain('Peak');
+    expect(markup).toContain('Avg');
     expect(markup).toContain('Data table');
   });
 });

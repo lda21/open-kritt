@@ -1,4 +1,4 @@
-// Pure helpers for the burndown chart of a running assessment.
+// Pure helpers for the progress (burn-up) chart of a running assessment.
 //
 // What is known historically, and from where:
 //   completed / failed   `job_finished` audit events (whole run, per minute)
@@ -162,17 +162,62 @@ export function burndownSeries({
 }
 
 /**
- * Straight line from the last known remaining value to zero at `perMinute` jobs a minute.
- * Only for the currently known queue; null when there is nothing to project.
+ * The known-total line as drawable pieces: `observed` runs where a browser sample exists, and
+ * straight `bridge` pieces across the gaps between them (the page was closed; not observed).
+ * Nothing is drawn before the first or after the last observed point.
  */
-export function projectRemaining(points, perMinute) {
+export function scopeSegments(points, key = 'scope') {
+  const runs = [];
+  let run = null;
+  for (const point of Array.isArray(points) ? points : []) {
+    const value = num(point?.[key]);
+    if (value === null) {
+      run = null;
+      continue;
+    }
+    if (!run) {
+      run = [];
+      runs.push(run);
+    }
+    run.push({ at: point.at, value });
+  }
+  const segments = [];
+  runs.forEach((items, index) => {
+    if (index > 0) segments.push({ kind: 'bridge', points: [runs[index - 1].at(-1), items[0]] });
+    segments.push({ kind: 'observed', points: items });
+  });
+  return segments;
+}
+
+/**
+ * Where the work stands at a point: finished (completed + failed), the known total and the gap
+ * between them. Null without a known total.
+ */
+export function standing(point) {
+  if (!point) return null;
+  const completed = num(point.completed);
+  const scope = num(point.scope);
+  if (completed === null || scope === null) return null;
+  const finished = completed + int(point.failed);
+  const total = Math.max(scope, finished);
+  return { at: point.at, completed, failed: int(point.failed), finished, total, remaining: total - finished };
+}
+
+/**
+ * Burn-up projection: finished jobs rising from the last point to the currently known total at
+ * `perMinute` jobs a minute. Only for the work known now; null when there is nothing to project.
+ */
+export function projectBurnup(points, perMinute) {
   const speed = num(perMinute);
-  const last = Array.isArray(points) && points.length ? points[points.length - 1] : null;
-  if (!last || speed === null || speed <= 0) return null;
-  const value = num(last.remaining);
-  if (value === null || value <= 0) return null;
-  const minutes = value / speed;
-  return { from: { at: last.at, value }, to: { at: last.at + minutes * MINUTE, value: 0 }, minutes };
+  const last = Array.isArray(points) && points.length ? standing(points[points.length - 1]) : null;
+  if (!last || speed === null || speed <= 0 || last.remaining <= 0) return null;
+  const minutes = last.remaining / speed;
+  return {
+    from: { at: last.at, value: last.finished },
+    to: { at: last.at + minutes * MINUTE, value: last.total },
+    minutes,
+    remaining: last.remaining,
+  };
 }
 
 /** The projection cut at `maxAt` (value interpolated), with `clipped` set when it was cut. */
@@ -181,18 +226,38 @@ export function clipProjection(projection, maxAt) {
   if (projection.to.at <= maxAt) return { ...projection, clipped: false };
   const { from, to } = projection;
   const share = (maxAt - from.at) / (to.at - from.at);
-  return { ...projection, to: { at: maxAt, value: from.value * (1 - share) }, clipped: true };
+  return { ...projection, to: { at: maxAt, value: from.value + (to.value - from.value) * share }, clipped: true };
 }
 
 /**
  * The right edge of the time axis: the end of the data, extended for the projection by at
- * most half the elapsed time (at least 15 minutes), so a far-off projection cannot squash
- * the history into a corner.
+ * most twice the elapsed time (at least 15 minutes). A projection that ends within that room
+ * is shown whole; a longer one is cut at the edge, so it cannot squash the history.
  */
 export function chartTimeEnd(from, until, projection) {
   if (!projection) return until;
-  const room = Math.max(15 * MINUTE, 0.5 * (until - from));
+  const room = Math.max(15 * MINUTE, 2 * (until - from));
   return Math.max(until, Math.min(projection.to.at, until + room));
+}
+
+/**
+ * Vertical positions for direct labels: each wants `want` (px), they keep their order, stay at
+ * least `gap` apart and inside [top, bottom]. Returns the positions in the input order.
+ */
+export function spreadLabels(wants, { gap = 18, top = 0, bottom = Infinity } = {}) {
+  const order = wants.map((want, index) => ({ want, index })).sort((a, b) => a.want - b.want);
+  const placed = order.map((item) => item.want);
+  for (let index = 0; index < placed.length; index += 1) {
+    placed[index] = Math.max(placed[index], top, index ? placed[index - 1] + gap : -Infinity);
+  }
+  for (let index = placed.length - 1; index >= 0; index -= 1) {
+    placed[index] = Math.min(placed[index], bottom, index < placed.length - 1 ? placed[index + 1] - gap : Infinity);
+  }
+  const out = new Array(wants.length);
+  order.forEach((item, index) => {
+    out[item.index] = placed[index];
+  });
+  return out;
 }
 
 const NICE_STEPS = [1, 2, 2.5, 5, 10];
@@ -229,6 +294,12 @@ export function formatElapsed(ms) {
   const rest = minutes - hours * 60;
   if (hours >= 48 && rest === 0) return `${Math.floor(hours / 24)} d${hours % 24 ? ` ${hours % 24} h` : ''}`;
   return rest ? `${hours} h ${String(rest).padStart(2, '0')}` : `${hours} h`;
+}
+
+/** Whole job counts with thousands grouping ("1,157"); "—" when unknown. */
+export function formatCount(value) {
+  const number = num(value);
+  return number === null ? '—' : Math.round(number).toLocaleString('en-US');
 }
 
 // ---------------------------------------------------------------------------

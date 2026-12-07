@@ -9,15 +9,19 @@ import {
   countsAt,
   cumulativeBuckets,
   elapsedTicks,
+  formatCount,
   formatElapsed,
   knownWork,
   niceTicks,
   peakSpeedFromSamples,
   peakSpeedFromTimeline,
-  projectRemaining,
+  projectBurnup,
   remainingRows,
   runnersInUse,
   sampleAt,
+  scopeSegments,
+  spreadLabels,
+  standing,
 } from './burndown.js';
 
 const MIN = 60_000;
@@ -154,32 +158,119 @@ describe('burndownSeries', () => {
   });
 });
 
-describe('projection', () => {
-  const points = [{ at: T0, remaining: 40 }];
+describe('known-total line across sampling gaps', () => {
+  const point = (minute, scope) => ({ at: T0 + minute * MIN, scope });
 
-  it('draws the known queue to zero at the current speed', () => {
-    const projection = projectRemaining(points, 4);
+  it('keeps observed runs and bridges the gaps between them', () => {
+    const points = [
+      point(0, null),
+      point(1, null),
+      point(2, 100),
+      point(3, 102),
+      point(4, null),
+      point(5, null),
+      point(6, 110),
+      point(7, null),
+      point(8, 115),
+      point(9, 116),
+    ];
+    const segments = scopeSegments(points);
+    expect(segments.map((segment) => segment.kind)).toEqual(['observed', 'bridge', 'observed', 'bridge', 'observed']);
+    expect(segments[0].points.map((p) => p.value)).toEqual([100, 102]);
+    // A bridge runs from the last observed value before the gap to the first one after it.
+    expect(segments[1].points).toEqual([
+      { at: T0 + 3 * MIN, value: 102 },
+      { at: T0 + 6 * MIN, value: 110 },
+    ]);
+    // A single observed point is still its own run.
+    expect(segments[2].points).toEqual([{ at: T0 + 6 * MIN, value: 110 }]);
+    expect(segments[4].points.at(-1)).toEqual({ at: T0 + 9 * MIN, value: 116 });
+  });
+
+  it('draws nothing before the first or without any observation', () => {
+    expect(scopeSegments([point(0, null), point(1, null)])).toEqual([]);
+    expect(scopeSegments([point(0, null), point(1, 5)])).toEqual([
+      { kind: 'observed', points: [{ at: T0 + MIN, value: 5 }] },
+    ]);
+    expect(scopeSegments(null)).toEqual([]);
+  });
+
+  it('bridges the gaps of a series with three short sampling windows', () => {
+    const timeline = addAuditEvents(
+      emptyTimeline(),
+      'scan:1',
+      Array.from({ length: 150 }, (_, index) => finished(T0 + index * MIN + 1000)),
+      { now: T0 + 999 * MIN }
+    );
+    const window = (fromMinute) =>
+      Array.from({ length: 10 }, (_, index) => ({
+        at: T0 + (fromMinute + index) * MIN,
+        done: fromMinute + index,
+        failed: 0,
+        remaining: 300 - (fromMinute + index),
+      }));
+    const samples = [...window(90), ...window(112), ...window(140)];
+    const series = burndownSeries({ timeline, samples, start: T0, now: T0 + 150 * MIN });
+    const segments = scopeSegments(series.points);
+    expect(segments.map((segment) => segment.kind)).toEqual(['observed', 'bridge', 'observed', 'bridge', 'observed']);
+    expect(segments[0].points[0].at).toBe(series.observedFrom);
+    // Completed comes from the audit log and is continuous.
+    expect(series.points.every((p) => p.completed !== null)).toBe(true);
+  });
+});
+
+describe('burn-up projection', () => {
+  const points = [{ at: T0, completed: 50, failed: 2, scope: 92 }];
+
+  it('reads where the work stands', () => {
+    expect(standing(points[0])).toEqual({ at: T0, completed: 50, failed: 2, finished: 52, total: 92, remaining: 40 });
+    expect(standing({ at: T0, completed: 5, scope: null })).toBeNull();
+    // A sample taken a moment before more jobs finished never shows a negative gap.
+    expect(standing({ at: T0, completed: 10, failed: 0, scope: 8 })).toMatchObject({ total: 10, remaining: 0 });
+  });
+
+  it('rises from the finished jobs to the known total at the current speed', () => {
+    const projection = projectBurnup(points, 4);
     expect(projection.minutes).toBe(10);
-    expect(projection.to).toEqual({ at: T0 + 10 * MIN, value: 0 });
-    expect(projectRemaining(points, 0)).toBeNull();
-    expect(projectRemaining([{ at: T0, remaining: 0 }], 4)).toBeNull();
-    expect(projectRemaining([{ at: T0, remaining: null }], 4)).toBeNull();
+    expect(projection.remaining).toBe(40);
+    expect(projection.from).toEqual({ at: T0, value: 52 });
+    expect(projection.to).toEqual({ at: T0 + 10 * MIN, value: 92 });
+    expect(projectBurnup(points, 0)).toBeNull();
+    expect(projectBurnup([{ at: T0, completed: 92, failed: 0, scope: 92 }], 4)).toBeNull();
+    expect(projectBurnup([{ at: T0, completed: 5, scope: null }], 4)).toBeNull();
   });
 
   it('is clipped at the chart edge with the value interpolated', () => {
-    const projection = projectRemaining(points, 4);
+    const projection = projectBurnup(points, 4);
     const clipped = clipProjection(projection, T0 + 5 * MIN);
     expect(clipped.clipped).toBe(true);
-    expect(clipped.to).toEqual({ at: T0 + 5 * MIN, value: 20 });
+    expect(clipped.to).toEqual({ at: T0 + 5 * MIN, value: 72 });
     expect(clipProjection(projection, T0 + 60 * MIN).clipped).toBe(false);
   });
 
-  it('extends the time axis by at most half the elapsed time', () => {
+  it('extends the time axis by at most twice the elapsed time', () => {
     const far = { to: { at: T0 + 100 * 60 * MIN } };
-    expect(chartTimeEnd(T0, T0 + 60 * MIN, far)).toBe(T0 + 90 * MIN);
-    expect(chartTimeEnd(T0, T0 + 10 * MIN, far)).toBe(T0 + 25 * MIN);
-    expect(chartTimeEnd(T0, T0 + 60 * MIN, { to: { at: T0 + 70 * MIN } })).toBe(T0 + 70 * MIN);
+    expect(chartTimeEnd(T0, T0 + 60 * MIN, far)).toBe(T0 + 180 * MIN);
+    expect(chartTimeEnd(T0, T0 + 5 * MIN, far)).toBe(T0 + 20 * MIN);
+    // 2 h 35 elapsed and 3 h 15 to go: the end of the projection is visible.
+    const realistic = { to: { at: T0 + (155 + 195) * MIN } };
+    expect(chartTimeEnd(T0, T0 + 155 * MIN, realistic)).toBe(T0 + 350 * MIN);
     expect(chartTimeEnd(T0, T0 + 60 * MIN, null)).toBe(T0 + 60 * MIN);
+  });
+});
+
+describe('direct labels', () => {
+  it('keeps labels apart, in order and inside the plot', () => {
+    expect(spreadLabels([10, 100, 200], { gap: 18 })).toEqual([10, 100, 200]);
+    expect(spreadLabels([50, 55, 60], { gap: 18, top: 0, bottom: 300 })).toEqual([50, 68, 86]);
+    expect(spreadLabels([290, 295], { gap: 18, top: 0, bottom: 300 })).toEqual([282, 300]);
+    // Input order is kept in the output even when the wanted positions are not sorted.
+    expect(spreadLabels([60, 50], { gap: 18 })).toEqual([68, 50]);
+  });
+
+  it('groups thousands', () => {
+    expect(formatCount(1157)).toBe('1,157');
+    expect(formatCount(null)).toBe('—');
   });
 });
 
