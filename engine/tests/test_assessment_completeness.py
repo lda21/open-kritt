@@ -337,3 +337,96 @@ def test_report_computes_completeness_when_the_collect_output_has_none(repo, tmp
     report_job = next(job for job in store.jobs if job["stage"] == "report" and job["kind"] == "deterministic")
     processor._run_report(store.assessments[1], report_job)
     assert store.assessments[1]["report"]["analysis_completeness"]["status"] == "complete"
+
+
+# -- the scan side's own record (engine/open_kritt_engine/unit_outcomes.py) -----
+
+
+def _scan_side_reasoning(*, job_limited: bool):
+    """``scans.reasoning`` exactly as the scan worker writes it."""
+
+    from types import SimpleNamespace
+
+    from open_kritt_engine.unit_outcomes import analysis_record, failed_unit_entry, not_started_entry
+
+    failed = failed_unit_entry(
+        {
+            "unit": {"unit_id": "inv-3", "unit_scope": "src/payments", "unit_locations": "src/payments/api.py"},
+            "step_name": "Analyse unit",
+            "step_id": 4,
+            "prev_id": 12,
+            "repeat_run": 1,
+            "error": "invalid_output: answer did not match the schema",
+            "attempts": 3,
+            "refused": False,
+        },
+        workflow_name="coverage",
+    )
+    refused = failed_unit_entry(
+        {"unit": {"unit_id": "inv-4"}, "step_name": "Analyse unit", "step_id": 4, "prev_id": 13, "refused": True},
+        workflow_name="coverage",
+    )
+    entries = [failed, refused]
+    if job_limited:
+        job = SimpleNamespace(
+            step=SimpleNamespace(id=4, name="Analyse unit", depth=1),
+            state=SimpleNamespace(prev_id=14, output={"unit_id": "inv-5", "unit_scope": "src/admin"}, repeat_run=1),
+        )
+        entries.append(not_started_entry(job, workflow_name="coverage", reason="the scan's job limit was reached"))
+        return {"code": "job_limit_reached", "limit": 5, "used": 5, **analysis_record(entries)}
+    return analysis_record(entries)
+
+
+def test_scan_side_record_is_read_from_reasoning():
+    reasoning = _scan_side_reasoning(job_limited=False)
+    reported = reported_analysis_completeness(scan(reasoning=reasoning))
+    assert reported["source"] == "reasoning"
+    assert reported["analysis_complete"] is False
+    result = scan_completeness(scan(reasoning=reasoning), workflow_name="coverage", step_gaps=[])
+    assert result["status"] == "incomplete"
+    assert [(item["unit_id"], item["status"]) for item in result["units"]] == [
+        ("inv-3", "failed"),
+        ("inv-4", "refused"),
+    ]
+    assert result["units"][0]["scope"].startswith("src/payments")
+    assert result["units"][0]["attempts"] == 3
+
+
+def test_scan_side_empty_record_is_complete():
+    from open_kritt_engine.unit_outcomes import analysis_record
+
+    result = scan_completeness(scan(reasoning=analysis_record([])), workflow_name="coverage", step_gaps=[])
+    assert result["status"] == "complete"
+
+
+def test_job_limited_scan_completed_with_its_not_started_units_has_no_placeholder():
+    result = scan_completeness(
+        scan(reasoning=_scan_side_reasoning(job_limited=True)), workflow_name="coverage", step_gaps=[]
+    )
+    assert result["status"] == "incomplete"
+    assert [(item["unit_id"], item["status"]) for item in result["units"]] == [
+        ("inv-3", "failed"),
+        ("inv-4", "refused"),
+        ("inv-5", "not_started"),
+    ]
+    assert "the scan's job limit was reached" in result["signals"]
+    assert not any("status is" in signal for signal in result["signals"])
+
+
+def test_assessment_accepts_a_job_limited_completed_scan_and_marks_it_incomplete(repo, tmp_path):
+    store = make_store()
+    store.scans[11]["workflow_id"] = 7
+    store.scans[11]["status"] = "completed"
+    store.scans[11]["reasoning"] = _scan_side_reasoning(job_limited=True)
+    store.workflow_names[7] = "coverage"
+    processor, _ = make_processor(store, repo, tmp_path)
+    run_until_idle(processor, store, default_harness())
+
+    assessment = store.assessments[1]
+    assert assessment["status"] == "completed", assessment["error"]
+    section = assessment["report"]["analysis_completeness"]
+    assert section["status"] == "incomplete"
+    assert section["incomplete_scan_ids"] == [11]
+    assert section["unit_counts"] == {"failed": 1, "not_started": 1, "refused": 1}
+    assert assessment["report"]["assurance"]["established"] is False
+    assert "src/admin" in assessment["report_markdown"]

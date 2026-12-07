@@ -248,7 +248,11 @@ def scan_completeness(
     limit_unit = _job_limit_unit(scan, workflow_name)
     if limit_unit is not None:
         signals.append("the scan's job limit was reached")
-        units.append(limit_unit)
+        # A scan that lists its not-started units (for example one finished with
+        # ``job_limit_action: complete``) already names them; the placeholder is only
+        # for scans that record the limit without the units.
+        if not any(unit["status"] == "not_started" for unit in units):
+            units.append(limit_unit)
     scan_status = scan.get("status")
     if scan_status != "completed":
         signals.append(f"the scan status is {scan_status or 'unknown'}, not completed")
