@@ -32,9 +32,11 @@ creating, stopping and resuming an assessment is done through the API.
 Open an assessment to see:
 
 - **Summary**: the assurance statement (shown in red while assurance is not established, with
-  the outcome, the reasons and the limitations), requirement status counts, findings by
-  verdict, a per-chapter table, the member scans and imported tool runs, and the model
-  configuration.
+  the outcome, the reasons and the limitations), a warning banner when analysis coverage is
+  incomplete or unknown (see [Analysis completeness](#analysis-completeness)), requirement
+  status counts, findings by verdict, a per-chapter table, the analysis completeness of each
+  member scan with the units that were not analysed, the member scans and imported tool runs,
+  and the model configuration.
 - **Findings**: the ranked findings with filters for verdict, impact level and text. Expand a
   row for the summary, verdict and severity reasoning, recommendation, location, CWE, which
   workflows, tools and scans reported it, and the findings merged into it.
@@ -461,12 +463,42 @@ evidence copy (up to 512 MiB). Local repositories are scanned as snapshots witho
 so the report identifies them by this digest, for example "local snapshot (content SHA-256
 3f2a…)". Scans of a Git repository carry their commit.
 
+## Analysis completeness
+
+A scan can finish while some of its analysis units failed, were refused by the model provider
+or never started (for example after the scan's job limit). The `collect` stage records, for
+every member scan, whether its analysis is:
+
+| Status | Meaning |
+| --- | --- |
+| `complete` | The scan reports that every analysis unit completed, and nothing on record contradicts it. |
+| `incomplete` | At least one unit failed, was refused or was not started, or the scan says its analysis is not complete. |
+| `unknown` | The scan does not record whether every unit completed (older scans). Unknown is never treated as complete. |
+
+Sources, combined: the scan's own `analysis_complete` and `incomplete_units` report when it has
+one; analysis steps whose every attempt failed or was blocked by the provider's safety policy;
+a job limit that stopped the scan; a scan status other than `completed`.
+
+The report's `analysis_completeness` section (JSON and Markdown) gives the overall status and
+statement, the status of each scan and workflow, and every unit not analysed with its scope,
+status (`failed`, `refused`, `not_started`), attempts and reason. When any member scan is
+incomplete or unknown:
+
+- the assurance statement is withheld ("Comprehensive assurance is NOT established") and the
+  first reason names the affected scans;
+- a caveat next to the requirement summary says that `pass` and `not applicable` decisions may
+  depend on scopes that were not analysed.
+
+Complete analysis only means the automated analysis ran to completion; static analysis alone is
+never comprehensive assurance.
+
 ## The assurance statement
 
 The report says that the assessed requirements are fully covered **only** when all of these
 hold:
 
 - the engine could read the code;
+- every member scan's analysis is complete;
 - every applicable requirement at the selected level is `pass` or `fail`, and none is
   `not_tested`;
 - every `pass` and `fail` decision has verified evidence;
