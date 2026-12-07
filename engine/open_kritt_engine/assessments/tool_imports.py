@@ -29,6 +29,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import posixpath
 import re
 from dataclasses import dataclass, field
@@ -521,6 +522,51 @@ def _sarif_text(value: Any) -> str:
     return str(value or "")
 
 
+# Compiler-hosted analyzers (Roslyn: `dotnet build` error logs) report every diagnostic. For those runs only
+# security-relevant results are imported: a rule id with one of these prefixes, a rule or result in the
+# "Security" category or tagged security/SDL, or one that carries a CWE. The skipped ones are counted in
+# the run summary. OPENKRITT_SARIF_SECURITY_RULES (comma-separated prefixes) replaces the default prefixes;
+# OPENKRITT_SARIF_COMPILER_FILTER=off imports everything.
+DEFAULT_COMPILER_SECURITY_PREFIXES = (
+    "SCS",  # Security Code Scan
+    "SEC",  # SecurityCodeScan-style ids and Puma Scan
+    "CA23",  # .NET analyzers: insecure deserialization and related (CA2300 to CA2399)
+    "CA3",  # .NET analyzers: injection and cryptography (CA3001 to CA3147)
+    "CA5",  # .NET analyzers: security rules (CA5350 to CA5405)
+    "CA2100",
+    "CA2109",
+    "CA2119",
+    "CA2153",
+)
+_COMPILER_TOOL_RE = re.compile(r"compiler|roslyn|\.net", re.IGNORECASE)
+
+
+def _compiler_security_prefixes() -> tuple[str, ...]:
+    configured = os.environ.get("OPENKRITT_SARIF_SECURITY_RULES", "")
+    prefixes = tuple(item.strip() for item in configured.split(",") if item.strip())
+    return prefixes or DEFAULT_COMPILER_SECURITY_PREFIXES
+
+
+def _compiler_filter_enabled(driver_name: str) -> bool:
+    if os.environ.get("OPENKRITT_SARIF_COMPILER_FILTER", "").strip().lower() == "off":
+        return False
+    return bool(_COMPILER_TOOL_RE.search(driver_name))
+
+
+def _security_relevant(rule_id: str, rule: dict[str, Any], result: dict[str, Any], cwes: list[str]) -> bool:
+    if cwes or rule_id.upper().startswith(tuple(prefix.upper() for prefix in _compiler_security_prefixes())):
+        return True
+    for holder in (result.get("properties"), rule.get("properties")):
+        if not isinstance(holder, dict):
+            continue
+        if str(holder.get("category") or "").strip().lower() == "security":
+            return True
+        tags = holder.get("tags")
+        if isinstance(tags, list) and any(str(tag).strip().lower() in {"security", "sdl"} for tag in tags):
+            return True
+    return False
+
+
 def _parse_sarif(raw: Any, *, category: str, tool_name: str, tool_version: str, target_root: str | None):
     if not isinstance(raw, dict) or not isinstance(raw.get("runs"), list):
         raise ToolImportError("SARIF content must be an object with a runs array")
@@ -531,6 +577,7 @@ def _parse_sarif(raw: Any, *, category: str, tool_name: str, tool_version: str, 
     rule_count = 0
     artifact_count = 0
     skipped = {"passed": 0, "suppressed": 0}
+    non_security: dict[str, int] = {}
     tools: list[str] = []
     for run in raw["runs"]:
         if not isinstance(run, dict):
@@ -539,6 +586,7 @@ def _parse_sarif(raw: Any, *, category: str, tool_name: str, tool_version: str, 
         run_tool = str(driver.get("name") or tool_name or "sarif")
         run_version = str(driver.get("semanticVersion") or driver.get("version") or tool_version or "")
         tools.append(f"{run_tool} {run_version}".strip())
+        filter_compiler = _compiler_filter_enabled(str(driver.get("name") or ""))
         rules = [rule for rule in driver.get("rules") or [] if isinstance(rule, dict)]
         for extension in (run.get("tool") or {}).get("extensions") or []:
             if isinstance(extension, dict):
@@ -583,6 +631,9 @@ def _parse_sarif(raw: Any, *, category: str, tool_name: str, tool_version: str, 
             rule_title = _sarif_text(rule.get("shortDescription")) or str(rule.get("name") or rule_id)
             message = _sarif_text(result.get("message"))
             cwes = _sarif_rule_cwes(rule, result)
+            if filter_compiler and not _security_relevant(rule_id, rule, result, cwes):
+                non_security[rule_id] = non_security.get(rule_id, 0) + 1
+                continue
             if category == "secrets":
                 finding_class, cwe = "insecure_configuration", SECRET_CWE
                 vulnerability_type = "hard-coded secret"
@@ -639,7 +690,12 @@ def _parse_sarif(raw: Any, *, category: str, tool_name: str, tool_version: str, 
         "tools": tools,
         "rule_count": rule_count,
         "files_scanned": artifact_count or None,
-        "skipped": skipped,
+        "skipped": {**skipped, "non_security": sum(non_security.values())} if non_security else skipped,
+        **(
+            {"non_security_rules": dict(sorted(non_security.items(), key=lambda item: (-item[1], item[0]))[:20])}
+            if non_security
+            else {}
+        ),
     }
     return findings, summary
 
