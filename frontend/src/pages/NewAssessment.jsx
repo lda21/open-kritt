@@ -21,14 +21,17 @@ import {
   DEFAULT_SCAN_JOB_LIMIT,
   EMPTY_DEPLOYMENT,
   EXPOSURE_OPTIONS,
+  baseWorkflowName,
   buildExistingPayload,
   buildLaunchPayload,
   groupScansByRevision,
   isPortfolioWorkflow,
   isPositiveIntegerText,
   neutralPreset,
+  duplicateVersionNames,
   orderedWorkflows,
   portfolioWorkflowIds,
+  splitWorkflowVersions,
   scanGroupKey,
   scanSelectionProblem,
 } from '../lib/assessmentLaunch.js';
@@ -434,58 +437,14 @@ export default function NewAssessment() {
 
           {form.source === 'new' && (
             <>
-              {label('PORTFOLIO', `${selectedWorkflows.length} of ${workflows.length} selected`)}
-              <div style={{ display: 'flex', gap: 14, marginBottom: 8, fontSize: 12.5 }}>
-                <LinkButton onClick={() => set({ workflowIds: portfolioIds })}>
-                  Select all assessment workflows ({portfolioIds.length})
-                </LinkButton>
-                <LinkButton onClick={() => set({ workflowIds: [] })}>Clear</LinkButton>
-              </div>
-              <div
-                role="group"
-                aria-label="Workflows"
-                style={{
-                  border: '1px solid var(--border)',
-                  borderRadius: 10,
-                  marginBottom: 24,
-                  maxHeight: 360,
-                  overflowY: 'auto',
-                }}
-              >
-                {workflows.map((workflow) => (
-                  <label
-                    key={workflow.id}
-                    style={{
-                      display: 'flex',
-                      gap: 10,
-                      alignItems: 'flex-start',
-                      padding: '9px 12px',
-                      borderBottom: '1px solid var(--border-2)',
-                      cursor: 'pointer',
-                    }}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={form.workflowIds?.includes(String(workflow.id)) || false}
-                      onChange={() => toggleWorkflow(workflow.id)}
-                      style={{ marginTop: 3 }}
-                    />
-                    <span style={{ minWidth: 0 }}>
-                      <span className="mono" style={{ fontWeight: 600, fontSize: 13 }}>
-                        {workflow.name}
-                      </span>
-                      {!isPortfolioWorkflow(workflow) && (
-                        <span style={{ fontSize: 11, color: 'var(--text-3)' }}> · not part of the portfolio</span>
-                      )}
-                      {workflow.description && (
-                        <span style={{ display: 'block', fontSize: 12, color: 'var(--text-2)', marginTop: 2 }}>
-                          {workflow.description}
-                        </span>
-                      )}
-                    </span>
-                  </label>
-                ))}
-              </div>
+              <WorkflowChecklist
+                workflows={workflows}
+                selectedIds={form.workflowIds || []}
+                onToggle={toggleWorkflow}
+                onSelectAll={() => set({ workflowIds: portfolioIds })}
+                onClear={() => set({ workflowIds: [] })}
+                heading={(extra) => label('PORTFOLIO', extra)}
+              />
 
               {label('SCAN SETTINGS')}
               <label style={{ display: 'flex', gap: 9, alignItems: 'center', fontSize: 13.5, marginBottom: 10 }}>
@@ -697,6 +656,116 @@ function LinkButton({ children, onClick }) {
     >
       {children}
     </button>
+  );
+}
+
+function WorkflowRow({ workflow, checked, onToggle }) {
+  return (
+    <label
+      style={{
+        display: 'flex',
+        gap: 10,
+        alignItems: 'flex-start',
+        padding: '9px 12px',
+        borderBottom: '1px solid var(--border-2)',
+        cursor: 'pointer',
+      }}
+    >
+      <input type="checkbox" checked={checked} onChange={() => onToggle(workflow.id)} style={{ marginTop: 3 }} />
+      <span style={{ minWidth: 0 }}>
+        <span className="mono" style={{ fontWeight: 600, fontSize: 13, overflowWrap: 'anywhere' }}>
+          {workflow.name}
+        </span>
+        {!isPortfolioWorkflow(workflow) && (
+          <span style={{ fontSize: 11, color: 'var(--text-3)' }}> · not part of the portfolio</span>
+        )}
+        {workflow.description && (
+          <span style={{ display: 'block', fontSize: 12, color: 'var(--text-2)', marginTop: 2 }}>
+            {workflow.description}
+          </span>
+        )}
+      </span>
+    </label>
+  );
+}
+
+/**
+ * Workflow checklist. Only the newest copy of each portfolio workflow is listed and preselected; older copies
+ * (same name with a " (<label>)" suffix) sit behind a collapsed disclosure and warn when ticked next to the newer one.
+ */
+export function WorkflowChecklist({ workflows, selectedIds, onToggle, onSelectAll, onClear, heading }) {
+  const { current, olderByName } = splitWorkflowVersions(workflows);
+  const older = current.flatMap((workflow) => olderByName.get(baseWorkflowName(workflow.name)) || []);
+  const ordered = orderedWorkflows(current);
+  const selected = new Set(selectedIds.map(String));
+  const olderSelected = older.filter((workflow) => selected.has(String(workflow.id))).length;
+  const duplicates = duplicateVersionNames(workflows, selectedIds);
+  const defaultCount = portfolioWorkflowIds(workflows).length;
+  const summary = `${ordered.filter((workflow) => selected.has(String(workflow.id))).length} of ${ordered.length} selected${
+    olderSelected ? ` (+${olderSelected} older)` : ''
+  }`;
+  const rowFor = (workflow) => (
+    <WorkflowRow
+      key={workflow.id}
+      workflow={workflow}
+      checked={selected.has(String(workflow.id))}
+      onToggle={onToggle}
+    />
+  );
+  return (
+    <>
+      {heading(summary)}
+      <div style={{ display: 'flex', gap: 14, marginBottom: 8, fontSize: 12.5 }}>
+        <LinkButton onClick={onSelectAll}>Select all assessment workflows ({defaultCount})</LinkButton>
+        <LinkButton onClick={onClear}>Clear</LinkButton>
+      </div>
+      <div
+        role="group"
+        aria-label="Workflows"
+        style={{
+          border: '1px solid var(--border)',
+          borderRadius: 10,
+          marginBottom: duplicates.length ? 12 : 24,
+          maxHeight: 360,
+          overflowY: 'auto',
+        }}
+      >
+        {ordered.map(rowFor)}
+        {older.length > 0 && (
+          <details>
+            <summary
+              style={{
+                padding: '9px 12px',
+                cursor: 'pointer',
+                fontSize: 12.5,
+                color: 'var(--accent)',
+                userSelect: 'none',
+              }}
+            >
+              Show older versions ({older.length})
+            </summary>
+            {orderedWorkflows(older).map(rowFor)}
+          </details>
+        )}
+      </div>
+      {duplicates.length > 0 && (
+        <div
+          role="alert"
+          style={{
+            border: '1px solid var(--border)',
+            borderRadius: 8,
+            padding: '8px 12px',
+            marginBottom: 24,
+            fontSize: 12.5,
+            lineHeight: 1.5,
+            color: 'var(--text-2)',
+          }}
+        >
+          Both an older and a newer version of the same workflow are selected, which runs duplicate scans:{' '}
+          <span className="mono">{duplicates.join(', ')}</span>. Untick one version unless this is intended.
+        </div>
+      )}
+    </>
   );
 }
 

@@ -7,7 +7,11 @@ import {
   confirmationFor,
   groupScansByRevision,
   neutralPreset,
+  baseWorkflowName,
+  duplicateVersionNames,
+  orderedWorkflows,
   portfolioWorkflowIds,
+  splitWorkflowVersions,
   scanSelectionProblem,
 } from './assessmentLaunch.js';
 import { initialAssessmentForm } from '../pages/NewAssessment.jsx';
@@ -127,5 +131,72 @@ describe('assessment launch helpers', () => {
   it('explains what each confirmed action does', () => {
     expect(confirmationFor('proceed_without', {}, { id: '9', workflowName: 'w' }).body).toMatch(/not analysed/);
     expect(confirmationFor('cancel', {}).danger).toBe(true);
+  });
+});
+
+describe('workflow versions', () => {
+  const wf = (id, name) => ({ id: String(id), name });
+  const names = (list) => list.map((w) => w.name);
+
+  it('strips only a trailing label suffix', () => {
+    expect(baseWorkflowName('security-coverage-authn-authz (pilot-1)')).toBe('security-coverage-authn-authz');
+    expect(baseWorkflowName('security-coverage-authn-authz')).toBe('security-coverage-authn-authz');
+    expect(baseWorkflowName('a (x) b')).toBe('a (x) b');
+  });
+
+  it('preselects only the newest of two copies', () => {
+    const list = [wf(3, 'security-coverage-x'), wf(30, 'security-coverage-x (v2)')];
+    expect(portfolioWorkflowIds(list)).toEqual(['30']);
+    const { current, olderByName } = splitWorkflowVersions(list);
+    expect(names(current)).toEqual(['security-coverage-x (v2)']);
+    expect(names(olderByName.get('security-coverage-x'))).toEqual(['security-coverage-x']);
+  });
+
+  it('keeps the newest of three copies by numeric id, whatever the order or labels', () => {
+    const list = [wf(9, 'security-coverage-x (b)'), wf(100, 'security-coverage-x (c)'), wf(20, 'security-coverage-x')];
+    expect(portfolioWorkflowIds(list)).toEqual(['100']);
+    expect(names(splitWorkflowVersions(list).olderByName.get('security-coverage-x'))).toEqual([
+      'security-coverage-x',
+      'security-coverage-x (b)',
+    ]);
+  });
+
+  it('leaves single copies alone and includes a labelled external-flow-analysis in its group', () => {
+    const list = [wf(1, 'external-flow-analysis'), wf(2, 'security-coverage-a'), wf(3, 'security-coverage-b')];
+    expect(portfolioWorkflowIds(list)).toEqual(['1', '2', '3']);
+    expect(splitWorkflowVersions(list).olderByName.size).toBe(0);
+    expect(portfolioWorkflowIds([wf(1, 'external-flow-analysis'), wf(5, 'external-flow-analysis (r2)')])).toEqual([
+      '5',
+    ]);
+  });
+
+  it('handles an empty list and never groups or preselects non-portfolio workflows', () => {
+    expect(portfolioWorkflowIds([])).toEqual([]);
+    expect(portfolioWorkflowIds(undefined)).toEqual([]);
+    const list = [wf(1, 'Custom review'), wf(2, 'Custom review (copy)'), wf(3, 'Cosmos ABCI')];
+    const { current, olderByName } = splitWorkflowVersions(list);
+    expect(names(current)).toEqual(['Custom review', 'Custom review (copy)', 'Cosmos ABCI']);
+    expect(olderByName.size).toBe(0);
+    expect(portfolioWorkflowIds(list)).toEqual([]);
+    expect(names(orderedWorkflows(list))[0]).toBe('Cosmos ABCI');
+  });
+
+  it('selects 10 of 19 on the pilot-style deployment', () => {
+    const list = [wf(1, 'external-flow-analysis')];
+    for (let i = 0; i < 9; i += 1) {
+      list.push(wf(10 + i, `security-coverage-area-${i}`), wf(100 + i, `security-coverage-area-${i} (pilot-1)`));
+    }
+    expect(list).toHaveLength(19);
+    const ids = portfolioWorkflowIds(list);
+    expect(ids).toHaveLength(10);
+    expect(ids).toContain('1');
+    expect(ids.filter((id) => Number(id) >= 100)).toHaveLength(9);
+  });
+
+  it('warns only when two versions of the same workflow are ticked', () => {
+    const list = [wf(3, 'security-coverage-x'), wf(30, 'security-coverage-x (v2)'), wf(4, 'security-coverage-y')];
+    expect(duplicateVersionNames(list, ['30', '4'])).toEqual([]);
+    expect(duplicateVersionNames(list, ['3'])).toEqual([]);
+    expect(duplicateVersionNames(list, ['3', '30'])).toEqual(['security-coverage-x']);
   });
 });

@@ -1,7 +1,8 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router-dom';
 import { describe, expect, it } from 'vitest';
-import { ExistingScans, initialAssessmentForm, launchBlocker } from './NewAssessment.jsx';
+import { portfolioWorkflowIds } from '../lib/assessmentLaunch.js';
+import { ExistingScans, WorkflowChecklist, initialAssessmentForm, launchBlocker } from './NewAssessment.jsx';
 
 const SHA = 'd'.repeat(40);
 const REFS = {
@@ -74,5 +75,50 @@ describe('new assessment form', () => {
     expect(renderToStaticMarkup(<ExistingScans groups={[]} selected={[]} onToggle={() => {}} />)).toContain(
       'No completed scans yet'
     );
+  });
+});
+
+describe('workflow checklist', () => {
+  const workflows = [
+    { id: '1', name: 'external-flow-analysis' },
+    { id: '2', name: 'Custom review' },
+  ];
+  for (let i = 0; i < 9; i += 1) {
+    workflows.push({ id: String(10 + i), name: `security-coverage-area-${i}` });
+    workflows.push({ id: String(100 + i), name: `security-coverage-area-${i} (pilot-1)` });
+  }
+  const render = (selectedIds) =>
+    renderToStaticMarkup(
+      <WorkflowChecklist
+        workflows={workflows}
+        selectedIds={selectedIds}
+        onToggle={() => {}}
+        onSelectAll={() => {}}
+        onClear={() => {}}
+        heading={(extra) => <h3>PORTFOLIO {extra}</h3>}
+      />
+    );
+  const checked = (html) => (html.match(/checked=""/g) || []).length;
+
+  it('defaults to the newest copies, with older ones collapsed and unticked', () => {
+    const html = render(portfolioWorkflowIds(workflows));
+    expect(html).toContain('Select all assessment workflows (10)');
+    expect(html).toContain('10 of 11 selected');
+    expect(html).toContain('Show older versions (9)');
+    expect(html).not.toContain('<details open');
+    expect(checked(html)).toBe(10);
+    expect(html).not.toContain('role="alert"');
+    // The newest (labelled) copy is listed above the disclosure; the older unlabelled copy only inside it.
+    const details = html.indexOf('<details');
+    expect(html.indexOf('security-coverage-area-0 (pilot-1)')).toBeLessThan(details);
+    expect(html.indexOf('security-coverage-area-0</span>')).toBeGreaterThan(details);
+  });
+
+  it('warns when both versions of one workflow are ticked', () => {
+    const html = render([...portfolioWorkflowIds(workflows), '10']);
+    expect(html).toContain('role="alert"');
+    expect(html).toContain('duplicate scans');
+    expect(html).toContain('security-coverage-area-0');
+    expect(html).toContain('(+1 older)');
   });
 });

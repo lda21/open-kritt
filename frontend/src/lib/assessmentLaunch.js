@@ -43,21 +43,85 @@ export const TOOL_FORMATS = [
 
 const FULL_COMMIT_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 
+/** Workflow name without a trailing " (<label>)" suffix added when an updated copy is installed. */
+export function baseWorkflowName(name) {
+  return String(name || '').replace(/\s+\([^()]+\)\s*$/, '');
+}
+
 export function isPortfolioWorkflow(workflow) {
-  const name = workflow?.name || '';
+  const name = baseWorkflowName(workflow?.name);
   return name === PORTFOLIO_WORKFLOW || name.startsWith(PORTFOLIO_PREFIX);
 }
 
-/** Workflow ids of the assessment portfolio: external-flow-analysis and every security-coverage workflow. */
-export function portfolioWorkflowIds(workflows) {
-  return (workflows || []).filter(isPortfolioWorkflow).map((workflow) => String(workflow.id));
+function idValue(workflow) {
+  try {
+    return BigInt(String(workflow?.id));
+  } catch {
+    return -1n;
+  }
 }
 
-/** Portfolio workflows first (external-flow-analysis, then coverage by name), then the rest by name. */
+/** Newest first: highest id wins (ids are assigned in insertion order). */
+function newestFirst(left, right) {
+  const a = idValue(left);
+  const b = idValue(right);
+  return a === b ? 0 : a > b ? -1 : 1;
+}
+
+/**
+ * Split the portfolio workflows into the newest copy of each base name and the older copies.
+ * Workflows outside the portfolio are untouched and always listed as current.
+ * Returns { current, olderByName } where olderByName maps a base name to its older copies (newest first).
+ */
+export function splitWorkflowVersions(workflows) {
+  const groups = new Map();
+  const current = [];
+  for (const workflow of workflows || []) {
+    if (!isPortfolioWorkflow(workflow)) {
+      current.push(workflow);
+      continue;
+    }
+    const base = baseWorkflowName(workflow.name);
+    if (!groups.has(base)) groups.set(base, []);
+    groups.get(base).push(workflow);
+  }
+  const olderByName = new Map();
+  for (const [base, copies] of groups) {
+    const [newest, ...older] = [...copies].sort(newestFirst);
+    current.push(newest);
+    if (older.length) olderByName.set(base, older);
+  }
+  return { current, olderByName };
+}
+
+/** Workflow ids preselected by default: the newest copy of each portfolio workflow. */
+export function portfolioWorkflowIds(workflows) {
+  return splitWorkflowVersions(workflows)
+    .current.filter(isPortfolioWorkflow)
+    .map((workflow) => String(workflow.id));
+}
+
+/** Base names of portfolio workflows with more than one version ticked (they would run duplicate scans). */
+export function duplicateVersionNames(workflows, selectedIds) {
+  const selected = new Set((selectedIds || []).map(String));
+  const counts = new Map();
+  for (const workflow of workflows || []) {
+    if (!isPortfolioWorkflow(workflow) || !selected.has(String(workflow.id))) continue;
+    const base = baseWorkflowName(workflow.name);
+    counts.set(base, (counts.get(base) || 0) + 1);
+  }
+  return [...counts].filter(([, count]) => count > 1).map(([base]) => base);
+}
+
+/** Portfolio workflows first (external-flow-analysis, then coverage by name), then the rest by name; newest copy first. */
 export function orderedWorkflows(workflows) {
-  const rank = (workflow) => (workflow.name === PORTFOLIO_WORKFLOW ? 0 : isPortfolioWorkflow(workflow) ? 1 : 2);
+  const rank = (workflow) =>
+    baseWorkflowName(workflow.name) === PORTFOLIO_WORKFLOW ? 0 : isPortfolioWorkflow(workflow) ? 1 : 2;
   return [...(workflows || [])].sort(
-    (left, right) => rank(left) - rank(right) || String(left.name).localeCompare(String(right.name))
+    (left, right) =>
+      rank(left) - rank(right) ||
+      baseWorkflowName(left.name).localeCompare(baseWorkflowName(right.name)) ||
+      newestFirst(left, right)
   );
 }
 
