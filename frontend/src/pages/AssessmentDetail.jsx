@@ -7,6 +7,7 @@ import { Spinner, ErrorState, StatusBadge, Button } from '../components/ui.jsx';
 import { saveBrowserDownload } from '../lib/download.js';
 import { isAssessmentActive, isReportNotReady, stageLabel } from '../lib/assessments.js';
 import { CoverageTab, FindingsTab, RequirementsTab, RunProgress, SummaryTab } from '../components/AssessmentReport.jsx';
+import { LaunchPanel, ToolImport } from '../components/AssessmentControls.jsx';
 
 const TABS = [
   ['summary', 'Summary'],
@@ -56,11 +57,11 @@ export function ReportTabs({ report, assessment, tab }) {
   return <SummaryTab report={report} assessment={assessment} />;
 }
 
-// Poll while the report does not exist yet: quickly while the engine works, slowly once stopped or failed
-// (the assessment can be resumed through the API).
-function pollIntervalFor(assessment) {
+// Poll while the report does not exist yet: quickly while the scans or the engine work, slowly once
+// stopped, failed or waiting for a decision.
+export function pollIntervalFor(assessment) {
   if (!assessment || assessment.hasReport) return 0;
-  return isAssessmentActive(assessment.status) ? 3000 : 10000;
+  return isAssessmentActive(assessment.status) || assessment.status === 'waiting_for_scans' ? 3000 : 10000;
 }
 
 export default function AssessmentDetail() {
@@ -169,6 +170,8 @@ export default function AssessmentDetail() {
         </div>
       )}
 
+      {!hasReport && <LaunchPanel assessment={assessment} onChanged={reload} />}
+      {!hasReport && <ToolImport assessment={assessment} onImported={reload} />}
       {!hasReport && <RunProgress assessment={assessment} />}
       {hasReport && reportLoading && !report && <Spinner label="Loading report…" />}
       {hasReport && reportError && !report && (

@@ -1,0 +1,131 @@
+import { describe, expect, it } from 'vitest';
+import {
+  assessmentControls,
+  assessmentPhase,
+  buildExistingPayload,
+  buildLaunchPayload,
+  confirmationFor,
+  groupScansByRevision,
+  neutralPreset,
+  portfolioWorkflowIds,
+  scanSelectionProblem,
+} from './assessmentLaunch.js';
+import { initialAssessmentForm } from '../pages/NewAssessment.jsx';
+
+const SHA = 'a'.repeat(40);
+const WORKFLOWS = [
+  { id: 1, name: 'external-flow-analysis' },
+  { id: 2, name: 'Cosmos ABCI' },
+  { id: 3, name: 'security-coverage-authn' },
+];
+const REFS = {
+  severityRankers: [
+    { id: 4, name: 'Neutral', mode: 'neutral', content: 'rules v1' },
+    { id: 5, name: 'Neutral v2', mode: 'neutral', scoring: 'cvss4_evidence', content: 'rules v2' },
+    { id: 6, name: 'Bounty', mode: 'bounty', content: 'bounty' },
+  ],
+  postScripts: [{ id: 7, name: 'Triage note' }],
+};
+
+describe('assessment launch helpers', () => {
+  it('preselects the portfolio and prefers the evidence-based neutral ranker', () => {
+    expect(portfolioWorkflowIds(WORKFLOWS)).toEqual(['1', '3']);
+    const preset = neutralPreset(REFS);
+    expect(preset.ready).toBe(true);
+    expect(preset.ranker.id).toBe(5);
+    expect(preset.settings.map(([key]) => key)).toContain('job_limit_action');
+  });
+
+  it('builds a launch body pinned to the resolved commit, with an Azure DevOps URL in canonical form', () => {
+    const form = {
+      ...initialAssessmentForm(),
+      name: ' Orders ',
+      repoUrl: 'https://contoso.visualstudio.com/Orders/_git/api',
+      refKind: 'branch',
+      ref: 'main',
+      revision: { status: 'resolved', commit: SHA, ref: 'main', kind: 'branch' },
+      workflowIds: ['1', '3'],
+      deployment: {
+        exposure: 'internet',
+        authentication: '',
+        data_sensitivity: '',
+        hosting: '',
+        trust_boundaries: '',
+        notes: ' n ',
+      },
+      model: 'm',
+      model_provider: 'openrouter',
+    };
+    const body = buildLaunchPayload(form, REFS, null);
+    expect(body.name).toBe('Orders');
+    expect(body.repository).toEqual({
+      kind: 'remote',
+      repository: 'https://dev.azure.com/contoso/Orders/_git/api',
+      ref: 'main',
+      refKind: 'branch',
+      commit: SHA,
+    });
+    expect(body.deployment).toEqual({ exposure: 'internet', notes: 'n' });
+    expect(body.scan).toMatchObject({
+      postScriptIds: ['7'],
+      severityRankerMode: 'neutral',
+      jobLimit: 400,
+      repeatRuns: 1,
+    });
+    expect(body.scan.severityRanker).toContain('rules v2');
+  });
+
+  it('builds an existing-scans body that waits when tool results are imported first', () => {
+    const form = {
+      ...initialAssessmentForm('existing'),
+      name: 'x',
+      existingScanIds: ['4', '5'],
+      importToolsFirst: true,
+    };
+    expect(buildExistingPayload(form, null)).toMatchObject({ scanIds: ['4', '5'], autoStart: false });
+  });
+
+  it('groups completed scans by repository and commit and flags unpinned ones', () => {
+    const scans = [
+      { id: 1, status: 'completed', repoFull: 'o/r', commitSha: SHA },
+      { id: 2, status: 'completed', repoFull: 'o/r', commitSha: 'HEAD' },
+      { id: 3, status: 'completed', repoFull: 'o/r', commitSha: SHA },
+    ];
+    const groups = groupScansByRevision(scans);
+    expect(groups.map((group) => group.scans.length)).toEqual([2, 1]);
+    expect(scanSelectionProblem(scans[1])).toMatch(/unpinned/);
+    expect(scanSelectionProblem(scans[0])).toBeNull();
+  });
+
+  it('derives phase and controls from the stored state, so they survive a reload', () => {
+    const launch = { revision: { kind: 'remote', commit: SHA } };
+    const waiting = { status: 'waiting_for_scans', configuration: { launch }, counts: { jobs: [] } };
+    expect(assessmentPhase(waiting)).toBe('scanning');
+    expect(assessmentControls(waiting)).toMatchObject({
+      canPause: true,
+      canResume: false,
+      canCancel: true,
+      canImportTools: true,
+    });
+    const paused = { ...waiting, status: 'stopped', error: 'Paused by the operator.' };
+    expect(assessmentPhase(paused)).toBe('scanning');
+    expect(assessmentControls(paused)).toMatchObject({ canResume: true, resumeLabel: 'Resume', canCancel: true });
+    const cancelled = { ...paused, error: 'Cancelled by the operator.' };
+    expect(assessmentControls(cancelled).canCancel).toBe(false);
+    const running = { status: 'running', configuration: {}, counts: { jobs: [{ status: 'completed' }] } };
+    expect(assessmentPhase(running)).toBe('assessing');
+    expect(assessmentControls(running).canImportTools).toBe(false);
+    expect(assessmentPhase({ status: 'completed' })).toBe('done');
+    // Old API-created assessments (no launch record) stay readable.
+    expect(assessmentControls({ status: 'completed', configuration: {} })).toMatchObject({
+      canPause: false,
+      canResume: false,
+      canCancel: false,
+    });
+  });
+
+  it('explains what each confirmed action does', () => {
+    expect(confirmationFor('proceed_without', {}, { id: '9', workflowName: 'w' }).body).toMatch(/not analysed/);
+    expect(confirmationFor('cancel', {}).danger).toBe(true);
+  });
+});

@@ -116,6 +116,30 @@ snake_case (`scan_ids`, `asvs_level`, `model_provider`, ...).
 | `deploymentContext` | No | Up to 20,000 characters describing the deployment (network exposure, proxies, identity provider) and intended behaviour (for example records that are shared by design). Validation, ranking, applicability and requirement jobs receive it. Models treat it as an untrusted description: it can explain an assumption, never prove a control. See [operator context](/assessments/overview#operator-context). |
 | `autoStart` | No | `true` (default) creates it `pending`; `false` creates it `stopped`. |
 
+### Launch scans and an assessment together
+
+`POST /api/assessments/launch` is what **New assessment** in the UI calls. It takes the
+assessment fields above (without `scanIds` and `autoStart`) plus:
+
+| Field | Description |
+| --- | --- |
+| `repository` | `{ kind: "remote", repository, ref, refKind, commit }` or `{ kind: "local", repository }`. A remote ref is resolved **once** to a full commit (or `commit` is used as given) and every member scan is created on it. Azure DevOps repositories go through the token and allowlist checks. |
+| `workflowIds` | Workflows to run, one scan each. |
+| `deployment` | `{ exposure, authentication, data_sensitivity, hosting, trust_boundaries, notes }`, stored in every scan as `configuration.deployment` and added to the assessment's deployment context. |
+| `scan` | `{ postScriptIds, agentSkillIds, severityRanker, severityRankerMode, repeatRuns, jobLimitAction, jobLimit, extra, preset }` for every member scan. |
+
+The scans are created `pending` and the assessment `waiting_for_scans`, with the launch record
+in `configuration.launch`. `GET /api/assessments/:id` then also returns `members`: per member
+scan its id, status, workflow, progress, job counts and incomplete units.
+
+`POST /api/assessments/:id/actions` with `{ "action": "pause" | "resume" | "cancel" | "retry_scan" | "proceed_without", "scanId"? }`
+controls the assessment and its member scans in one transaction; `retry_scan` and
+`proceed_without` need `scanId` and a `needs_decision` assessment.
+
+Branches, tags and commits of a repository come from `POST /api/repositories/refs`,
+`POST /api/repositories/resolve-ref` (`{ repository, ref, kind? }` to `{ commit, ref, kind }`)
+and `POST /api/repositories/test-connection`.
+
 ### List and read
 
 | Request | Returns |

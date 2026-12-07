@@ -151,7 +151,22 @@ export const api = {
   scanVulnerabilities: (id) => request(`/scans/${id}/vulnerabilities`),
   exportScanFindings: (id) => download(`/scans/${id}/export`, `scan-${id}-findings.zip`),
   createScan: (body) => request('/scans', { method: 'POST', body }),
-  // security assessments (read-only)
+  // remote repository branches/tags and ref -> commit resolution
+  listRepositoryRefs: (repository) => request('/repositories/refs', { method: 'POST', body: { repository } }),
+  resolveRepositoryRef: (repository, ref, kind) =>
+    request('/repositories/resolve-ref', { method: 'POST', body: { repository, ref, ...(kind ? { kind } : {}) } }),
+  testRepositoryConnection: (repository) =>
+    request('/repositories/test-connection', { method: 'POST', body: { repository } }),
+  // security assessments
+  createAssessment: (body) => request('/assessments', { method: 'POST', body }),
+  launchAssessment: (body) => request('/assessments/launch', { method: 'POST', body }),
+  assessmentAction: (id, action, scanId) =>
+    request(`/assessments/${encodeURIComponent(id)}/actions`, {
+      method: 'POST',
+      body: { action, ...(scanId ? { scanId } : {}) },
+    }),
+  addAssessmentToolRun: (id, body) =>
+    request(`/assessments/${encodeURIComponent(id)}/tool-runs`, { method: 'POST', body }),
   assessments: ({ page = 1, pageSize = 12 } = {}) =>
     request(`/assessments?${new URLSearchParams({ page: String(page), pageSize: String(pageSize) })}`),
   assessment: (id) => request(`/assessments/${encodeURIComponent(id)}`),
@@ -202,6 +217,10 @@ export const api = {
   // vulnerabilities
   vulnerability: (id) => request(`/vulnerabilities/${id}`),
   updateVulnerability: (id, body) => request(`/vulnerabilities/${id}`, { method: 'PATCH', body }),
+  // Azure DevOps token (write-only) and repository allowlist
+  azureDevOpsSettings: () => request('/settings/azure-devops', { cache: 'no-store' }),
+  saveAzureDevOpsSettings: (body) => request('/settings/azure-devops', { method: 'PUT', body }),
+  removeAzureDevOpsCredential: () => request('/settings/azure-devops', { method: 'DELETE' }),
   // local repos available to scan
   localRepos: () => request('/local-repos'),
   localRepoStats: (name, options) => request(`/local-repos/${encodeURIComponent(name)}/stats`, options),

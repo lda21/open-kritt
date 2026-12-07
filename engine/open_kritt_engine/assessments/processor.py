@@ -66,7 +66,12 @@ from ..workspace import (
     workspace_prompt_context,
 )
 from .catalog import AsvsCatalog, known_cwes, load_catalog
-from .completeness import assessment_completeness, scan_completeness
+from .completeness import (
+    assessment_completeness,
+    excluded_scan_completeness,
+    launch_exclusions,
+    scan_completeness,
+)
 from .dedupe import (
     CONFIDENCE_ORDER,
     build_dedupe_prompt,
@@ -954,7 +959,7 @@ class AssessmentProcessor:
                     records.append(_fingerprinted(record))
                     count += 1
                 per_scan[str(scan["id"])] = count
-            completeness = self._member_completeness(conn, scans)
+            completeness = self._member_completeness(conn, scans, assessment.get("configuration"))
             self.store.delete_findings(conn, assessment_id, source_kind="scan_finding")
             self.store.insert_findings(conn, assessment_id, records)
             self._complete_job(
@@ -962,21 +967,29 @@ class AssessmentProcessor:
             )
             conn.commit()
 
-    def _member_completeness(self, conn, scans: list[dict[str, Any]]) -> dict[str, Any]:
-        """Per member scan: complete, incomplete or unknown, with the units that were not analysed."""
+    def _member_completeness(self, conn, scans: list[dict[str, Any]], configuration: Any = None) -> dict[str, Any]:
+        """Per member scan: complete, incomplete or unknown, with the units that were not analysed.
+
+        Scans the operator proceeded without (``configuration.launch.excluded``) are listed as
+        incomplete with their whole workflow not analysed.
+        """
 
         workflow_ids = [int(scan["workflow_id"]) for scan in scans if scan.get("workflow_id") is not None]
         names = self.store.load_workflow_names(conn, workflow_ids) if workflow_ids else {}
-        return assessment_completeness(
-            [
-                scan_completeness(
-                    scan,
-                    workflow_name=names.get(int(scan["workflow_id"])) if scan.get("workflow_id") is not None else None,
-                    step_gaps=self.store.load_member_analysis_gaps(conn, int(scan["id"])),
-                )
-                for scan in scans
-            ]
-        )
+        rows = [
+            scan_completeness(
+                scan,
+                workflow_name=names.get(int(scan["workflow_id"])) if scan.get("workflow_id") is not None else None,
+                step_gaps=self.store.load_member_analysis_gaps(conn, int(scan["id"])),
+            )
+            for scan in scans
+        ]
+        member_ids = {int(scan["id"]) for scan in scans}
+        for entry in launch_exclusions(configuration):
+            row = excluded_scan_completeness(entry)
+            if row is not None and row["scan_id"] not in member_ids:
+                rows.append(row)
+        return assessment_completeness(rows)
 
     def _run_tool_normalize(self, assessment: dict[str, Any], job: dict[str, Any]) -> None:
         assessment_id = int(assessment["id"])
@@ -1142,7 +1155,9 @@ class AssessmentProcessor:
                 technology_profile=self._technology_profile(conn, assessment_id),
                 evidence_available=evidence_available,
                 generated_at=self.clock().isoformat(),
-                completeness=completeness if completeness is not None else self._member_completeness(conn, scans),
+                completeness=completeness
+                if completeness is not None
+                else self._member_completeness(conn, scans, current.get("configuration")),
                 scans=scans,
             )
             markdown = render_markdown(report)

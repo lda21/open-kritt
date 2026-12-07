@@ -430,3 +430,43 @@ def test_assessment_accepts_a_job_limited_completed_scan_and_marks_it_incomplete
     assert section["unit_counts"] == {"failed": 1, "not_started": 1, "refused": 1}
     assert assessment["report"]["assurance"]["established"] is False
     assert "src/admin" in assessment["report_markdown"]
+
+
+def test_excluded_workflow_is_reported_as_not_analysed(repo, tmp_path):
+    # The operator proceeded without a failed member scan: its workflow must appear as not analysed.
+    store = make_store(
+        configuration={
+            "launch": {
+                "excluded": [
+                    {"scan_id": 12, "workflow": "security-coverage-cryptography", "scan_status": "failed"},
+                    "not a mapping",
+                ]
+            }
+        }
+    )
+    store.scans[11]["status"] = "completed"
+    store.scans[11]["reasoning"] = json.dumps({"analysis_complete": True, "incomplete_units": []})
+    processor, _ = make_processor(store, repo, tmp_path)
+    run_until_idle(processor, store, default_harness())
+
+    assessment = store.assessments[1]
+    assert assessment["status"] == "completed", assessment["error"]
+    section = assessment["report"]["analysis_completeness"]
+    assert section["status"] == "incomplete"
+    assert section["incomplete_scan_ids"] == [12]
+    excluded = next(row for row in section["scans"] if row["scan_id"] == 12)
+    assert excluded["workflow"] == "security-coverage-cryptography"
+    assert excluded["unit_counts"]["not_started"] == 1
+    assert assessment["report"]["assurance"]["established"] is False
+    assert "entire workflow security-coverage-cryptography" in assessment["report_markdown"]
+
+
+def test_launch_exclusions_tolerate_old_configurations():
+    from open_kritt_engine.assessments.completeness import excluded_scan_completeness, launch_exclusions
+
+    assert launch_exclusions(None) == []
+    assert launch_exclusions({}) == []
+    assert launch_exclusions({"launch": {"excluded": "x"}}) == []
+    assert excluded_scan_completeness({"scan_id": "nope"}) is None
+    row = excluded_scan_completeness({"scan_id": "5"})
+    assert row["status"] == "incomplete" and row["units"][0]["scope"] == "entire workflow scan #5"

@@ -23,40 +23,22 @@ import { useUnsavedChangesPrompt } from '../lib/useUnsavedChangesPrompt.js';
 import { useModalDialog } from '../lib/useModalDialog.js';
 import { useNewestFirst, usePagination } from '../lib/usePagination.js';
 import Pagination from '../components/Pagination.jsx';
+// Azure DevOps intake: ADO targets use the shared revision picker and are pinned to the resolved commit.
+import RepositoryRevisionInput, { pinnedCommit, usesRevisionPicker } from '../components/RepositoryRevisionInput.jsx';
+import { Field, FieldError, Input, Label, Pills } from '../components/formControls.jsx';
+import {
+  formatRemoteRepoInput,
+  isValidRemoteRepo,
+  localRepoItems,
+  localRepoMeta,
+  normalizeRemoteRepo,
+  remoteRepoError,
+} from '../lib/repositoryInput.js';
 import SeverityRankerModeSelector, { SeverityRankerModeBadge } from '../components/SeverityRankerModeSelector.jsx';
 import { DEFAULT_RANKER_MODE, scanRankerModeState, selectedRankerModes } from '../lib/severityRankerMode.js';
 
 const MODEL_CATALOG_RETRY_LIMIT = 25;
 const MODEL_CATALOG_RETRY_DELAY_MS = 1_000;
-
-const GITHUB_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\.git)?$/;
-
-function normalizeGithubRepo(input) {
-  const raw = (input ?? '').toString().trim();
-  if (!raw) return '';
-  if (GITHUB_REPO_RE.test(raw)) return raw.replace(/\.git$/, '');
-  const ssh = /^git@github\.com:([^/]+)\/([^/#?]+?)(?:\.git)?$/.exec(raw);
-  if (ssh) return `${ssh[1]}/${ssh[2]}`;
-  try {
-    const withProtocol = raw.startsWith('github.com/') ? `https://${raw}` : raw;
-    const u = new URL(withProtocol);
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return raw;
-    if (u.hostname !== 'github.com') return raw;
-    const segs = u.pathname.split('/').filter(Boolean);
-    if (segs.length < 2) return raw;
-    return `${segs[0]}/${segs[1].replace(/\.git$/, '')}`;
-  } catch {
-    return raw;
-  }
-}
-
-function isValidRemoteRepo(input) {
-  return GITHUB_REPO_RE.test(normalizeGithubRepo(input));
-}
-
-function formatRemoteRepoInput(input) {
-  return isValidRemoteRepo(input) ? normalizeGithubRepo(input) : input;
-}
 
 const blankDependency = () => ({ kind: 'remote', repo_full: '', commit_sha: '' });
 
@@ -390,12 +372,8 @@ export default function CreateScan() {
   };
 
   // local repos as SearchSelect items (id = folder name)
-  const localItems = refData.localRepos.map((r) => ({ id: r.name, ...r }));
-  const localMeta = (r) => {
-    if (!r) return '';
-    const gitRef = r.isGit ? [r.branch || 'detached', r.commit].filter(Boolean).join(' ') : '';
-    return gitRef ? `${gitRef} · folder snapshot` : 'folder snapshot';
-  };
+  const localItems = localRepoItems(refData.localRepos);
+  const localMeta = localRepoMeta;
 
   const selectedWorkflow = refData.workflows.find((w) => w.id === form.workflowId);
   const selectedWorkflowDepths = workflowDepths(selectedWorkflow);
@@ -434,7 +412,11 @@ export default function CreateScan() {
   };
 
   const repoUrlValid = isValidRemoteRepo(form.repoUrl.trim());
-  const targetValid = form.repoKind === 'remote' ? repoUrlValid : !!form.repoLocal;
+  // Azure DevOps intake: the target must be pinned to a resolved 40-hex commit.
+  const azureTarget = usesRevisionPicker(form);
+  const azureCommit = azureTarget ? pinnedCommit(form) || '' : '';
+  const targetValid =
+    form.repoKind === 'remote' ? repoUrlValid && (!azureTarget || Boolean(azureCommit)) : !!form.repoLocal;
 
   const dependencyEmpty = (dep) => {
     if ((dep.kind || 'remote') === 'local') return !dep.repo_full;
@@ -455,7 +437,7 @@ export default function CreateScan() {
         (dep.kind || 'remote') === 'remote'
           ? {
               kind: 'remote',
-              repo_full: normalizeGithubRepo(dep.repo_full),
+              repo_full: normalizeRemoteRepo(dep.repo_full),
               commit_sha: `${dep.commit_sha || ''}`.trim() || 'HEAD',
             }
           : { kind: 'local', repo_full: dep.repo_full, commit_sha: null }
@@ -533,8 +515,9 @@ export default function CreateScan() {
       postScriptId: selectedPostScriptIds[0],
       agentSkillIds: form.agentSkillIds,
       repo_kind: form.repoKind,
-      repo_full: form.repoKind === 'remote' ? normalizeGithubRepo(form.repoUrl) : form.repoLocal,
-      commit_sha: form.repoKind === 'remote' ? form.commit_sha.trim() || 'HEAD' : undefined,
+      repo_full: form.repoKind === 'remote' ? normalizeRemoteRepo(form.repoUrl) : form.repoLocal,
+      commit_sha:
+        form.repoKind === 'remote' ? (azureTarget ? azureCommit : form.commit_sha.trim() || 'HEAD') : undefined,
       repo_scope: form.repo_scope,
       dependencies: normalizedDependencies(),
       configuration,
@@ -686,99 +669,19 @@ export default function CreateScan() {
 
           {/* ===================== TARGET ===================== */}
           <Label>2 · TARGET</Label>
-          <Pills
-            value={form.repoKind}
-            onChange={(k) => set({ repoKind: k })}
-            options={[
-              ['remote', 'Remote'],
-              ['local', 'Local'],
-            ]}
-          />
-
-          {form.repoKind === 'remote' ? (
-            <div
-              className="create-scan-two-column"
-              style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: 12, marginBottom: 12 }}
-            >
-              <Field label="repository">
-                <Input
-                  value={form.repoUrl}
-                  onChange={(e) => set({ repoUrl: e.target.value })}
-                  onBlur={() => set({ repoUrl: formatRemoteRepoInput(form.repoUrl) })}
-                  placeholder="https://github.com/org/repo"
-                  mono
-                  style={{ borderColor: form.repoUrl && !repoUrlValid ? 'var(--fail)' : 'var(--border)' }}
-                />
-                {form.repoUrl && !repoUrlValid && <FieldError>Use owner/repo or a GitHub URL.</FieldError>}
-              </Field>
-              <Field label="commit_sha">
-                <Input
-                  value={form.commit_sha}
-                  onChange={(e) => set({ commit_sha: e.target.value })}
-                  placeholder="HEAD"
-                  mono
-                />
-              </Field>
-            </div>
-          ) : (
-            <div style={{ marginBottom: 12 }}>
-              <Field label="local repository">
-                <SearchSelect
-                  height={38}
-                  items={localItems}
-                  value={form.repoLocal}
-                  onChange={(name) => set({ repoLocal: name })}
-                  placeholder="Search local repos…"
-                  emptyText="No local repos found under the configured root."
-                  renderTrigger={(r) => (
-                    <span style={{ display: 'flex', alignItems: 'center', gap: 9, minWidth: 0 }}>
-                      <span className="mono" style={{ fontSize: 13, color: r ? 'var(--text)' : 'var(--text-3)' }}>
-                        {r?.name || 'Select a local repository'}
-                      </span>
-                      {r && (
-                        <span className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>
-                          {localMeta(r)}
-                        </span>
-                      )}
-                    </span>
-                  )}
-                  renderItem={(r) => (
-                    <div style={{ minWidth: 0 }}>
-                      <div className="mono" style={{ fontWeight: 600, fontSize: 12.5 }}>
-                        {r.name}
-                      </div>
-                      <div className="mono" style={{ fontSize: 10.5, color: 'var(--text-3)', marginTop: 2 }}>
-                        {r.path} · {localMeta(r) || 'not a git repo'}
-                      </div>
-                    </div>
-                  )}
-                  filter={(r, q) => r.name.toLowerCase().includes(q)}
-                />
-              </Field>
+          <RepositoryRevisionInput
+            value={form}
+            onChange={set}
+            localRepos={refData.localRepos}
+            localExtra={
               <LocalRepoFilePreflight
                 stats={localRepoFileStats}
                 repoName={form.repoLocal}
                 configuration={form.configuration}
                 onRetry={() => setLocalRepoFileStatsRetry((attempt) => attempt + 1)}
               />
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'flex-start',
-                  gap: 7,
-                  fontSize: 11.5,
-                  color: 'var(--text-3)',
-                  marginTop: 7,
-                  lineHeight: 1.5,
-                }}
-              >
-                <span style={{ flex: 'none' }}>ⓘ</span>
-                At scan start, open·kritt takes one snapshot of this folder, including modified and untracked files but
-                excluding .git. Git is not required. The selected model provider receives the snapshot contents; create
-                a new scan to capture later changes.
-              </div>
-            </div>
-          )}
+            }
+          />
 
           <div style={{ marginBottom: 28 }}>
             <Field label="repo_scope">
@@ -854,7 +757,7 @@ export default function CreateScan() {
                         }}
                       />
                       {dep.repo_full && !isValidRemoteRepo(dep.repo_full) && (
-                        <FieldError>Use owner/repo or a GitHub URL.</FieldError>
+                        <FieldError>{remoteRepoError(dep.repo_full)}</FieldError>
                       )}
                     </Field>
                     <Field label="commit_sha" small>
@@ -1749,94 +1652,6 @@ export function ScanRankerModeSection({ state, selectedCount, onChange }) {
           {state.error}
         </div>
       )}
-    </div>
-  );
-}
-
-function Label({ children, style }) {
-  return (
-    <div
-      className="mono"
-      style={{ fontSize: 10, letterSpacing: '0.07em', color: 'var(--text-3)', marginBottom: 10, ...style }}
-    >
-      {children}
-    </div>
-  );
-}
-function Field({ label, children, small }) {
-  return (
-    <div>
-      <div className="mono" style={{ fontSize: small ? 11 : 11.5, color: 'var(--text-2)', marginBottom: 5 }}>
-        {label}
-      </div>
-      {children}
-    </div>
-  );
-}
-function FieldError({ children }) {
-  return (
-    <div className="mono" style={{ fontSize: 10.5, color: 'var(--fail)', marginTop: 5 }}>
-      {children}
-    </div>
-  );
-}
-function Input({ mono, small, style, ...props }) {
-  return (
-    <input
-      {...props}
-      spellCheck={false}
-      className={mono ? 'mono' : undefined}
-      style={{
-        width: '100%',
-        height: small ? 36 : 38,
-        padding: '0 12px',
-        border: '1px solid var(--border)',
-        borderRadius: small ? 7 : 8,
-        background: 'var(--surface)',
-        color: 'var(--text)',
-        fontSize: small ? 12.5 : 13,
-        outline: 'none',
-        ...style,
-      }}
-    />
-  );
-}
-function Pills({ value, onChange, options, small, noMargin }) {
-  return (
-    <div
-      style={{
-        display: 'inline-flex',
-        background: small ? 'var(--bg)' : 'var(--surface-2)',
-        border: small ? '1px solid var(--border)' : 'none',
-        borderRadius: small ? 8 : 9,
-        padding: 3,
-        marginBottom: noMargin ? 0 : 14,
-      }}
-    >
-      {options.map(([val, label]) => {
-        const active = value === val;
-        return (
-          <button
-            type="button"
-            key={val}
-            onClick={() => onChange(val)}
-            aria-pressed={active}
-            style={{
-              fontSize: small ? 12 : 12.5,
-              padding: small ? '5px 12px' : '6px 14px',
-              borderRadius: small ? 6 : 7,
-              border: 0,
-              cursor: 'pointer',
-              background: active ? 'var(--surface)' : 'transparent',
-              color: active ? 'var(--text)' : 'var(--text-2)',
-              boxShadow: active ? 'var(--shadow)' : 'none',
-              font: 'inherit',
-            }}
-          >
-            {label}
-          </button>
-        );
-      })}
     </div>
   );
 }

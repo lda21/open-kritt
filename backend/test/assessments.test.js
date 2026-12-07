@@ -358,7 +358,14 @@ test('status transitions follow the documented table', () => {
     }
     assert.ok(assessmentTransitionAllowed(from, from), 'repeating the current status is a no-op');
   }
-  assert.deepEqual(allowed.sort(), ['failed->pending', 'pending->stopped', 'running->stopped', 'stopped->pending']);
+  assert.deepEqual(allowed.sort(), [
+    'failed->pending',
+    'needs_decision->stopped',
+    'pending->stopped',
+    'running->stopped',
+    'stopped->pending',
+    'waiting_for_scans->stopped',
+  ]);
   assert.deepEqual(ASSESSMENT_TRANSITIONS.completed, []);
   assert.equal(assessmentTransitionAllowed('unknown', 'pending'), false);
 });
@@ -820,6 +827,7 @@ test('serializers return string ids, camelCase fields and safe defaults', () => 
     deploymentContext: 'ctx',
     codexAccessProgram: null,
     attackerModel: '',
+    launch: null,
   });
   assert.deepEqual(assessment.counts, { findings: {} });
   assert.equal(serializeAssessment({ id: 1n, report: {} }).hasReport, true);
@@ -830,6 +838,7 @@ test('serializers return string ids, camelCase fields and safe defaults', () => 
     deploymentContext: '',
     codexAccessProgram: null,
     attackerModel: '',
+    launch: null,
   });
   assert.equal(configurationView({ codex_access_program: 'daybreak_blue' }).codexAccessProgram, 'daybreak_blue');
 

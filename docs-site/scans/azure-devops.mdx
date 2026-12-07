@@ -1,0 +1,134 @@
+---
+title: 'Azure DevOps repositories'
+description: 'Scan an Azure Repos (Git) repository at an exact commit with a read-only, allowlisted token.'
+---
+
+open·kritt can scan a Git repository hosted in **Azure DevOps (Azure Repos)** directly from the
+web UI. The source goes straight from Azure DevOps to your open·kritt server over HTTPS; no
+third party is involved, and only the git protocol is used (no Azure DevOps REST API).
+
+## 1. Create a read-only Personal Access Token
+
+In Azure DevOps, open **User settings → Personal access tokens → New Token**:
+
+- **Organization**: only the organization that holds the repositories you will scan.
+- **Scopes**: **Custom defined**, then only **Code → Read**. Do not grant Write, Manage or
+  any other scope.
+- **Expiration**: as short as is practical for you (for example 30 or 90 days). When it
+  expires, scans and the ref picker fail with an authentication error; create a new token
+  and save it again in Settings.
+
+Least privilege: prefer a dedicated service account that can read only the repositories you
+intend to scan, so the token cannot read anything else even if it were leaked. Revoke the
+token in Azure DevOps when you no longer need it, and remove it from open·kritt.
+
+## 2. Save the token and the repository allowlist
+
+In open·kritt, open **Settings → Azure DevOps**:
+
+1. Paste the token into **Token**. The field is write-only: after saving, the page only shows
+   **Configured** and the token is never returned by the API.
+2. List the repositories the token may be used for under **Allowed repositories**, one per
+   line, as `organization/project/repository` (for example `contoso/Payments/api`). Names
+   are compared case-insensitively; spaces may be typed as-is or as `%20`.
+   `organization/project/*` allows every repository of one project, but only when you type the
+   `*` explicitly. There is no organization-wide wildcard.
+3. Click **Save token and allowlist**. To change only the allowlist later, leave the token
+   field empty and click **Save allowlist**. **Remove token** deletes the stored token.
+
+The backend and the engine both refuse to use the token for a repository that is not on the
+allowlist, including for **Test connection** and the branch/tag picker.
+
+## 3. Create the scan
+
+On **New scan**, keep **Remote** and paste the repository URL. Accepted forms:
+
+| Form | Example |
+| --- | --- |
+| Standard | `https://dev.azure.com/contoso/Payments/_git/api` |
+| Clone URL with user name | `https://contoso@dev.azure.com/contoso/Payments/_git/api` (the user part is dropped) |
+| Legacy host | `https://contoso.visualstudio.com/Payments/_git/api` |
+| Names with spaces | `https://dev.azure.com/contoso/My%20Project/_git/api` |
+
+Every form is stored as the canonical `https://dev.azure.com/{organization}/{project}/_git/{repository}`
+URL, so the server only connects to `dev.azure.com`. URLs with credentials (`user:token@`), a
+port, a query string, a fragment, path traversal, plain `http`, or any other host are refused
+with an explanation; put the token in Settings instead.
+
+Then:
+
+1. Click **Test connection**. open·kritt lists the branches and tags with the stored token.
+2. Choose **Branch** or **Tag** and pick one from the list, or choose **Commit** and paste a
+   full 40-character commit SHA.
+3. The form shows the **resolved commit**. The scan is created with that exact commit, never
+   with a moving branch name or `HEAD`, so the result is reproducible and assessments can
+   compare scans of the same commit. The scan list and scan page show the repository as
+   `organization/project/repository` with its commit.
+
+The same repository and revision picker is used by **Assessments → New assessment**, so an
+Azure DevOps repository can be assessed end to end from the UI; see
+[Run your first assessment from the UI](/assessments/run-from-the-ui).
+
+Azure DevOps repositories can also be added as [dependencies](/scans/dependencies); their
+branch, tag or `HEAD` is resolved to a full commit when the scan is created.
+
+## What connects where
+
+| Container | Connects to | Why |
+| --- | --- | --- |
+| backend | `dev.azure.com:443` | `git ls-remote` for Test connection, the branch/tag list and ref resolution |
+| engine | `dev.azure.com:443` | `git fetch` of the selected commit |
+| scan runners | never Azure DevOps | they receive only the exported files |
+
+If your network restricts outbound traffic, allow HTTPS to `dev.azure.com` from the backend
+and engine containers. Legacy `*.visualstudio.com` URLs are rewritten to `dev.azure.com`, so
+they need no extra rule. The optional scan egress proxy (`ENGINE_SCAN_EGRESS_ALLOW`) is for
+scan runners only and does **not** need `dev.azure.com`.
+
+## What leaves the server, and what does not
+
+- The token is encrypted at rest with AES-256-GCM. The database
+  (`workflows.repository_credentials`) holds only the key id, a random nonce, the ciphertext
+  and the authentication tag. The 256-bit key is generated on first use in an owner-only
+  (`0600`) key file outside the database: `OPEN_KRITT_SECRET_KEYS_HOST`
+  (default `./.data/secret-keys`), mounted read-write into the backend and read-only into the
+  engine. It is not mounted into executor-view or any scan runner. A database backup alone
+  therefore does not reveal the token.
+- The token is decrypted only in memory, by the backend (for `ls-remote`) or the engine (for
+  the fetch), after the allowlist check. Git receives it only as an `http.<repository
+  URL>.extraHeader` Basic header through `GIT_CONFIG_*` environment variables: never on a
+  command line, in a remote URL or in a git config file. Credential helpers, prompts,
+  hooks, user/system git configuration, redirects and every protocol except HTTPS are
+  disabled.
+- The token and its Basic header form are redacted from error messages, logs, audit events,
+  job transcripts, stored results and model prompts.
+- Scan runners receive only the files of the selected commit: no `.git` directory, no remote
+  URL, no git configuration, no token and no network route to Azure DevOps. The runner's
+  network egress is chosen by the model provider exactly as for other scans.
+- The selected model provider receives the repository contents during analysis, as with any
+  scan.
+
+### Key backup and rotation
+
+Back up the key folder separately from database backups. Losing the key file only means the
+token must be entered again. To rotate the key, remove the token in Settings, delete
+`repository-credentials.key`, then save the token again: a new key is created. If the key no
+longer matches the stored token, open·kritt refuses to decrypt it and asks you to re-enter the
+token.
+
+## Limits
+
+- **Submodules** are not fetched or analysed. Their paths are recorded under
+  `source_intake.not_analysed.submodules` in the workspace manifest and in the engine log.
+- **Git LFS** files are not downloaded; they stay as small pointer files and are listed under
+  `source_intake.not_analysed.lfs_files`.
+- **Size and time**: a fetch is limited to `ENGINE_AZURE_DEVOPS_MAX_REPO_MB` (default
+  2048 MB) and `ENGINE_AZURE_DEVOPS_FETCH_TIMEOUT_SECONDS` (default 900 s); larger or slower
+  repositories fail with a clear error.
+- The engine first fetches only the selected commit (`--depth 1`). If Azure DevOps refuses
+  that, it fetches the branches and checks out the commit.
+- One token is supported. Only HTTPS is supported (no SSH).
+- The **patched since** history context used by some post-scripts is not available for Azure
+  DevOps scans, because the workspace has no Git history.
+
+Back to [local vs remote targets](/scans/local-vs-remote).

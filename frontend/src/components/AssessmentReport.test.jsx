@@ -283,7 +283,7 @@ describe('assessment report pieces', () => {
     expect(out).toContain('href="/assessments/5"');
     expect(out).toContain('Release audit');
     expect(out).toContain('L2');
-    expect(html(<AssessmentsEmpty />)).toContain('created through the API');
+    expect(html(<AssessmentsEmpty />)).toContain('New assessment');
   });
 });
 

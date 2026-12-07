@@ -10,6 +10,8 @@ import threading
 from contextlib import contextmanager
 from pathlib import Path
 
+from . import azure_devops
+
 REPO_FULL_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 _THREAD_LOCKS: dict[str, threading.Lock] = {}
@@ -45,6 +47,11 @@ class RepoError(RuntimeError):
 
 def normalize_repo_full(repo_full: str) -> str:
     raw = (repo_full or "").strip()
+    if azure_devops.looks_like_azure_devops_url(raw):
+        try:
+            return azure_devops.parse_url(raw).canonical_url
+        except azure_devops.AzureDevOpsError:
+            return raw
     if REPO_FULL_RE.match(raw):
         return raw.removesuffix(".git")
     match = re.match(r"^https://github\.com/([^/]+)/([^/#?]+?)(?:\.git)?/?(?:[#?].*)?$", raw)
@@ -140,6 +147,12 @@ def github_clone_url(repo_full: str, github_token: str | None = None) -> str:
 def resolve_remote_head(repo_full: str, github_token: str | None = None) -> str:
     """Resolve a repository's current HEAD without persisting credentials."""
 
+    if azure_devops.looks_like_azure_devops_url(repo_full):
+        # Azure DevOps scans are pinned to a full commit when they are created.
+        raise RepoError(
+            "Azure DevOps scans must be pinned to a full 40-character commit SHA; "
+            "create the scan from the web UI, which resolves the branch or tag first."
+        )
     normalized = normalize_repo_full(repo_full)
     if not REPO_FULL_RE.fullmatch(normalized):
         raise RepoError(f"repo_full must be GitHub owner/repo, got {repo_full!r}")

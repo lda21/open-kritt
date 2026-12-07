@@ -43,6 +43,8 @@ DEFAULT_ASSESSMENT_WORKERS = 1
 MAX_ASSESSMENT_WORKERS = 64
 CANDIDATES_PER_PASS = 5
 ERROR_LOG_INTERVAL_SECONDS = 60.0
+# How often waiting assessments (launched with their scans) are checked for hand-off.
+PROMOTION_INTERVAL_SECONDS = 5.0
 
 
 def assessments_supported(db: Any) -> bool:
@@ -72,6 +74,7 @@ class AssessmentScheduler:
         self._in_use = 0
         self._turn: dict[int, str] = {}
         self._last_error_log = 0.0
+        self._last_promotion: float | None = None
 
     def configured_capacity(self) -> int:
         return runtime_int(
@@ -115,10 +118,33 @@ class AssessmentScheduler:
         except OSError:
             return False
 
+    def promote_waiting(self) -> int:
+        """Hand assessments whose member scans finished over to processing; at most every few seconds."""
+
+        promote = getattr(self.store, "promote_waiting_assessments", None)
+        if promote is None:  # test doubles and older stores
+            return 0
+        now = time.perf_counter()
+        with self._lock:
+            if self._last_promotion is not None and now - self._last_promotion < PROMOTION_INTERVAL_SECONDS:
+                return 0
+            self._last_promotion = now
+        try:
+            with self.store.connect() as conn:
+                rows = promote(conn)
+                conn.commit()
+        except Exception:  # noqa: BLE001 - promotion problems must never stop scan work
+            LOGGER.warning("promoting waiting security assessments failed", exc_info=True)
+            return 0
+        for row in rows:
+            LOGGER.info("security assessment %s: member scans finished, now %s", row["id"], row["status"])
+        return len(rows)
+
     def run_once(self, worker_id: int) -> bool:
         worker = self.worker
         if self.capacity() <= 0 or not worker._worker_can_pick_job(worker_id):
             return False
+        self.promote_waiting()
         if not self._acquire():
             return False
         started = self.concurrency.assessment.clock()

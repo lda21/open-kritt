@@ -10,11 +10,22 @@ import {
   storedCodexAccessProgram,
   validateCodexAccessProgram,
 } from './codexAccessProgram.js';
+import { launchView } from './assessmentLaunch.js';
 import { LOCAL_SNAPSHOT_REVISION } from './constants.js';
+import { isFullCommitSha } from './repositoryRefs.js';
 import { scanSourceRevision } from './serialize.js';
 import { validateModelSelection, ValidationError } from './validation.js';
 
-export const ASSESSMENT_STATUSES = Object.freeze(['pending', 'running', 'completed', 'failed', 'stopped']);
+export const ASSESSMENT_STATUSES = Object.freeze([
+  'pending',
+  'running',
+  'completed',
+  'failed',
+  'stopped',
+  // Launched together with the member scans (043): waiting for them, or for an operator decision.
+  'waiting_for_scans',
+  'needs_decision',
+]);
 export const ASSESSMENT_STAGES = Object.freeze([
   'collect',
   'tool_normalize',
@@ -46,10 +57,12 @@ export const ASSESSMENT_TRANSITIONS = Object.freeze({
   stopped: Object.freeze(['pending']),
   failed: Object.freeze(['pending']),
   completed: Object.freeze([]),
+  waiting_for_scans: Object.freeze(['stopped']),
+  needs_decision: Object.freeze(['stopped']),
 });
 export const DELETABLE_ASSESSMENT_STATUSES = Object.freeze(['completed', 'failed', 'stopped']);
 // Tool output can be imported until the engine plans the collect stage.
-export const TOOL_RUN_ACCEPTING_STATUSES = Object.freeze(['pending', 'stopped']);
+export const TOOL_RUN_ACCEPTING_STATUSES = Object.freeze(['pending', 'stopped', 'waiting_for_scans', 'needs_decision']);
 
 export const TOOL_INPUT_FORMATS = Object.freeze([
   'sarif',
@@ -174,7 +187,7 @@ function integerInRange(value, { field, label, min, max, errors }) {
  * ValidationError (422) listing every problem. Member scans and the ranker are
  * checked against the database by the route.
  */
-export function validateAssessmentCreate(rawBody) {
+export function validateAssessmentCreate(rawBody, { requireScanIds = true } = {}) {
   const body = rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody) ? rawBody : {};
   const errors = [];
 
@@ -188,7 +201,9 @@ export function validateAssessmentCreate(rawBody) {
 
   const scanIdsInput = pick(body, 'scanIds', 'scan_ids');
   const scanIds = [];
-  if (!Array.isArray(scanIdsInput.value)) {
+  if (!requireScanIds) {
+    // The launch flow creates the member scans itself.
+  } else if (!Array.isArray(scanIdsInput.value)) {
     errors.push({ field: 'scanIds', message: 'scanIds must be an array of scan ids.' });
   } else if (scanIdsInput.value.length < MIN_MEMBER_SCANS || scanIdsInput.value.length > MAX_MEMBER_SCANS) {
     errors.push({
@@ -344,14 +359,14 @@ export function validateAssessmentCreate(rawBody) {
  * mix of scans with and without one, are rejected. Local scans that all lack it are
  * accepted; the report then states that the revision was not recorded.
  */
-export function checkMemberScans(requestedIds, scans) {
+export function checkMemberScans(requestedIds, scans, { requireCompleted = true } = {}) {
   const byId = new Map(scans.map((scan) => [BigInt(scan.id), scan]));
   const missing = requestedIds.filter((id) => !byId.has(id));
   if (missing.length) {
     throw new ValidationError([{ field: 'scanIds', message: `Scan(s) not found: ${missing.join(', ')}.` }]);
   }
   const notCompleted = requestedIds.filter((id) => byId.get(id).status !== 'completed');
-  if (notCompleted.length) {
+  if (requireCompleted && notCompleted.length) {
     throw new ValidationError([
       { field: 'scanIds', message: `Only completed scans can be assessed; not completed: ${notCompleted.join(', ')}.` },
     ]);
@@ -362,6 +377,18 @@ export function checkMemberScans(requestedIds, scans) {
   }
   const first = byId.get(requestedIds[0]);
   if (first.commitSha === LOCAL_SNAPSHOT_REVISION) checkDeclaredRevisions(requestedIds, byId);
+  else if (!isFullCommitSha(first.commitSha)) {
+    // A branch, tag or HEAD is resolved by the engine separately for every scan, so the
+    // scans may have analysed different commits. Only scans pinned to one commit are combined.
+    throw new ValidationError([
+      {
+        field: 'scanIds',
+        message:
+          `The scans target the unresolved revision "${first.commitSha}", so they may have analysed different ` +
+          'commits. Assess scans pinned to a full commit SHA (New assessment pins one commit for every scan).',
+      },
+    ]);
+  }
   return { repoFull: first.repoFull, commitSha: first.commitSha };
 }
 
@@ -943,6 +970,7 @@ export function configurationView(configuration) {
     deploymentContext: typeof value.deployment_context === 'string' ? value.deployment_context : '',
     codexAccessProgram: storedCodexAccessProgram(value),
     attackerModel: typeof value.attacker_model === 'string' ? value.attacker_model : '',
+    launch: launchView(value),
   };
 }
 
