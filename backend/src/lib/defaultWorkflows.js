@@ -12,6 +12,38 @@ export function isDefaultWorkflowName(name) {
   return DEFAULT_WORKFLOW_NAMES.includes(name);
 }
 
+// The step rows a built-in workflow seed installs, in workflow order.
+export function seedStepRows(workflow) {
+  const maxDepth = Math.max(...workflow.levels.map((l) => l.depth));
+  const rows = [];
+  for (const level of workflow.levels) {
+    const isLastStep = level.isLastStep ?? level.depth === maxDepth;
+    for (const step of level.steps) {
+      rows.push({
+        content: step.content,
+        outputFormat: JSON.stringify(level.outputFormat),
+        name: step.name,
+        depth: level.depth,
+        multiOutput: level.multiOutput,
+        consumesAll: level.consumeAll ?? false,
+        isLastStep,
+        outputTable: level.outputTable || (isLastStep ? VULNERABILITIES_TABLE : STEP_RESULTS_TABLE),
+      });
+    }
+  }
+  return rows;
+}
+
+// Create new step rows for a seed; returns their ids in workflow order.
+export async function createSeedSteps(tx, workflow) {
+  const stepIds = [];
+  for (const data of seedStepRows(workflow)) {
+    const created = await tx.step.create({ data });
+    stepIds.push(created.id);
+  }
+  return stepIds;
+}
+
 export async function ensureDefaultWorkflows(client = prisma) {
   return client.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('open-kritt-default-workflows'))`;
@@ -28,26 +60,7 @@ export async function ensureDefaultWorkflows(client = prisma) {
         if (stepCount === existing.stepIds.length) continue;
       }
 
-      const stepIds = [];
-      for (const level of workflow.levels) {
-        const maxDepth = Math.max(...workflow.levels.map((l) => l.depth));
-        const isLastStep = level.isLastStep ?? level.depth === maxDepth;
-        for (const step of level.steps) {
-          const created = await tx.step.create({
-            data: {
-              content: step.content,
-              outputFormat: JSON.stringify(level.outputFormat),
-              name: step.name,
-              depth: level.depth,
-              multiOutput: level.multiOutput,
-              consumesAll: level.consumeAll ?? false,
-              isLastStep,
-              outputTable: level.outputTable || (isLastStep ? VULNERABILITIES_TABLE : STEP_RESULTS_TABLE),
-            },
-          });
-          stepIds.push(created.id);
-        }
-      }
+      const stepIds = await createSeedSteps(tx, workflow);
 
       const data = { name: workflow.name, description: workflow.description, stepIds, extra: workflow.extra || [] };
       const saved = existing
