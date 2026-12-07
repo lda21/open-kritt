@@ -174,6 +174,7 @@ class InMemoryAssessmentStore:
                 "canonical_id": None,
                 "dedupe_method": None,
                 "dedupe_reason": None,
+                "dedupe_details": None,
                 "validation_verdict": None,
                 "validation": None,
                 "impact_level": None,

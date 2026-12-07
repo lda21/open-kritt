@@ -211,7 +211,12 @@ def requirements_responder(prompt, schema, call_index):
 
 def dedupe_responder(prompt, schema, call_index):
     ids = [item["id"] for item in json_line_after(prompt, "Findings JSON:")]
-    return {"_kritt_extractor_helper": True, "clusters": [{"ids": ids, "reason": "same injection"}]}
+    return {
+        "_kritt_extractor_helper": True,
+        "clusters": [{"ids": ids, "reason": "same injection"}],
+        "control_gap_groups": [],
+        "related": [],
+    }
 
 
 @pytest.fixture

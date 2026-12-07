@@ -413,10 +413,71 @@ def test_build_report_and_markdown_include_assurance_findings_and_attribution():
     assert "Finding 1 \\| pipe" in markdown
     assert "### Merged duplicates" in markdown
     assert "Outcome: 1 applicable requirement(s) fail with verified evidence" in markdown
-    assert "| #1 Finding 1 \\| pipe | Finding 2 \\| pipe | CWE-89 | Second look | src/app.py:5 |" in markdown
+    assert "| #1 Finding 1 \\| pipe | Finding 2 \\| pipe | CWE-89 | Second look | src/app.py:5 | - |" in markdown
+    assert "### Control-gap groups" not in markdown, "findings without dedupe details render as before"
     assert "because \\| &lt;b&gt;" in markdown
     assert "CC BY-SA 4.0" in markdown
     assert "https://github.com/OWASP/ASVS" in markdown
+
+
+def test_report_shows_control_gap_groups_related_links_locations_and_review_flags():
+    def details(identifier, **extra):
+        base = {
+            "version": 2,
+            "member_ids": [identifier],
+            "affected_locations": [],
+            "distinct_locations": [f"src/views/v{identifier}.py:10"],
+            "impact_classes": ["request_forgery"],
+            "cwes": ["CWE-352"],
+            "sources": ["scan"],
+            "control_gap_group": {"id": "a:gap:1", "control": "anti-forgery tokens", "finding_ids": [1, 2]},
+            "related": [],
+            "post_check": [],
+            "review": False,
+        }
+        base.update(extra)
+        return base
+
+    findings = [
+        finding(
+            1,
+            cwe="CWE-352",
+            dedupe_details=details(
+                1,
+                related=[{"finding_id": 2, "relation": "split_for_review", "reason": "control_gap_instance"}],
+                post_check=[{"proposed_ids": [1, 2], "action": "split", "reasons": ["control_gap_instance"]}],
+                review=True,
+                distinct_locations=["src/views/v1.py:10", "src/views/v1.py:40"],
+            ),
+        ),
+        finding(2, cwe="CWE-352", dedupe_details=details(2)),
+        finding(3, dedupe_details={"version": 2, "canonical_id": 1, "cluster_id": "a:1"}),
+        finding(4, dedupe_details=None),
+    ]
+    section = canonical_findings_section(findings, [])
+    by_id = {item["id"]: item for item in section}
+    assert by_id[1]["dedupe"]["split_reasons"] == ["control_gap_instance"]
+    assert by_id[1]["dedupe"]["review"] is True
+    assert by_id[3]["dedupe"] is None and by_id[4]["dedupe"] is None
+    report = build_report(
+        assessment={"id": 1, "name": "x", "status": "completed", "asvs_level": 1},
+        member_scans=[],
+        tool_runs=[],
+        findings=findings,
+        requirements=[],
+        catalog=CATALOG,
+        surface=None,
+        jobs=[],
+        stage_notes={},
+        technology_profile=None,
+        evidence_available=True,
+        generated_at="2026-01-01T00:00:00Z",
+    )
+    markdown = render_markdown(report)
+    assert "| a:gap:1 | anti-forgery tokens | #1, #2 |" in markdown
+    assert "| #1 | #2 | split_for_review | control_gap_instance |" in markdown
+    assert "### Affected locations and de-duplication review" in markdown
+    assert "src/views/v1.py:10, src/views/v1.py:40" in markdown
 
 
 def test_md_cell_escapes_table_breaking_characters():

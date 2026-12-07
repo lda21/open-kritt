@@ -852,6 +852,7 @@ export function serializeFinding(row) {
     canonicalId: idString(row.canonicalId),
     dedupeMethod: row.dedupeMethod ?? null,
     dedupeReason: row.dedupeReason ?? null,
+    dedupeDetails: isObject(row.dedupeDetails) ? row.dedupeDetails : null,
     validationVerdict: row.validationVerdict ?? null,
     validation: isObject(row.validation) ? row.validation : null,
     cwe: row.cwe ?? null,
