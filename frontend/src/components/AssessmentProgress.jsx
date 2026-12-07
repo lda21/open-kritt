@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Button, StatusBadge } from './ui.jsx';
 import Sparkline from './operations/Sparkline.jsx';
+import BurndownChart from './BurndownChart.jsx';
 import { formatDuration } from '../lib/operations.js';
 import { useSecondClock } from '../lib/useOperationsStatus.js';
 import { hasStoredTimeline, useAssessmentProgress } from '../lib/useAssessmentProgress.js';
@@ -23,6 +24,16 @@ import {
   timelineSeries,
   timelineTotals,
 } from '../lib/assessmentProgress.js';
+import {
+  averageSpeed,
+  burndownSeries,
+  knownWork,
+  peakSpeedFromSamples,
+  peakSpeedFromTimeline,
+  projectRemaining,
+  remainingRows,
+  runnersInUse,
+} from '../lib/burndown.js';
 
 const cardStyle = {
   border: '1px solid var(--border)',
@@ -165,64 +176,105 @@ export function ScanProgressList({ rows }) {
 
 const timeOfDay = (value) => new Date(value).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
-export function ProgressChart({ series, source, backfilling, auditFailed }) {
+const intervalText = `${Math.round(PROGRESS_POLL_MS / 1000)} s`;
+
+function scopeNote(burndown) {
+  if (burndown.source !== 'audit') {
+    return (
+      `Every line is sampled by this browser every ${intervalText} while this page is open (about one point a minute is kept); ` +
+      'gaps while it was closed are not filled.'
+    );
+  }
+  const audit =
+    "Completed, failed and jobs started come from the engine's job audit log and cover the whole run" +
+    `${burndown.binMinutes ? ` (${burndown.binMinutes}-minute steps)` : ''}.`;
+  const noQueueHistory =
+    'The engine keeps no history of its waiting queue, so known jobs and remaining are recorded by this browser';
+  if (burndown.observedFrom === null) {
+    return `${audit} ${noQueueHistory} while this page is open during the run, and none was recorded for this run yet.${
+      burndown.hasStarts ? ' Jobs started is a lower bound on the known work.' : ''
+    }`;
+  }
+  return (
+    `${audit} ${noQueueHistory}: since ${timeOfDay(burndown.observedFrom)}, every ${intervalText} while this page is open, ` +
+    `kept between visits.${burndown.hasStarts ? ' Before that only jobs started is known, a lower bound on the known work.' : ''}`
+  );
+}
+
+export function ProgressChart({ burndown, projection, active, series, backfilling, auditFailed }) {
   const points = series.points;
-  const timestamps = points.map((point) => point.at);
-  const sourceNote =
-    source === 'audit'
-      ? `From the engine's job audit log (finished jobs of the member scans and the assessment)${
-          series.binMinutes ? `, in ${series.binMinutes}-minute bins` : ''
-        }. Kept in this browser between visits.`
-      : 'Sampled by this browser every ' +
-        `${Math.round(PROGRESS_POLL_MS / 1000)} s while this page is open; gaps while it was closed are not filled. ` +
-        'Speed is between consecutive samples.';
   return (
     <div>
-      <div className="ops-sparks" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))' }}>
-        <div className="ops-card">
-          <Sparkline
-            title="Completed jobs (cumulative)"
-            min={0}
-            height={90}
-            timestamps={timestamps}
-            series={[{ label: 'completed', color: 'var(--ok)', values: points.map((point) => point.cumulative) }]}
-          />
+      <div className="ops-card">
+        <div style={{ ...titleStyle, marginBottom: 8 }}>BURNDOWN</div>
+        <BurndownChart series={burndown} projection={projection} active={active} />
+        <div style={{ ...noteStyle, marginTop: 8 }}>
+          {scopeNote(burndown)}
+          {burndown.partial &&
+            ' Some samples miss the queue of a scan that did not report it, so known jobs is a lower bound there.'}
         </div>
-        <div className="ops-card">
+      </div>
+      {points.length > 1 && (
+        <div className="ops-card" style={{ marginTop: 12 }}>
           <Sparkline
-            title="Speed"
+            title={`Speed${series.binMinutes ? ` (${series.binMinutes}-minute steps)` : ''}`}
             unit=" jobs/min"
             min={0}
-            height={90}
+            height={70}
             format={formatPerMinute}
-            timestamps={timestamps}
+            timestamps={points.map((point) => point.at)}
             series={[{ label: 'jobs/min', color: 'var(--run)', values: points.map((point) => point.perMinute) }]}
           />
         </div>
-      </div>
-      <div
-        style={{
-          ...noteStyle,
-          marginTop: 6,
-          display: 'flex',
-          justifyContent: 'space-between',
-          gap: 8,
-          flexWrap: 'wrap',
-        }}
-      >
-        <span>{sourceNote}</span>
-        {points.length > 1 && (
-          <span className="mono">
-            {timeOfDay(points[0].at)} – {timeOfDay(points[points.length - 1].at)}
-          </span>
-        )}
-      </div>
+      )}
       {backfilling && <div style={{ ...noteStyle, marginTop: 4 }}>Reading earlier history from the audit log…</div>}
       {auditFailed && (
         <div style={{ ...noteStyle, marginTop: 4 }}>
           Part of the job audit log could not be read; the chart may be incomplete.
         </div>
       )}
+    </div>
+  );
+}
+
+const cell = { padding: '3px 8px', textAlign: 'right' };
+
+export function RemainingTable({ rows }) {
+  if (!rows.length) return null;
+  const show = (value) => (value === null || value === undefined ? '—' : value);
+  return (
+    <div style={{ overflowX: 'auto' }}>
+      <table className="mono" style={{ fontSize: 12, borderCollapse: 'collapse', width: '100%' }}>
+        <thead>
+          <tr style={{ color: 'var(--text-3)', fontSize: 11 }}>
+            <th style={{ ...cell, textAlign: 'left', fontWeight: 500 }}>scan</th>
+            <th style={{ ...cell, fontWeight: 500 }}>completed</th>
+            <th style={{ ...cell, fontWeight: 500 }}>failed</th>
+            <th style={{ ...cell, fontWeight: 500 }}>running</th>
+            <th style={{ ...cell, fontWeight: 500 }}>waiting</th>
+            <th style={{ ...cell, fontWeight: 600 }}>remaining</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((row) => (
+            <tr key={row.id} style={{ borderTop: '1px solid var(--border-2, var(--border))' }}>
+              <td style={{ ...cell, textAlign: 'left', overflowWrap: 'anywhere' }}>
+                {row.kind === 'scan' ? (
+                  <Link to={`/scans/${encodeURIComponent(row.id)}`} style={{ color: 'var(--accent)' }}>
+                    #{row.id}
+                  </Link>
+                ) : null}{' '}
+                {row.label}
+              </td>
+              <td style={cell}>{show(row.done)}</td>
+              <td style={cell}>{show(row.failed)}</td>
+              <td style={cell}>{show(row.running)}</td>
+              <td style={cell}>{row.waiting === null ? 'not reported' : row.waiting}</td>
+              <td style={{ ...cell, fontWeight: 600 }}>{row.remaining === null ? `${row.running}+` : row.remaining}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </div>
   );
 }
@@ -262,6 +314,19 @@ export function AssessmentProgressView({
       : sampleSeries(samples);
   const engineReporting = Boolean(operations?.available);
   const engine = overall.engine;
+  const known = knownWork(overall.jobs);
+  const burndown = burndownSeries({
+    timeline,
+    samples,
+    start: assessment.createdAt,
+    end: finished ? duration?.end : null,
+    now,
+  });
+  const projection = active ? projectRemaining(burndown.points, speed?.perMinute) : null;
+  const average = averageSpeed(known.done, duration?.seconds);
+  const peak = source === 'audit' ? peakSpeedFromTimeline(timeline) : peakSpeedFromSamples(samples);
+  const runners = runnersInUse(operations, assessment);
+  const plus = known.partial ? '+' : '';
 
   return (
     <section style={cardStyle} aria-labelledby="assessment-progress-title">
@@ -289,36 +354,71 @@ export function AssessmentProgressView({
         </span>
       </div>
 
-      <div className="ops-tiles" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(150px, 1fr))' }}>
-        <Tile label="Completed jobs" value={overall.jobs.done} />
-        <Tile label="Running" value={overall.jobs.running} />
+      <div className="ops-tiles" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(140px, 1fr))' }}>
         <Tile
-          label="Waiting"
-          value={`${overall.jobs.waiting}${overall.jobs.waitingUnknown ? '+' : ''}`}
+          label={finished ? 'Total duration' : 'Elapsed'}
+          value={duration ? formatDuration(duration.seconds) : '—'}
+          sub={finished ? 'created → finished' : 'since created'}
+        />
+        <Tile
+          label="Known jobs"
+          value={`${known.total}${plus}`}
+          sub="finished + running + waiting"
+          title="All jobs known now. Scans add more as they run, so this total grows."
+        />
+        <Tile label="Completed" value={known.done} />
+        <Tile
+          label="Remaining"
+          value={`${known.remaining}${plus}`}
           sub={
             overall.jobs.waitingUnknown
               ? `queue not reported for ${overall.jobs.waitingUnknown} scan${overall.jobs.waitingUnknown === 1 ? '' : 's'}`
               : active && !engineReporting
                 ? 'engine not reporting'
-                : 'known now'
+                : `${known.running} running · ${known.waiting} waiting`
           }
-          title="Jobs the engine has queued now. Scans add more as they run."
+          title="Running plus waiting jobs the engine knows now. Scans add more as they run."
         />
-        <Tile label="Failed" value={overall.jobs.failed} sub="failed job attempts" />
-        <Tile label="Scans done" value={overall.scans.done} unit={`of ${overall.scans.total}`} />
+        <Tile label="Failed" value={known.failed} sub="failed job attempts" />
+        <Tile
+          label="Finished"
+          value={known.percent === null ? '—' : `${Math.floor(known.percent)}%`}
+          sub={`of known jobs${known.partial ? ' (queue partly unknown)' : ''}`}
+          title="Completed or failed jobs as a share of the jobs known now; not a share of the final total."
+        />
         {!finished && (
           <Tile
-            label="Speed"
+            label="Speed now"
             value={speed ? formatPerMinute(speed.perMinute) : '—'}
             unit="jobs/min"
             sub={speed ? `last ${Math.round(speed.minutes)} min` : `needs a minute of data`}
           />
         )}
         <Tile
-          label={finished ? 'Total duration' : 'Elapsed'}
-          value={duration ? formatDuration(duration.seconds) : '—'}
-          sub={finished ? 'created → finished' : 'since created'}
+          label="Average speed"
+          value={average ? formatPerMinute(average.perMinute) : '—'}
+          unit="jobs/min"
+          sub="since created"
         />
+        <Tile
+          label="Peak speed"
+          value={peak ? formatPerMinute(peak.perMinute) : '—'}
+          unit="jobs/min"
+          sub={
+            peak
+              ? `best ${peak.windowMinutes} min, at ${timeOfDay(peak.at)}`
+              : `needs ${SPEED_WINDOW_MINUTES} min of data`
+          }
+        />
+        {active && (
+          <Tile
+            label="Runners in use"
+            value={runners ? runners.mine : '—'}
+            unit={runners ? `of ${runners.engine}` : undefined}
+            sub={runners ? 'this assessment · engine-wide' : 'engine not reporting'}
+          />
+        )}
+        <Tile label="Scans done" value={overall.scans.done} unit={`of ${overall.scans.total}`} />
       </div>
 
       {!finished && (
@@ -337,7 +437,14 @@ export function AssessmentProgressView({
 
       <div style={{ marginTop: 16 }}>
         {historyShown ? (
-          <ProgressChart series={series} source={source} backfilling={backfilling} auditFailed={auditFailed} />
+          <ProgressChart
+            burndown={burndown}
+            projection={projection}
+            active={active}
+            series={series}
+            backfilling={backfilling}
+            auditFailed={auditFailed}
+          />
         ) : (
           <Button variant="ghost" onClick={onShowHistory}>
             Show run timeline
@@ -347,7 +454,9 @@ export function AssessmentProgressView({
 
       {rows.length > 0 && (
         <div style={{ marginTop: 18 }}>
-          <div style={{ ...titleStyle, marginBottom: 10 }}>MEMBER SCANS</div>
+          <div style={{ ...titleStyle, marginBottom: 6 }}>REMAINING BY SCAN</div>
+          <RemainingTable rows={remainingRows(rows, engine)} />
+          <div style={{ ...titleStyle, margin: '16px 0 10px' }}>MEMBER SCANS</div>
           <ScanProgressList rows={rows} />
         </div>
       )}

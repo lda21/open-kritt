@@ -69,7 +69,8 @@ describe('AssessmentProgressView', () => {
     expect(markup).toContain('36 waiting');
     expect(markup).toContain('30 of 400 job limit started');
     expect(markup).toContain('job audit log');
-    expect(markup).toContain('Completed jobs (cumulative)');
+    expect(markup).toContain('BURNDOWN');
+    expect(markup).toContain('REMAINING BY SCAN');
   });
 
   it('labels a browser-sampled chart and an unreported queue', () => {
@@ -88,7 +89,7 @@ describe('AssessmentProgressView', () => {
         now={now}
       />
     );
-    expect(markup).toContain('Sampled by this browser');
+    expect(markup).toContain('sampled by this browser');
     expect(markup).toContain('waiting not reported');
     expect(markup).toContain('queue not reported for 1 scan');
   });
@@ -111,5 +112,61 @@ describe('AssessmentProgressView', () => {
     expect(markup).toContain('2 h 05 min');
     expect(markup).toContain('Show run timeline');
     expect(markup).not.toContain('Known queue drains');
+  });
+
+  it('draws a burndown with recorded scope, a labelled projection and the summary figures', () => {
+    const now = T0 + 30 * MIN;
+    const starts = Array.from({ length: 60 }, (_, index) => ({
+      id: String(1000 + index),
+      createdAt: new Date(T0 + index * 20_000).toISOString(),
+      event: 'attempt_started',
+      attempt: 1,
+      payload: {},
+    }));
+    const late = Array.from({ length: 20 }, (_, index) => ({
+      id: String(2000 + index),
+      createdAt: new Date(T0 + 20 * MIN + index * 30_000).toISOString(),
+      event: 'job_finished',
+      payload: { status: 'completed' },
+    }));
+    const timeline = addAuditEvents(
+      addAuditEvents(auditTimeline(now), 'scan:1:starts', starts, { now }),
+      'scan:1',
+      late,
+      { now }
+    );
+    const samples = Array.from({ length: 11 }, (_, index) => ({
+      at: T0 + (20 + index) * MIN,
+      done: 38,
+      failed: 1,
+      remaining: 40 - index,
+    }));
+    const markup = html(
+      <AssessmentProgressView
+        assessment={assessment()}
+        scanDetails={scanDetails}
+        operations={{
+          ...operations,
+          status: {
+            ...operations.status,
+            engine_running_units: { scans: { 1: 4 } },
+            pools: { runners: { running: 6 } },
+          },
+        }}
+        timeline={timeline}
+        samples={samples}
+        now={now}
+      />
+    );
+    expect(markup).toContain('Known jobs');
+    expect(markup).toContain('Jobs started');
+    expect(markup).toContain('(lower bound)');
+    expect(markup).toContain('projection for currently known work only');
+    expect(markup).toContain('before known-job tracking');
+    expect(markup).toContain('elapsed since the assessment started');
+    expect(markup).toContain('Runners in use');
+    expect(markup).toContain('Peak speed');
+    expect(markup).toContain('Average speed');
+    expect(markup).toContain('Data table');
   });
 });

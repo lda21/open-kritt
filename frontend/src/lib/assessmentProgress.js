@@ -4,7 +4,8 @@
 //   GET /api/assessments/:id              status, member scans (jobsStarted, jobLimit), assessment job counts
 //   GET /api/scans/:id                    statusSummary (completed / running / failed job attempts)
 //   GET /api/operations                   waiting (pending) jobs per scan, when the engine reports them
-//   GET /api/scans/:id/audit-events       `job_finished` events (timestamps for the timeline)
+//   GET /api/scans/:id/audit-events       `job_finished` events (timestamps for the timeline) and
+//                                         first `attempt_started` events (when jobs started)
 //   GET /api/assessments/:id/audit-events the same for the assessment's own jobs
 //
 // The total amount of work is never known up front: scans enumerate later workflow
@@ -21,8 +22,12 @@ export const AUDIT_MAX_PAGES_PER_REFRESH = 20;
 // Audit events newer than this are fetched again on the next refresh (deduplicated by id),
 // so an event committed slightly out of id order is not skipped by the cursor.
 export const AUDIT_SETTLE_MS = 120_000;
-export const MAX_BROWSER_SAMPLES = 1000;
-export const STORAGE_PREFIX = 'openkritt.assessmentProgress.v1.';
+// About one kept sample a minute (see addSample), so this covers well over a day.
+export const MAX_BROWSER_SAMPLES = 2000;
+export const SAMPLE_SPACING_MS = 60_000;
+// v2: buckets also count job starts and interrupted jobs; samples carry the remaining queue.
+export const STORAGE_PREFIX = 'openkritt.assessmentProgress.v2.';
+export const LEGACY_STORAGE_PREFIXES = ['openkritt.assessmentProgress.v1.'];
 
 const MINUTE = 60_000;
 const ACTIVE_STATUSES = new Set(['pending', 'running', 'waiting_for_scans']);
@@ -151,9 +156,12 @@ export function emptyTimeline() {
 }
 
 /**
- * Add a batch of audit events of one source (`scan:<id>` or `assessment:<id>`) to the
- * timeline. Only `job_finished` events count: `completed` as done, `failed` as failed;
- * interrupted jobs (rate limits, stops) are not counted because they run again.
+ * Add a batch of audit events of one source (`scan:<id>`, `assessment:<id>`, or the same with
+ * `:starts` for the `attempt_started` stream) to the timeline. Per minute bucket:
+ *   done / failed   `job_finished` with status completed / failed
+ *   interrupted     `job_finished` with status interrupted (rate limits, stops); the job runs again
+ *   started         `attempt_started` with attempt 1, i.e. a worker claimed the job and began it
+ * started - interrupted therefore approximates the number of distinct jobs begun so far.
  * Events are counted once by id; the source cursor only moves past events older than
  * `settleMs`, so the most recent ones are read again and deduplicated.
  */
@@ -172,13 +180,11 @@ export function addAuditEvents(timeline, sourceKey, events, { now = Date.now(), 
     if (at === null) continue;
     seen.add(id);
     recent.push({ id, at });
-    if (event.event !== 'job_finished') continue;
-    const status = event.payload?.status;
-    if (status !== 'completed' && status !== 'failed') continue;
+    const field = auditBucketField(event);
+    if (!field) continue;
     const minute = String(Math.floor(at / MINUTE) * MINUTE);
     const bucket = buckets[minute] || { done: 0, failed: 0 };
-    buckets[minute] =
-      status === 'completed' ? { ...bucket, done: bucket.done + 1 } : { ...bucket, failed: bucket.failed + 1 };
+    buckets[minute] = { ...bucket, [field]: int(bucket[field]) + 1 };
   }
   recent.sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : BigInt(a.id) > BigInt(b.id) ? 1 : 0));
   let nextCursor = cursor;
@@ -197,6 +203,16 @@ export function addAuditEvents(timeline, sourceKey, events, { now = Date.now(), 
       },
     },
   };
+}
+
+function auditBucketField(event) {
+  if (event.event === 'attempt_started') return Number(event.attempt) === 1 ? 'started' : null;
+  if (event.event !== 'job_finished') return null;
+  const status = event.payload?.status;
+  if (status === 'completed') return 'done';
+  if (status === 'failed') return 'failed';
+  if (status === 'interrupted') return 'interrupted';
+  return null;
 }
 
 /** The id to pass as ?cursor= when reading a source again (null: from the start). */
@@ -292,13 +308,24 @@ export function recentSpeedFromTimeline(timeline, { now = Date.now(), windowMinu
 // Fallback: samples taken by this browser while the page is open
 // ---------------------------------------------------------------------------
 
-/** Append a sample {at, done, failed}; unchanged consecutive values are kept (they show stalls). */
-export function addSample(samples, sample, { max = MAX_BROWSER_SAMPLES } = {}) {
+/**
+ * Append a sample {at, done, failed, remaining, partial}; unchanged consecutive values are kept
+ * (they show stalls). `remaining` is the known queue (running + waiting) at that moment and
+ * `partial` marks a queue that some running scan did not report.
+ */
+export function addSample(samples, sample, { max = MAX_BROWSER_SAMPLES, spacingMs = SAMPLE_SPACING_MS } = {}) {
   const list = Array.isArray(samples) ? samples : [];
   if (num(sample?.at) === null || num(sample?.done) === null) return list;
   const last = list[list.length - 1];
   if (last && sample.at <= last.at) return list;
-  const next = [...list, { at: sample.at, done: sample.done, failed: int(sample.failed) }];
+  const entry = { at: sample.at, done: sample.done, failed: int(sample.failed) };
+  if (num(sample.remaining) !== null) entry.remaining = sample.remaining;
+  if (sample.partial) entry.partial = true;
+  // The newest sample stands in for its minute until a later one is at least `spacingMs` past
+  // the sample before it; so kept samples are about a minute apart and the newest is current.
+  const beforeLast = list[list.length - 2];
+  const base = beforeLast && last.at - beforeLast.at < spacingMs ? list.slice(0, -1) : list;
+  const next = [...base, entry];
   return next.length > max ? next.slice(next.length - max) : next;
 }
 

@@ -3,6 +3,7 @@ import { api } from '../api/client.js';
 import {
   AUDIT_MAX_PAGES_PER_REFRESH,
   AUDIT_PAGE_LIMIT,
+  LEGACY_STORAGE_PREFIXES,
   PROGRESS_POLL_MS,
   addAuditEvents,
   addSample,
@@ -20,6 +21,10 @@ const TERMINAL_SCAN = new Set(['completed', 'failed', 'stopped']);
 
 function readStored(id) {
   try {
+    // Earlier versions kept a timeline without job starts; it is read again from the audit log.
+    if (typeof localStorage !== 'undefined') {
+      for (const prefix of LEGACY_STORAGE_PREFIXES) localStorage.removeItem(`${prefix}${id}`);
+    }
     const text = typeof localStorage === 'undefined' ? null : localStorage.getItem(storageKey(id));
     return text ? parseStoredProgress(text) : { timeline: emptyTimeline(), samples: [] };
   } catch {
@@ -40,12 +45,18 @@ export function hasStoredTimeline(id) {
   return Object.keys(readStored(id).timeline.buckets || {}).length > 0;
 }
 
-// Reads every page of `job_finished` events after the source's cursor (bounded per refresh).
-async function readAuditSource(fetchPage, cursor) {
+// Audit event streams read per source: finished jobs, and attempt starts (for when jobs began).
+const AUDIT_STREAMS = [
+  { suffix: '', event: 'job_finished' },
+  { suffix: ':starts', event: 'attempt_started' },
+];
+
+// Reads every page of one event type after the source's cursor (bounded per refresh).
+async function readAuditSource(fetchPage, event, cursor) {
   const events = [];
   let next = cursor;
   for (let page = 0; page < AUDIT_MAX_PAGES_PER_REFRESH; page += 1) {
-    const response = await fetchPage({ event: 'job_finished', limit: AUDIT_PAGE_LIMIT, order: 'asc', cursor: next });
+    const response = await fetchPage({ event, limit: AUDIT_PAGE_LIMIT, order: 'asc', cursor: next });
     events.push(...(response?.items || []));
     if (!response?.nextCursor) return { events, more: false };
     next = response.nextCursor;
@@ -112,7 +123,7 @@ export function useAssessmentProgress(assessment, { active, history }) {
       const own = current.stored.id === target.id ? current.stored : readStored(target.id);
       let { timeline, samples } = own;
       if (current.history) {
-        const sources = [
+        const owners = [
           ...members.map((member) => ({
             key: `scan:${member.id}`,
             fetchPage: (params) => api.scanAuditEvents(member.id, params),
@@ -124,12 +135,15 @@ export function useAssessmentProgress(assessment, { active, history }) {
             terminal: !active,
           },
         ];
+        const sources = owners.flatMap((owner) =>
+          AUDIT_STREAMS.map((stream) => ({ ...owner, key: `${owner.key}${stream.suffix}`, event: stream.event }))
+        );
         let more = false;
         let auditError = false;
         for (const source of sources) {
           if (finishedSources.current.has(source.key)) continue;
           try {
-            const result = await readAuditSource(source.fetchPage, auditCursor(timeline, source.key));
+            const result = await readAuditSource(source.fetchPage, source.event, auditCursor(timeline, source.key));
             timeline = addAuditEvents(timeline, source.key, result.events, { now: Date.now() });
             more = more || result.more;
             const settled = (timeline.sources[source.key]?.recent || []).length === 0;
@@ -146,7 +160,13 @@ export function useAssessmentProgress(assessment, { active, history }) {
       const rows = scanProgressRows(target, details, operationsScanRows(opsResult));
       const overall = overallProgress(target, rows);
       if (active && overall.jobs.detailsMissing === 0) {
-        samples = addSample(samples, { at: Date.now(), done: overall.jobs.done, failed: overall.jobs.failed });
+        samples = addSample(samples, {
+          at: Date.now(),
+          done: overall.jobs.done,
+          failed: overall.jobs.failed,
+          remaining: overall.jobs.running + overall.jobs.waiting,
+          partial: overall.jobs.waitingUnknown > 0,
+        });
       }
       setStored({ id: target.id, timeline, samples });
       writeStored(target.id, { timeline, samples });
