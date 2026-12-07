@@ -1,0 +1,172 @@
+---
+title: "Release notes: enterprise pilot"
+description: "What changed in the enterprise pilot integration, the migrations it adds, new settings and the behaviour changes operators must know."
+---
+
+These notes cover the `deploy/enterprise-pilot` integration on top of the security-coverage
+deployment (production commit `265c779`). It adds assessment reliability (evidence-based
+CVSS 4.0 severity, de-duplication relations, validation reasons, ASVS CWE link policy),
+analysis completeness, the assessments UI, deterministic tool importers and the offline tool
+runner, enterprise repository readiness for scans and opt-in adaptive concurrency.
+
+## What changed
+
+**Security assessments**
+
+- **Assessments UI**: a list and a report page (summary, findings, requirements, coverage and
+  run) with a Markdown download. Finding details show the separate severity dimensions
+  (technical severity with the CVSS 4.0 score, band and vector, exploitability, confidence,
+  business risk), the finding's nature and verdict reason, the validator's own verdict when the
+  engine corrected it, and de-duplication details (affected locations, control-gap group,
+  related findings, review flag). The findings tab lists rejected, unreachable,
+  reviewer-question, inconclusive and not-validated findings with their reasons. Requirements
+  show `requires_review`, the verification method and who supplied it. Reports stored before
+  these fields existed render as before.
+- **Evidence-based severity**: a second neutral ranker, *Neutral application security
+  severity v2 (evidence-based CVSS 4.0)*. The model supplies CVSS 4.0 base metrics with a
+  justification each and the engine computes the score and band; a rubric level applies where
+  CVSS does not. Technical severity, exploitability, confidence and business risk are stored
+  separately. See [neutral mode](/severity-ranker/neutral-mode).
+- **De-duplication** separates genuine duplicates (merged) from control-gap instances and
+  related findings (kept apart and linked). See
+  [de-duplication](/assessments/overview#de-duplication).
+- **Validation** records the finding's nature separately from its verdict, with a verdict
+  reason; deterministic checks correct unsupported rejections. Findings are never dropped
+  silently. See [finding validation](/assessments/overview#finding-validation).
+- **ASVS CWE link policy** and the not-tested reason `requires_review` for applicability
+  conflicts and advisory links. See
+  [CWE link policy](/assessments/overview#cwe-link-policy).
+- **Analysis completeness**: each member scan is `complete`, `incomplete` or `unknown`; the
+  report lists every unit that was not analysed and withholds the assurance statement unless
+  every member scan is complete. See
+  [analysis completeness](/assessments/overview#analysis-completeness).
+- **Local snapshots**: member scans of local snapshots must declare the same source commit
+  (`configuration.source_revision.commit`); the report names that commit, or says "revision
+  not recorded" and withholds assurance. See [member scans](/assessments/overview#member-scans).
+- **Coverage classification**: `.bicepparam` is infrastructure; MSBuild and NuGet build
+  configuration (`Directory.*.props/targets`, `*.props`, `*.targets`, `packages.lock.json`,
+  `global.json`, `nuget.config`, `libman.json`) counts as manifests; test project directories
+  (`Tests`, `UnitTests`, `MyApp.IntegrationTests`, ...) count as tests; `.vs`, `TestResults`
+  and .NET `bin`/`obj` next to a project file are skipped.
+- **Deterministic tools**: importers for Semgrep, `dotnet list package --vulnerable`, Checkov,
+  container scans and SARIF, plus a pinned, offline runner script. See
+  [deterministic tools](/assessments/deterministic-tools).
+
+**Scans**
+
+- Stored model output is redacted (connection-string passwords and account keys, quoted
+  settings passwords, Azure SAS signatures, in addition to the earlier patterns), and every
+  prompt carries a no-secrets rule.
+- A unit job that fails after its retries, or that the provider refuses, is recorded in the
+  scan's `incomplete_units` and the scan continues. See
+  [incomplete analysis](/scan-results/errors-and-re-runs#incomplete-analysis).
+- `jobLimit` counts workflow analysis jobs only; deduplication, ranking and post-scripts always
+  run once analysis ends.
+- A neutral **Triage note** post-script and
+  [settings for an internal assessment](/scans/internal-assessment).
+- `scripts/snapshot-local-repo.mjs` snapshots a checkout from any Git host with its source
+  revision recorded.
+- Post-processing batches are formed in a content order, independent of job completion
+  order; the dedupe prompt shows at most 100 canonical anchors, chosen deterministically.
+
+**Concurrency** (opt-in; see [concurrency](/getting-started/concurrency))
+
+- `ENGINE_CONCURRENCY_MODE=adaptive` keeps running scan and assessment units between a
+  minimum and the configured maximum according to host load and provider throttling.
+- `ENGINE_QUEUED_SCANS_FILL_SLOTS=true` lets queued scans fill free concurrent-scan slots.
+- `GET /api/settings/concurrency` returns the engine's concurrency metrics.
+
+## Migrations
+
+All migrations are additive and idempotent. The runner (`backend/prisma/migrate.js` on every
+backend start, and the Postgres image on a fresh volume) applies every `database/init` file in
+filename order and keeps no record of applied files, so a database that ran up to `036` applies
+the new files in order on the next start.
+
+| File | Change |
+| --- | --- |
+| `037_severity_ranker_scoring.sql` | `severity_rankers.scoring` (`definitions` default for every existing ranker, or `cvss4_evidence`). |
+| `038_assessment_dedupe_details.sql` | `assessment_findings.dedupe_details` (null for existing rows); dedupe method `pre_merge` allowed. |
+| `039_assessment_requirement_review.sql` | Requirement reason `requires_review` allowed. |
+| `040_assessment_tool_formats.sql` | Tool-run category `container` and formats `semgrep`, `dotnet-vulnerable`, `checkov` allowed. Introduced as `038` on its feature branch and renumbered. |
+| `041_seed_neutral_triage_post_script.sql` | Seeds the **Triage note** post-script when no post-script has that name. |
+
+Verified on PostgreSQL 16 against a copy of a production-shaped database (scans, assessments
+with stored reports, findings, requirements, three rankers): the full set ran twice without
+error, and no existing row in any table changed; the only new rows are the v2 ranker and the
+Triage note post-script.
+
+## New settings and configuration fields
+
+| Where | Field | Default |
+| --- | --- | --- |
+| Assessment create | `attackerModel` | empty: the documented default attacker model |
+| Scan `configuration` | `job_limit_action` (`"complete"`) | omitted: a job-limited scan stops |
+| Scan `configuration` | `source_revision` (`{commit, tree?, origin?}`) | omitted |
+| Engine env | `ENGINE_CONCURRENCY_MODE` | `fixed` |
+| Engine env | `ENGINE_ADAPTIVE_MIN_WORKERS`, `ENGINE_ADAPTIVE_INITIAL_WORKERS`, `ENGINE_ADAPTIVE_MIN_ASSESSMENT_WORKERS` and the other `ENGINE_ADAPTIVE_*` thresholds | `2`, `0`, `1`; see [concurrency](/getting-started/concurrency) |
+| Engine env | `ENGINE_QUEUED_SCANS_FILL_SLOTS` | `false` |
+| Engine env | `ENGINE_CONCURRENCY_METRICS_INTERVAL_SECONDS` | `60` (`0` disables) |
+| Tool runner env | `OPENKRITT_ALLOW_NETWORK`, `OPENKRITT_ALLOW_UNPINNED`, `OPENKRITT_DOTNET`, `OPENKRITT_DOTNET_BUILD`, `OPENKRITT_SECURITY_TOOLS`, `OPENKRITT_TOOLS_DIR`, `OPENKRITT_DATA_DIR`, `OPENKRITT_SEMGREP_*`, `OPENKRITT_TRIVY_IMAGES`, `OPENKRITT_NPM_REGISTRY` | offline, pinned, .NET off |
+
+The engine settings are in `docker-compose.yml` and `.env.example` with these defaults.
+
+## Behaviour changes operators must know
+
+- **Default ranker for new assessments.** An assessment created without `severityRankerId`
+  now uses the v2 evidence-based ranker, which the backend seeds on start when no ranker has its
+  name. Existing rankers are not modified or re-pointed (they keep `scoring: definitions`), and
+  an assessment that already ranked a batch keeps the ranker it used.
+- **Stricter assurance.** The assurance statement is withheld when any member scan's analysis
+  is incomplete or unknown (older scans are unknown), when a pass or not-applicable decision
+  rests on static analysis alone for a requirement that needs runtime or human verification,
+  when requirements require review, and when local snapshot member scans declare no source
+  commit. Reports stored earlier are not rebuilt.
+- **`requires_review`.** Requirements whose section was judged not applicable but that a
+  confirmed finding maps to, or that a finding reaches only through an advisory CWE link, are
+  `not_tested` with reason `requires_review` instead of pass or not applicable. Filter them
+  with `GET /api/assessments/:id/requirements?reason=requires_review`.
+- **Local snapshot member scans** that declare different source commits, or a mix of declared
+  and undeclared, are now rejected when an assessment is created.
+- **Tool runner is offline and pinned.** `scripts/security-tools/run-deterministic-tools.sh`
+  never downloads anything; tools and databases come from `fetch-tools.sh` and `fetch-data.sh`
+  with pinned versions and checksums. Tools that need the network are skipped unless
+  `OPENKRITT_ALLOW_NETWORK=1`; an unpinned tool version is refused unless
+  `OPENKRITT_ALLOW_UNPINNED=1`. `OPENKRITT_DOTNET=1` runs `dotnet restore`, which executes
+  MSBuild logic from the repository on a throw-away copy; enable it only for trusted code.
+- **Scans continue past failed units.** A scan no longer fails because one analysis unit
+  failed or was refused; check `incomplete_units` and `analysis_complete`. Configuration,
+  authentication, quota and network failures still fail the scan.
+- **`jobLimit`** counts analysis jobs only.
+- **Concurrency metrics.** Even in the default `fixed` mode the engine logs a
+  `concurrency_metrics` line and writes `concurrency-status.json` to its data directory every
+  60 seconds; set `ENGINE_CONCURRENCY_METRICS_INTERVAL_SECONDS=0` to turn this off. Fixed mode
+  never limits units.
+- **Built-in workflow prompts are not updated automatically.** Built-in workflows are installed
+  only when missing, so existing deployments keep the earlier `security-coverage-*` prompts.
+  Install the updated prompts as new workflows with the dry-run-first script described in
+  [security coverage workflows](/workflows/security-coverage-workflows); it never changes or
+  deletes existing rows, so scans that used the earlier workflows and `external-flow-analysis`
+  are unaffected.
+
+## Deploy order
+
+1. Back up the database.
+2. Deploy the images; the backend applies `037` to `041` on start and seeds the v2 ranker.
+3. Optionally add the new engine settings to `.env` (all default to the previous behaviour).
+4. Run `docker compose exec backend node scripts/update-builtin-workflows.js` (dry run), then
+   with `--apply --label <release>` to install the updated security coverage prompts.
+
+## Known test failures
+
+These fail on the production base before any of these changes and are unrelated to them:
+
+- Engine: `tests/test_security_hardening.py::test_openrouter_job_home_never_copies_native_provider_secrets[codex]`
+  and `[claude-code]` (they read the real provider configuration of the machine running them).
+- Backend: `configuredModelProviders does not mistake a stale Codex login marker for credentials`,
+  `configuredModelProviders does not treat disabled presence flags as credentials` and
+  `model provider API exposes configured IDs and rejects unavailable scan providers`.
+- Formatting on the base, unchanged here: `ruff format --check` (Ruff 0.16) would reformat
+  `engine/open_kritt_engine/artifact_cleanup.py`, `claude_catalog.py`, `model_catalog.py` and
+  `tests/test_claude_catalog.py`, and Prettier reports
+  `backend/test/claudeSubscriptionCatalog.test.js`.

@@ -168,7 +168,9 @@ assessments without a running job can be deleted; member scans are not touched.
 ## The report
 
 The JSON report (`report_version` 1) contains the assessment, its target (repository, commit
-and the revision label; for local snapshots, the content digest), its member scans and tool
+and the revision label; for local snapshots, the declared source commit and the content digest,
+with `source_revision` saying whether the revision is a commit, declared or not recorded), its
+member scans and tool
 runs, the technology profile, the
 [assurance statement](/assessments/overview#the-assurance-statement) with its outcome,
 requirement counts overall and per chapter (including mapping conflicts), every requirement
@@ -177,6 +179,16 @@ reported each one) and the findings merged into them, the surface coverage, job 
 (attempts, run time and token usage per stage), stage notes such as work skipped by the job
 limit, and the limitations of the analysis. The Markdown rendering presents the same content
 for reading.
+
+Each canonical finding also carries, when recorded: `nature`, `verdict_reason`, and
+`model_verdict` / `model_verdict_reason` (the validator's own answer; it differs from `verdict`
+when the engine corrected it, with `downgrade_reason`); `intent_question`;
+`not_validated_reason`; `dedupe` (affected locations, control-gap group, related findings,
+split reasons and a review flag); and `severity` when the evidence-based ranker rated it:
+`technical` (level, method, `cvss` with `version`, `vector`, `score` and `severity`, or
+`cvss_not_applicable`, and any `level_change`), `exploitability`, `confidence`,
+`business_risk` and `review`. These keys are absent or `null` in reports built before they
+existed; clients must treat every one of them as optional.
 
 Requirement rows from `GET /api/assessments/:id/requirements` include `mappingConflicts`:
 findings that reach the requirement only through their CWE in a section judged not

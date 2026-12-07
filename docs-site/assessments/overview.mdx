@@ -57,6 +57,14 @@ commit**. One to 50 scans can be combined, for example several workflows that ea
 different part of the attack surface. The first member scan's checkout is the code the
 assessment verifies evidence against.
 
+Local snapshot scans all carry the commit `LOCAL_SNAPSHOT`. For them the commit the snapshot
+was exported from, `configuration.source_revision.commit` (recorded by the
+[snapshot script](/scans/local-vs-remote#snapshot-a-checkout-from-any-git-host)), must agree:
+member scans that declare different commits, or a mix of scans with and without a declared
+commit, are rejected. An abbreviated SHA matches its full form. Local scans that all lack a
+declared commit are accepted, but the report says "revision not recorded" and the assurance
+statement is withheld because the assessment is not tied to an immutable revision.
+
 From each member scan, the assessment collects the findings the scan kept after its own
 de-duplication (findings a scan never de-duplicated are collected too).
 
@@ -459,9 +467,12 @@ recorded, by origin (`inventory` or `completeness_check`), when the scan's workf
 them.
 
 The stage also computes a SHA-256 digest over the path, size and content of every file in the
-evidence copy (up to 512 MiB). Local repositories are scanned as snapshots without a commit,
-so the report identifies them by this digest, for example "local snapshot (content SHA-256
-3f2a…)". Scans of a Git repository carry their commit.
+evidence copy (up to 512 MiB). Local repositories are scanned as snapshots without a commit.
+The report names the source commit the member scans declare together with this digest, for
+example "3f2a9c… (local snapshot, declared source commit; content SHA-256 3f2a…)", or "local
+snapshot, revision not recorded (content SHA-256 3f2a…)" when they declare none
+(`target.source_revision.kind` is `commit`, `declared` or `not_recorded`). Scans of a Git
+repository carry their commit.
 
 ## Analysis completeness
 

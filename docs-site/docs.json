@@ -114,7 +114,8 @@
           "assessments/overview",
           "assessments/api-reference",
           "assessments/deterministic-tools",
-          "assessments/limitations"
+          "assessments/limitations",
+          "assessments/release-notes"
         ]
       }
     ]

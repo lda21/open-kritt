@@ -287,5 +287,19 @@ The backend installs missing built-in workflows by name when it starts. A deploy
 already has the original built-in workflows receives the nine security coverage workflows on
 its next start; workflows that are already installed are left untouched.
 When a release changes the prompt text of the security coverage seeds, an existing
-deployment keeps its installed copies: delete those workflows (or import the new seed
-definitions) to pick up the change.
+deployment keeps its installed copies: built-in workflows are installed only when missing.
+Do not edit or delete the installed rows: scans reference their workflow row and its step
+rows, and the engine reloads a workflow's current steps when a scan is resumed or re-run.
+Install the new prompts as new workflows instead, with the backend script:
+
+```bash
+# Dry run: shows, per security-coverage workflow, whether it is up to date and how many scans use it
+docker compose exec backend node scripts/update-builtin-workflows.js
+# Create the updated copies as new workflows named "<name> (<label>)"
+docker compose exec backend node scripts/update-builtin-workflows.js --apply --label "2026-12"
+```
+
+The script only creates rows. It never updates or deletes an existing workflow or step,
+never touches `external-flow-analysis` or other workflows, and skips a workflow whose
+updated copy already exists, so running it again changes nothing. Select the new copies for
+new scans; existing scans keep the workflow they ran with.
