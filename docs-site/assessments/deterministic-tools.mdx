@@ -10,76 +10,141 @@ toward the ASVS requirements they map to.
 
 ## Why tools run outside the scan runner
 
-These tools need current advisory feeds and rule registries. The scan runner that executes
-the AI agents has no network egress by design, so open·kritt does **not** run the tools
-inside it. You run them on a host with network access - a CI job or a workstation - against
-the same revision you scanned, and import the outputs. Nothing in the assessment executes
-them.
+These tools need current advisory feeds and rule packs. The scan runner that executes the AI
+agents has no network egress by design, so open·kritt does **not** run the tools inside it.
+You run them on a host you control - a CI job or a workstation - against the same revision
+you scanned, and import the outputs. Nothing in the assessment executes them.
 
 ## Supported formats
 
-| `format` | Produced by | Default category | Becomes |
+| `format` | Produced by | Category | Becomes |
 | --- | --- | --- | --- |
-| `osv-scanner` | `osv-scanner --format json` (OSV-Scanner JSON) | `sca` | One `vulnerable_component` finding per package and advisory group. |
-| `npm-audit` | `npm audit --json` (`auditReportVersion` 2, npm 7 or later) | `sca` | One `vulnerable_component` finding per package and advisory, with CWE ids from the advisory and the `package.json` beside the audited lockfile as evidence. |
-| `cyclonedx` | CycloneDX JSON (spec 1.4 to 1.6) with a `vulnerabilities` array | `sca` | One `vulnerable_component` finding per affected component and vulnerability; vulnerabilities analyzed as not affected are skipped. |
-| `gitleaks` | `gitleaks ... --report-format json --redact` | `secrets` | One `insecure_configuration` finding per secret location. |
-| `trivy` | `trivy fs` / `trivy config` with `--format json` | `other` (the runner script sets `sca` for `trivy fs` and `iac` for `trivy config`) | Vulnerabilities become `vulnerable_component` findings; failed misconfiguration checks and secrets become `insecure_configuration` findings. |
-| `sarif` | Any SARIF 2.1.0 producer, for example semgrep `--sarif` | `other` | One finding per result: a `vulnerability` with the CWE from the rule's tags; with category `secrets` or `iac` an `insecure_configuration`, with `sca` a `vulnerable_component`. |
+| `semgrep` | `semgrep scan --json` | `sast` | One `vulnerability` finding per result with the CWE from rule metadata; ignored (`nosemgrep`) results are skipped; secret-type rules become secret findings. Version is read from the output. |
+| `sarif` | Any SARIF 2.1.0 producer: `semgrep --sarif`, Roslyn / Security Code Scan error logs, gitleaks, Checkov, Trivy | the category you set (`sast`, `secrets`, `iac`, `sca`, `container`; default `other`) | One finding per result; accepted suppressions are skipped; CWE from rule tags or relationships. SARIF 1.x is rejected. |
+| `dotnet-vulnerable` | `dotnet list <project> package --vulnerable --include-transitive --format json` | `sca` | One `vulnerable_component` per project, package, installed version and advisory; target frameworks are merged. |
+| `npm-audit` | `npm audit --json` (`auditReportVersion` 2) | `sca` | One `vulnerable_component` per package and advisory, with the `package.json` beside the audited lockfile (the run's `target`). |
+| `osv-scanner` | `osv-scanner --format json` | `sca` | One `vulnerable_component` per package and advisory group, with the lockfile as evidence. |
+| `cyclonedx` | CycloneDX JSON 1.4 to 1.6 with `vulnerabilities` | `sca` | One `vulnerable_component` per affected component. |
+| `trivy` | `trivy fs`, `trivy config`, `trivy image` with `--format json` | `other`; set `sca`, `iac` or `container` | Vulnerabilities become `vulnerable_component` findings (category `container` for image reports); misconfigurations and secrets become `insecure_configuration`. |
+| `gitleaks` | `gitleaks --report-format json --redact` (or SARIF with category `secrets`) | `secrets` | One `insecure_configuration` finding (CWE-798) per location. |
+| `checkov` | `checkov -o json` (one report or one per framework) | `iac` | One `insecure_configuration` per failed check; the `secrets` framework is reduced to location only; `sca_*` frameworks are skipped. |
 
-**npm audit is a first-class input, not a fallback.** On hosts where only the package
-manager's own audit is available, `npm audit --json` alone gives the assessment its
-dependency findings, with advisory ids, affected ranges, CWE ids and fix versions.
+For every format the finding keeps, under `original`: the tool, its version (from the output
+when the output has one, otherwise the version you declared; a difference is noted in the run
+summary), the rule or advisory id, aliases, component, installed and fixed version, the
+manifest or lockfile path, the project directory, CWE ids the tool gave, and a stable
+`stable_id` used for de-duplication (derived from rule or advisory, component, version, file,
+line, resource and commit; not from the tool, its version or severity, so a Semgrep JSON and
+SARIF report of the same result get the same id).
 
-Upload limits: 10 MiB per output, accepted only before the assessment starts collecting.
-See [import tool output](/assessments/api-reference#import-tool-output).
+**Severity is tool-reported.** `original.severity_reported` is the label the tool printed
+(`error`, `HIGH`, `Moderate`, ...). `original.severity` is that label lower-cased, or for
+SARIF and Semgrep levels a fixed mapping (`error` to `high`, `warning` to `medium`, `note` and
+`info` to `low`). The importer never re-ranks; ranking is a separate assessment stage.
 
-## The runner script
+**Advisory data comes only from the tool.** CVE and GHSA ids, fixed versions and CWEs are
+copied from the output. `dotnet list package` prints only a severity and an advisory URL, so
+the GHSA (or CVE, if the URL contains one) is taken from the URL and the fixed version stays
+empty; nothing is filled in from model knowledge.
 
-`scripts/security-tools/run-deterministic-tools.sh` runs whichever supported tools are
-installed against a checkout and writes their outputs plus a `manifest.json`:
+**Limits and bad input.** Output is limited to 10 MiB and 5,000 findings per run (a run
+over the cap is marked `truncated` with `findings_total`). A malformed or wrongly shaped
+file fails that one tool run with a short error that never quotes the content; other runs and
+the assessment continue.
+
+### Multi-project repositories
+
+Dependency findings carry the project directory (`original.project`) and the manifest
+(`file_path`), so the same package and advisory in two projects stays two findings with
+separate stable ids. Absolute paths in tool output (Semgrep, SARIF file URIs, dotnet,
+Windows drives) are made relative to the manifest `target` when it is an absolute root; npm
+audit uses a relative `target` (the lockfile directory). The runner sets both.
+
+## Provenance and verification of the tools
+
+Versions are pinned in `scripts/security-tools/tool-versions.env`.
+
+| Tool | Pin | Source | Verification |
+| --- | --- | --- | --- |
+| gitleaks | 8.30.1 | GitHub release `gitleaks/gitleaks` | SHA-256 of the archive pinned in `tool-checksums.txt`, copied from the release's `checksums.txt`; checked by `fetch-tools.sh` before extraction. |
+| osv-scanner | 2.3.2 | GitHub release `google/osv-scanner` | SHA-256 pinned from the release's `osv-scanner_SHA256SUMS`. |
+| trivy | 0.71.2 | GitHub release `aquasecurity/trivy` | SHA-256 pinned from the release's checksums file. |
+| semgrep | 1.188.0 | PyPI | Installed in its own virtualenv with `pip install --require-hashes` from `locks/semgrep-1.188.0.txt`. |
+| checkov | 3.4.14 | PyPI | Same, `locks/checkov-3.4.14.txt`. |
+| semgrep rules | commit `8eb1ac1e...` | `github.com/semgrep/semgrep-rules` | Fetched by commit id (content addressed) and checked after checkout. Read the repository's licence before use. |
+| .NET SDK | yours | Microsoft | Not fetched; install and verify as Microsoft documents. |
+
+The checksums are trust-on-first-use values taken over HTTPS from the vendors' release
+pages when they were pinned; the vendors' cosign signatures were not verified. The pip lock
+files are not shipped: generate them on a trusted machine with `pip-compile
+--generate-hashes` and review them. Without a lock `fetch-tools.sh` refuses semgrep and
+checkov unless `OPENKRITT_ALLOW_UNLOCKED_PIP=1`, which pins only the top-level version. To
+bump a tool, change the version and checksums together.
+
+## Running the tools
+
+Three separate steps; only the first two use the network.
 
 ```bash
-scripts/security-tools/run-deterministic-tools.sh ./checkout ./tool-output
+# 1. install the pinned tools (verifies checksums)
+scripts/security-tools/fetch-tools.sh ~/okritt-tools
+# 2. fetch vulnerability databases and rules (public data only; nothing is uploaded)
+OPENKRITT_TOOLS_DIR=~/okritt-tools scripts/security-tools/fetch-data.sh ~/okritt-data ./checkout
+# 3. run, offline, read-only against the checkout
+OPENKRITT_TOOLS_DIR=~/okritt-tools OPENKRITT_DATA_DIR=~/okritt-data \
+  scripts/security-tools/run-deterministic-tools.sh ./checkout ./tool-output
 ```
 
-| Tool | Output | Notes |
-| --- | --- | --- |
-| osv-scanner | `osv-scanner.json` | Recursive source scan. |
-| gitleaks | `gitleaks.json` | Always `--redact`, files only (no history). |
-| trivy | `trivy-fs.json`, `trivy-config.json` | `trivy fs` with the vulnerability scanner only; `trivy config` for infrastructure as code. |
-| semgrep | `semgrep.sarif` | Rule set from `OPENKRITT_SEMGREP_CONFIG` (default `p/default`), metrics off. |
-| npm audit | `npm-audit.json` | Only when the checkout has `package-lock.json` or `npm-shrinkwrap.json`; `--package-lock-only`, so no install is needed. |
+The runner only uses tools at their pinned version (a different version is skipped unless
+`OPENKRITT_ALLOW_UNPINNED=1`), never runs a tool found inside the checkout, runs tools with a
+scratch working directory, switches telemetry off (`SEMGREP_SEND_METRICS=off`,
+`--metrics=off`, `DOTNET_CLI_TELEMETRY_OPTOUT=1`), unsets hosted-service tokens, and uploads
+nothing. It reports (and exits 3) if any file in the checkout changed during the run.
 
-- `OPENKRITT_SECURITY_TOOLS=osv-scanner,npm-audit` limits the run to a subset.
-- `OPENKRITT_NPM_REGISTRY` sets the registry npm audit uses instead of one configured by the
-  checkout's `.npmrc`.
-- The output directory must be outside the scanned tree, and files are created readable by
-  the current user only.
-- `manifest.json` records, per tool, its version, the exact command, the exit code, the
-  status (`ok`, `failed`, `skipped`, `not_installed`), the SHA-256 of the output and notes,
-  for example when the checkout ships its own `.gitleaks.toml`, `.semgrepignore` or `.npmrc`
-  that the tool applies.
-- The script never uploads anything.
+| Tool | Output | Runs when |
+| --- | --- | --- |
+| gitleaks | `gitleaks.json` | Always; `--redact`, files only; the report is deleted if any value is unredacted. |
+| osv-scanner | `osv-scanner.json` | A lockfile exists and the OSV data was fetched (offline mode). |
+| trivy fs / config | `trivy-fs.json`, `trivy-config.json` | A lockfile exists and the Trivy DB was fetched / IaC files exist. Vulnerability scanner only. |
+| trivy image | `trivy-image-<n>.json` | A Dockerfile exists **and** `OPENKRITT_TRIVY_IMAGES` lists image archives (`docker save`). |
+| semgrep | `semgrep.json` (`OPENKRITT_SEMGREP_FORMAT=sarif` for SARIF) | Local rules exist (fetched `semgrep-rules` csharp, javascript, typescript, dockerfile, or `OPENKRITT_SEMGREP_CONFIG`). Registry rule references are not used. |
+| checkov | `checkov.json` | IaC files exist. `--skip-download`; secrets and SCA frameworks skipped. |
+| npm audit | `npm-audit[-<dir>].json` | One per lockfile directory (not under `node_modules`); needs `OPENKRITT_ALLOW_NETWORK=1`: the registry sees package names and versions. |
+| dotnet | `dotnet-vulnerable-<project>.json`, `roslyn-<project>.sarif` | Opt-in: `OPENKRITT_DOTNET=1` and/or `OPENKRITT_DOTNET_BUILD=1` with `OPENKRITT_ALLOW_NETWORK=1`. Works on a throw-away copy, per `.csproj`. |
+
+Every tool that does not apply is recorded in `manifest.json` with `status` `skipped` and a
+`skipped_reason`. Each entry has the tool, version, command, exit code, SHA-256, `started_at`,
+`finished_at` and `target`.
+
+### .NET and Node monorepo
+
+```bash
+export OPENKRITT_ALLOW_NETWORK=1 OPENKRITT_DOTNET=1 OPENKRITT_DOTNET_BUILD=1
+scripts/security-tools/run-deterministic-tools.sh ./monorepo ./tool-output
+```
+
+`dotnet restore` and `dotnet build` run MSBuild targets, props and analyzers that come from
+the repository: do this only in a disposable sandbox for code you trust to that degree. Add
+a Roslyn security analyzer such as Security Code Scan to the projects to get findings in
+`roslyn-*.sarif`; the log is requested as SARIF 2.1.0 (`version=2`). The Roslyn log also
+contains ordinary compiler diagnostics, which are imported as lower-signal findings.
+React/TypeScript projects are covered by Semgrep and one `npm audit` per lockfile; the
+PostgreSQL side by whatever IaC and Dockerfiles the repository holds.
 
 ### Importing the outputs
 
-`scripts/security-tools/import-tool-results.mjs` uploads every successful output listed in a
-manifest to an assessment. It checks each file's SHA-256 against the manifest before sending
-it and compares the SHA-256 the API reports afterwards; it refuses files that are not regular
-files inside the output directory and never prints file contents.
+`scripts/security-tools/import-tool-results.mjs` uploads every successful output in a
+manifest to an assessment (SHA-256 checked before and after, regular files inside the output
+directory only, contents never printed):
 
 ```bash
 node scripts/security-tools/import-tool-results.mjs --assessment 7 --api http://127.0.0.1:3002 ./tool-output
-node scripts/security-tools/import-tool-results.mjs --assessment 7 --dry-run ./tool-output
-
-# a single file
-node scripts/security-tools/import-tool-results.mjs --assessment 7 \
-  --file npm-audit.json --format npm-audit --tool npm --tool-version 10.8.2
+node scripts/security-tools/import-tool-results.mjs --assessment 7 --file semgrep.sarif \
+  --format sarif --category sast --tool semgrep
 ```
 
-`--api` defaults to `$OPENKRITT_API_URL`, then `http://localhost:3002`. The scripts need
-Node.js 20 or later and nothing else.
+`--api` defaults to `$OPENKRITT_API_URL`, then `http://localhost:3002`. The manifest's `target`
+for each output is sent with it.
 
 ## Secret redaction
 
@@ -95,6 +160,12 @@ Secret scanners report secrets; open·kritt keeps the values out of everything i
   run's summary records whether anything was removed.
 - **At normalization.** The engine applies the same removal again before it creates findings,
   so data stored by other means gets the same treatment.
+- **Per tool.** Semgrep: matched lines, metavariables, fixes, traces and error text are
+  dropped, and for secret-type rules also the message and secret hash. Checkov: code blocks,
+  evaluations and tags are dropped, and for its secrets framework also details and the
+  resource (it embeds a hash of the secret). Gitleaks SARIF: snippets, fingerprints and
+  messages. Tests assert that a secret placed in each of these never appears in the findings,
+  run summary or error text.
 - **Never echoed.** Validation errors, logs and audit records never quote uploaded content.
 
 Secret findings point at the file and line, which is all the validator needs; it then checks
@@ -171,5 +242,17 @@ Merge the result into the `configuration` object when you [create the scan](/sca
 
 The conversion is deterministic: the same input and flags always give the same output, with
 entries sorted by ecosystem, package and version and advisories by id.
+
+## Limitations
+
+- The runner does not scan git history for secrets and does not run `dotnet` by default.
+- OSV-Scanner and Trivy cannot resolve .NET dependencies without `packages.lock.json`; use
+  the dotnet step for those.
+- `dotnet list package` reports no fix versions or CVE details; Roslyn logs include compiler
+  warnings; Checkov open-source output has no severity.
+- `sca-to-scan-config.mjs` supports OSV-Scanner and npm audit only.
+- Schemas of the Semgrep, NuGet, Checkov and gitleaks outputs were checked against vendor
+  sources; SARIF producer-specific properties (Roslyn tags, Semgrep fingerprints) and the
+  Trivy flags used by `fetch-data.sh` were not exercised against real tools.
 
 Next: [limitations](/assessments/limitations).
