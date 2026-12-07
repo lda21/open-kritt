@@ -90,7 +90,8 @@
           "scans/model-and-harness",
           "scans/skills",
           "scans/post-scripts",
-          "scans/rankers"
+          "scans/rankers",
+          "scans/internal-assessment"
         ]
       },
       {

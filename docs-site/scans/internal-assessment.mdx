@@ -1,0 +1,73 @@
+---
+title: "Settings for an internal assessment"
+description: "Neutral, non-bounty scan settings for an internal security assessment of your own code."
+---
+
+The built-in defaults suit bug bounty triage: the default ranker mode estimates rewards, and
+several seeded post-scripts expect a bounty programme, a buildable project, Git history or web
+access. None of that changes. For an internal security assessment, choose the neutral settings
+below on each scan instead.
+
+## Recommended settings
+
+| Setting | Value | Why |
+| --- | --- | --- |
+| Severity ranker | **Neutral application security severity**, with `severity_ranker_mode: "neutral"` | Rates realistic impact and likelihood with no reward fields. See [neutral mode](/severity-ranker/neutral-mode). |
+| Post-script (`postScriptId`) | **Triage note** | A minimal neutral post-script: it checks the cited code, states the assumptions a finding depends on, and sets a `needs review` chip. It needs no build, Git history, web access or scan extras. |
+| Agent skills (`agentSkillIds`) | none (`[]`) | Several bundled skills are written for specific bounty programmes or ecosystems and tell the agent to drop issues that the coverage workflows are meant to report. |
+| `configuration.repeat_runs` | `1` | One pass per task. Raise it only when you deliberately trade cost for recall. |
+| `configuration.job_limit_action` | `"complete"` (with a `jobLimit`) | When the job limit is reached, the scan lists the units it did not analyse and still finishes, so an [assessment](/assessments/overview) can consume it. See [incomplete analysis](/scan-results/errors-and-re-runs#incomplete-analysis). |
+| `configuration.deployment` | Facts about production | The production environment name and how it is selected, TLS termination, gateway or WAF, identity provider, and which settings files are local-only. Without them, development-only files are likely to be reported as production issues. |
+
+Do not select **PoC Creator**, **Patched since**, **Is Malicious Actor in scope** or
+**Resource exhaustion** for an internal assessment: they assume a bounty programme, a
+buildable project, Git history or web access.
+
+## Workflows
+
+Run the nine `security-coverage-*` workflows for coverage of controls and configuration, and
+`external-flow-analysis` for injection-style flaws that follow attacker input to a sink. Do
+not read the absence of injection findings in the coverage workflows as a clean result: only
+`external-flow-analysis` traces those flows.
+
+For a repository with several applications and shared libraries, either scan the whole
+repository, or split scans per application with `repo_scope` and include the shared
+libraries each application uses in its scope. `repo_scope` is advisory: it focuses the
+agents but is not enforced.
+
+## Example
+
+```json
+{
+  "workflowId": 3,
+  "postScriptId": 12,
+  "agentSkillIds": [],
+  "repo_kind": "local",
+  "repo_full": "orders-service@3f2a9c1d0b7e",
+  "repo_scope": "full repository",
+  "configuration": {
+    "repeat_runs": 1,
+    "job_limit_action": "complete",
+    "source_revision": {
+      "commit": "3f2a9c1d0b7e5a4c2d1e0f9a8b7c6d5e4f3a2b1c",
+      "origin": "https://git.example.com/org/project/orders-service"
+    },
+    "deployment": {
+      "environment": "Production, selected by an environment variable set in the deployment manifest",
+      "tls": "terminated at the load balancer",
+      "identity_provider": "external OpenID Connect provider",
+      "local_only_files": "per-developer launch profiles and development settings files are not deployed"
+    }
+  },
+  "jobLimit": 400,
+  "model": "<model from /api/model-catalog>",
+  "model_provider": "codex",
+  "harness": "codex",
+  "severity_ranker": "<rules of the Neutral application security severity ranker>",
+  "severity_ranker_mode": "neutral"
+}
+```
+
+Look up the IDs with the endpoints listed in [Create a scan](/scans/create#http-api). The
+`source_revision` block records which commit a local snapshot was exported from; see
+[local snapshots](/scans/local-vs-remote).
