@@ -23,6 +23,7 @@ from open_kritt_engine.assessments.processor import (
     validation_units,
 )
 from open_kritt_engine.assessments.ranking import ranking_batches_needed
+from open_kritt_engine.assessments.validation import DEFAULT_VERDICT_REASON
 from open_kritt_engine.harnesses import HarnessError
 
 APP_SOURCE = """import db
@@ -93,8 +94,12 @@ def search(pattern, expectation, path_glob="**/*"):
 def validation_payload(verdict="confirmed", evidence=None, **overrides):
     payload = {
         "_kritt_extractor_helper": True,
+        "nature": "vulnerability",
         "verdict": verdict,
+        "verdict_reason": DEFAULT_VERDICT_REASON[verdict],
         "verdict_reasoning": "Traced from the request parameter to the query.",
+        "intent_source": "not_applicable",
+        "intent_question": "Is this intended?" if verdict == "needs_human" else "",
         "reachable": "yes",
         "component_affected": "not_applicable",
         "attacker_control": "the id query parameter",
@@ -377,7 +382,12 @@ def test_full_assessment_runs_every_stage_and_reports(repo, tmp_path):
 
 
 def test_operator_context_reaches_validation_and_ranking(repo, tmp_path):
-    store = make_store(configuration={"deployment_context": "OPERATOR-CONTEXT-MARKER: internal network only"})
+    store = make_store(
+        configuration={
+            "deployment_context": "OPERATOR-CONTEXT-MARKER: internal network only",
+            "attacker_model": "ATTACKER-MODEL-MARKER: anonymous internet users",
+        }
+    )
     processor, _ = make_processor(store, repo, tmp_path)
     harness = default_harness()
 
@@ -387,6 +397,8 @@ def test_operator_context_reaches_validation_and_ranking(repo, tmp_path):
     for stage in ("validation", "ranking"):
         calls = [call for call in harness.calls if call["stage"] == stage]
         assert calls and all("OPERATOR-CONTEXT-MARKER" in call["prompt"] for call in calls), stage
+    validation_calls = [call for call in harness.calls if call["stage"] == "validation"]
+    assert all("ATTACKER-MODEL-MARKER" in call["prompt"] for call in validation_calls)
 
 
 def test_completed_jobs_are_not_rerun_after_resume(repo, tmp_path):

@@ -19,6 +19,7 @@ from open_kritt_engine.assessments.ranking import (
 )
 from open_kritt_engine.assessments.schemas import AssessmentOutputError, schema_errors
 from open_kritt_engine.assessments.validation import (
+    DEFAULT_VERDICT_REASON,
     build_group_validation_prompt,
     build_validation_prompt,
     check_group_validation_output,
@@ -97,10 +98,15 @@ def fake_verify(items, root):
 
 
 def payload(**overrides):
+    verdict = overrides.get("verdict", "confirmed")
     value = {
         HELPER: True,
+        "nature": "vulnerability",
         "verdict": "confirmed",
+        "verdict_reason": DEFAULT_VERDICT_REASON.get(verdict, "evidence_verified"),
         "verdict_reasoning": "Traced the id parameter to the query.",
+        "intent_source": "not_applicable",
+        "intent_question": "Is this intended?" if verdict == "needs_human" else "",
         "reachable": "yes",
         "component_affected": "not_applicable",
         "attacker_control": "the id parameter",
@@ -199,10 +205,108 @@ def test_invalid_evidence_shape_is_feedback(root):
     assert "evidence[0]: line_start must be >= 1 and line_end >= line_start" in raised.value.errors
 
 
-def test_other_verdicts_do_not_need_evidence(root):
-    for verdict in ("false_positive", "needs_runtime", "needs_human", "inconclusive"):
+def test_unresolved_verdicts_do_not_need_evidence(root):
+    for verdict in ("needs_runtime", "needs_human", "inconclusive"):
         result = check(payload(verdict=verdict, evidence=[]), root=root)
         assert result["verdict"] == verdict
+        assert result["verdict_reason"] == DEFAULT_VERDICT_REASON[verdict]
+
+
+def test_rejection_without_verified_evidence_is_feedback_then_insufficient_evidence(root):
+    value = payload(verdict="false_positive", verdict_reason="control_present", evidence=[])
+    with pytest.raises(AssessmentOutputError) as raised:
+        check(value, root=root)
+    assert raised.value.errors[0].startswith("verdict false_positive requires at least one evidence item")
+    result = check(value, root=root, final=True)
+    assert result["verdict"] == "inconclusive"
+    assert result["verdict_reason"] == "insufficient_evidence"
+    assert result["model_verdict"] == "false_positive" and result["model_verdict_reason"] == "control_present"
+    assert result["downgrade_reason"] == "false_positive verdict had no verified evidence after retries"
+    evidenced = check(payload(verdict="false_positive", verdict_reason="control_present"), root=root)
+    assert evidenced["verdict"] == "false_positive" and evidenced["verdict_reason"] == "control_present"
+    unreadable = check(value, root=EvidenceRoot(None))
+    assert unreadable["verdict"] == "inconclusive"
+    assert unreadable["downgrade_reason"].startswith("evidence_unverifiable")
+
+
+def test_verdict_reason_must_fit_the_verdict(root):
+    value = payload(verdict="needs_runtime", verdict_reason="intended_design")
+    with pytest.raises(AssessmentOutputError) as raised:
+        check(value, root=root)
+    assert raised.value.errors == [
+        "verdict_reason intended_design does not fit verdict needs_runtime; use one of: "
+        "runtime_configuration, runtime_behaviour"
+    ]
+    result = check(value, root=root, final=True)
+    assert result["verdict"] == "needs_runtime" and result["verdict_reason"] == "runtime_behaviour"
+    assert "recorded runtime_behaviour" in result["post_check_notes"][-1]
+
+
+def test_inferred_intended_design_goes_to_a_human_with_a_question(root):
+    value = payload(
+        verdict="false_positive",
+        verdict_reason="intended_design",
+        intent_source="inferred",
+        intent_question="Are all signed-in users meant to read every record?",
+    )
+    with pytest.raises(AssessmentOutputError) as raised:
+        check(value, root=root)
+    assert "needs a documented intent" in raised.value.errors[0]
+    result = check(value, root=root, final=True)
+    assert result["verdict"] == "needs_human"
+    assert result["verdict_reason"] == "intent_undocumented"
+    assert result["intent_question"] == "Are all signed-in users meant to read every record?"
+    documented = check({**value, "intent_source": "operator_context"}, root=root)
+    assert documented["verdict"] == "false_positive" and documented["verdict_reason"] == "intended_design"
+    assert documented["intent_source"] == "operator_context"
+
+
+def test_needs_human_requires_a_question(root):
+    value = payload(verdict="needs_human", verdict_reason="business_rule", intent_question="")
+    with pytest.raises(AssessmentOutputError) as raised:
+        check(value, root=root)
+    assert raised.value.errors == [
+        "verdict needs_human requires intent_question: the question a reviewer should answer"
+    ]
+    result = check(value, root=root, final=True)
+    assert result["intent_question"].startswith("Is the behaviour described in")
+
+
+def test_confirmed_defect_without_security_effect_is_a_contradiction(root):
+    value = payload(nature="no_security_effect")
+    with pytest.raises(AssessmentOutputError) as raised:
+        check(value, root=root)
+    assert raised.value.errors[0].startswith("verdict confirmed contradicts nature no_security_effect")
+    result = check(value, root=root, final=True)
+    assert result["verdict"] == "inconclusive" and result["verdict_reason"] == "contradictory_evidence"
+    rejected = check(
+        payload(verdict="false_positive", verdict_reason="no_security_effect", nature="no_security_effect"), root=root
+    )
+    assert rejected["verdict"] == "false_positive" and rejected["nature"] == "no_security_effect"
+
+
+def test_nature_is_recorded_separately_from_the_verdict(root):
+    unreachable = check(
+        payload(nature="unreachable_functionality", verdict="false_positive", verdict_reason="not_reachable"), root=root
+    )
+    assert (unreachable["nature"], unreachable["verdict"], unreachable["verdict_reason"]) == (
+        "unreachable_functionality",
+        "false_positive",
+        "not_reachable",
+    )
+    affected = check(component_payload(verdict="confirmed", nature="affected_component"), root=root)
+    assert (affected["nature"], affected["verdict"], affected["reachable"]) == ("affected_component", "confirmed", "no")
+
+
+def test_validation_prompt_carries_the_attacker_model_and_reason_rules():
+    prompt = build_validation_prompt(
+        target_context="t", record=record(), catalog=CATALOG, asvs_level=2, attacker_model="Only signed-in staff."
+    )
+    assert "Attacker model" in prompt and "Only signed-in staff." in prompt
+    assert "Low impact, low likelihood or low severity is never a reason to reject a finding" in prompt
+    assert "`intent_undocumented`" in prompt
+    default = build_validation_prompt(target_context="t", record=record(), catalog=CATALOG, asvs_level=2)
+    assert "No attacker model was configured" in default
 
 
 def test_secret_findings_have_secret_like_tokens_masked(root):
@@ -394,7 +498,9 @@ def test_group_answer_keeps_complete_results_after_the_last_attempt(root):
 
 def test_group_item_checks_are_prefixed_with_the_finding_id(root):
     answer = group_answer(1, 2)
-    answer["results"][1].update(verdict="false_positive", component_affected="yes")
+    answer["results"][1].update(
+        verdict="false_positive", verdict_reason="component_not_affected", component_affected="yes"
+    )
     with pytest.raises(AssessmentOutputError) as raised:
         check_group(answer, [advisory(1), advisory(2)], root=root)
     assert raised.value.errors[0].startswith("id 2: verdict false_positive contradicts component_affected yes")

@@ -245,16 +245,53 @@ The validator receives only the **claim**: title, summary, class, CWE, ASVS requ
 primary location, evidence locations, preconditions and assumptions. It does not see the
 original explanation, attack scenario or trigger flow, so it has to re-derive them from the
 code. It also receives the assessment's `deploymentContext`, if any, as an untrusted
-description of the deployment and of intended behaviour (see
+description of the deployment and of intended behaviour, and the `attackerModel` (see
 [operator context](#operator-context)). It returns one verdict:
 
 | Verdict | Meaning |
 | --- | --- |
 | `confirmed` | The issue exists as claimed. Needs at least one evidence item the engine can verify; otherwise it is downgraded to `inconclusive` with the reason recorded. |
-| `false_positive` | The claim does not hold. The finding stays in the report with its verdict but no longer affects requirement decisions, and it is not ranked. |
+| `false_positive` | The claim does not hold. Needs at least one evidence item the engine can verify (the control, the unreachable path, the input source or the shipped version); otherwise it becomes `inconclusive` with reason `insufficient_evidence`. The finding stays in the report with its verdict but no longer affects requirement decisions, and it is not ranked. |
 | `needs_runtime` | Only a running system can settle it. |
-| `needs_human` | Needs a person, for example to check a process or a deployment fact. |
+| `needs_human` | Needs a person, for example to confirm intended behaviour, a business rule or a deployment fact. The validator states the question in `intent_question`. |
 | `inconclusive` | The validator could not decide. |
+
+### Nature and verdict reasons
+
+What a claim is and whether it holds are recorded separately. `nature` classifies the issue
+whether or not it holds: `vulnerability`, `affected_component`, `unreachable_functionality`,
+`missing_control`, `insecure_configuration` or `no_security_effect`. `verdict_reason` says why
+the verdict was reached, and must be one of the categories for that verdict:
+
+| Verdict | Reason categories |
+| --- | --- |
+| `confirmed` | `evidence_verified` |
+| `false_positive` | `not_reachable`, `attacker_cannot_control_input`, `control_present`, `component_not_affected`, `intended_design`, `no_security_effect`, `factually_wrong` |
+| `needs_human` | `intent_undocumented`, `business_rule`, `external_information` |
+| `needs_runtime` | `runtime_configuration`, `runtime_behaviour` |
+| `inconclusive` | `insufficient_evidence`, `contradictory_evidence` |
+
+The engine checks the answer and sends problems back as retry feedback. After the last
+attempt it corrects them and records the model's original answer in `model_verdict` and
+`model_verdict_reason`, with a note:
+
+- a reason that does not fit the verdict is replaced by the verdict's default category;
+- a rejection without verified evidence becomes `inconclusive` / `insufficient_evidence`;
+- a rejection as `intended_design` needs a documented intent: `intent_source` must be
+  `operator_context`, `documentation` or `code_comment`. An intent the validator only inferred
+  becomes `needs_human` / `intent_undocumented` with the question for a reviewer;
+- `confirmed` with nature `no_security_effect` becomes `inconclusive` /
+  `contradictory_evidence`;
+- `needs_human` without a question gets a generic one.
+
+Low impact or low likelihood is never a reason to reject a finding: validation decides
+whether the weakness exists, the ranking stage decides how severe it is.
+
+Nothing is dropped silently. The report keeps every canonical finding and adds sections for
+**Rejected as false positives** (reason, nature, verified evidence), **Unreachable findings**,
+**Questions for a reviewer**, **Inconclusive and runtime-dependent findings** and **Not
+validated** (validation failed, stage switched off, job limit reached, or not run yet).
+Findings validated before these fields existed show no reason.
 
 CWE and ASVS ids in the validator's answer are checked against the bundled catalog; invalid
 ids are sent back as retry feedback and dropped after the last attempt.
@@ -300,6 +337,14 @@ receive it. Models treat it as an untrusted description: it can explain why a be
 intended or why a precondition holds, but a control is only credited when the code shows it.
 Intended behaviour is still a weakness when it lets a user act beyond what the stated design
 allows them.
+
+`attackerModel` describes who is untrusted and what they can reach, for example "internet
+users without an account; employees on the internal network are trusted". The validation and
+evidence-based (version 2) ranker receive it; validators decide `not_reachable` and
+`attacker_cannot_control_input` against it. Without it the engine assumes an unauthenticated
+remote attacker who can reach every network interface, plus authenticated users with the
+lowest self-service privileges; operators, administrators and the build and runtime
+environment are trusted.
 
 ## Evidence verification
 

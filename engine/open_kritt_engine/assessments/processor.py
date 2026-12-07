@@ -1169,6 +1169,7 @@ class AssessmentProcessor:
                 catalog=self.catalog,
                 asvs_level=level,
                 deployment_context=config["deployment_context"],
+                attacker_model=config["attacker_model"],
             ),
             schema=validation_schema(),
             check=lambda payload, final: check_validation_output(
@@ -1228,6 +1229,7 @@ class AssessmentProcessor:
                 catalog=self.catalog,
                 asvs_level=level,
                 deployment_context=config["deployment_context"],
+                attacker_model=config["attacker_model"],
             ),
             schema=validation_group_schema(),
             # Keys are strings so the stored job output is plain JSON.

@@ -44,8 +44,12 @@ def _evidence() -> list[dict]:
 def validation_answer() -> dict:
     return {
         EXTRACTOR_HELPER_FIELD: True,
+        "nature": "vulnerability",
         "verdict": "confirmed",
+        "verdict_reason": "evidence_verified",
         "verdict_reasoning": "The request body reaches a shell command without validation.",
+        "intent_source": "not_applicable",
+        "intent_question": "",
         "reachable": "yes",
         "component_affected": "not_applicable",
         "attacker_control": "full",
