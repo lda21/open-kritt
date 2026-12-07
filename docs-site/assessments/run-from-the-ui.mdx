@@ -1,0 +1,102 @@
+---
+title: "Run your first assessment from the UI"
+description: "Scan one repository revision with the assessment portfolio and get a verified OWASP ASVS report, without the API."
+---
+
+This page walks through a complete security assessment using only the web UI: one form
+starts every scan on one pinned commit, and the assessment starts by itself once the scans
+have finished.
+
+## Before you start
+
+- A model provider is connected on **Accounts** (Codex, Claude Code or OpenRouter).
+- For a **private GitHub** repository, the backend lists branches only when it has a
+  `GITHUB_TOKEN`; without one, choose **Commit** and paste the full 40-character SHA.
+- For an **Azure DevOps** repository, save the read-only token and the repository allowlist
+  in **Settings → Azure DevOps** first (see [Azure DevOps repositories](/scans/azure-devops)).
+  Repositories outside the allowlist are refused.
+
+## 1. Fill in the form
+
+Open **Assessments → New assessment** and work down the form.
+
+<Steps>
+  <Step title="Repository and revision">
+    Keep **Remote** and enter `owner/repo`, a GitHub URL or an Azure DevOps URL. Click
+    **Test connection** (or leave the field) to list branches and tags, then choose a
+    **Branch**, a **Tag** or a specific **Commit**. The form shows the **resolved commit**:
+    every scan is created on exactly that commit, never on `HEAD` or a moving branch. For a
+    **Local** folder, every scan snapshots the folder when it starts and no commit is
+    recorded, so keep the folder unchanged until all scans have started.
+  </Step>
+  <Step title="Name and ASVS level">
+    Level 2 (253 requirements) is the default.
+  </Step>
+  <Step title="Deployment and architecture">
+    Exposure (internet-facing, internal, mixed), authentication mechanism, data sensitivity,
+    hosting, trust boundaries and notes. These facts are stored in every scan
+    (`configuration.deployment`) and in the assessment's deployment context, so the agents do
+    not have to guess them. The **attacker model** has a sensible default; edit it if your
+    threat model differs.
+  </Step>
+  <Step title="Model">
+    Provider account, model, harness, reasoning effort and, for Codex, the access program. They
+    apply to every scan and to the assessment.
+  </Step>
+  <Step title="Portfolio">
+    All assessment workflows (`external-flow-analysis` and every
+    [`security-coverage-*` workflow](/workflows/security-coverage-workflows)) are selected.
+    **Select all assessment workflows** restores the selection; other workflows can be added.
+  </Step>
+  <Step title="Scan settings">
+    The **neutral internal-assessment preset** is on and lists what it sets: the neutral
+    (evidence-based when installed) severity ranker, the *Triage note* post-script, no agent
+    skills, one run, and `job_limit_action: complete`. **Maximum model jobs per scan**
+    defaults to 400; a scan that reaches it lists the units it did not analyse and still
+    finishes, and the report says so.
+  </Step>
+  <Step title="Assessment">
+    Optional severity ranker and the assessment job limit (default 300).
+  </Step>
+</Steps>
+
+Click **Start scans and assessment**. The button stays disabled, and says why, until
+everything required is set and the revision is resolved.
+
+## 2. Watch it run
+
+The assessment page shows the phase (**Scanning → Assessing → Done**), the pinned revision,
+and one row per member scan with its status, progress and job count, linked to the scan page.
+The state is stored on the server, so you can close the page and come back.
+
+| Status | What happens |
+| --- | --- |
+| `waiting_for_scans` | The member scans run. The engine moves the assessment to `pending` when every scan has completed. |
+| `needs_decision` | A member scan failed or was stopped. Click **Retry** to queue it again, or **Proceed without** to leave it out; the report then lists that workflow as not analysed and makes no overall assurance statement. |
+| `pending`, `running` | The assessment stages run; the page shows the stage and job progress. |
+| `completed` | The report is shown in the Summary, Findings, Requirements and Coverage tabs. |
+
+**Pause**, **Resume** and **Cancel** ask for confirmation:
+
+- **Pause** while scanning pauses running member scans (completed work is kept) and stops
+  queued ones; **Resume** queues them again. While assessing, Pause stops before the next job
+  (a running job finishes) and Resume continues from the last completed job.
+- **Cancel** stops every unfinished member scan and the assessment. Completed work is kept,
+  and the assessment can be resumed or deleted later.
+
+## 3. Add deterministic tool results (optional)
+
+Until the assessment starts collecting, the page offers **Deterministic tool results**: pick
+the format (SARIF, CycloneDX, OSV-Scanner, gitleaks, Trivy, npm audit, Semgrep, dotnet
+vulnerable packages, Checkov), name the tool and upload the JSON output (up to 10 MiB). See
+[deterministic tools](/assessments/deterministic-tools).
+
+## Assess scans you already have
+
+**Assessments → From existing scans** lists completed scans grouped by repository and commit.
+Select scans of one group (scans on an unpinned revision such as `HEAD` cannot be combined),
+fill in the name, deployment facts and model, and click **Create assessment**. Tick **Import
+deterministic tool results before starting** to upload tool output first; then click **Start
+assessment** on the assessment page.
+
+Next: [how the assessment works](/assessments/overview) and its [limitations](/assessments/limitations).

@@ -58,12 +58,16 @@ with an explanation; put the token in Settings instead.
 Then:
 
 1. Click **Test connection**. open·kritt lists the branches and tags with the stored token.
-2. Choose a **branch or tag**, or switch to **Specific commit** and paste a full 40-character
-   commit SHA.
+2. Choose **Branch** or **Tag** and pick one from the list, or choose **Commit** and paste a
+   full 40-character commit SHA.
 3. The form shows the **resolved commit**. The scan is created with that exact commit, never
    with a moving branch name or `HEAD`, so the result is reproducible and assessments can
    compare scans of the same commit. The scan list and scan page show the repository as
    `organization/project/repository` with its commit.
+
+The same repository and revision picker is used by **Assessments → New assessment**, so an
+Azure DevOps repository can be assessed end to end from the UI; see
+[Run your first assessment from the UI](/assessments/run-from-the-ui).
 
 Azure DevOps repositories can also be added as [dependencies](/scans/dependencies); their
 branch, tag or `HEAD` is resolved to a full commit when the scan is created.

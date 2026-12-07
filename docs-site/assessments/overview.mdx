@@ -14,9 +14,9 @@ revision, plus any deterministic tool output you import, and turns them into one
 - an **assurance statement** that never claims more than the evidence supports.
 
 An assessment only reads its member scans; it never changes them. Everything it produces is
-stored in its own tables. Assessments are created and controlled through the
-[API](/assessments/api-reference); the web UI shows them read-only (see
-[Viewing assessments in the UI](#viewing-assessments-in-the-ui)).
+stored in its own tables. Assessments can be started, monitored and controlled entirely in the
+web UI (see [Run your first assessment from the UI](/assessments/run-from-the-ui)) or through
+the [API](/assessments/api-reference).
 
 <Note>
   An assessment is static analysis of one revision. It does not test the running system,
@@ -26,8 +26,10 @@ stored in its own tables. Assessments are created and controlled through the
 ## Viewing assessments in the UI
 
 The **Assessments** page (under *Operate*, after *Scans*) lists every assessment with its
-target, status, stage, number of member scans, model, ASVS level and dates. It is read-only:
-creating, stopping and resuming an assessment is done through the API.
+target, status, stage, number of member scans, model, ASVS level and dates. **New assessment**
+scans one repository revision with the assessment portfolio and assesses the scans;
+**From existing scans** combines completed scans. See
+[Run your first assessment from the UI](/assessments/run-from-the-ui).
 
 Open an assessment to see:
 
@@ -46,8 +48,11 @@ Open an assessment to see:
 - **Coverage & run**: surface coverage per category with the uncovered files, and job
   statistics per stage.
 
-While an assessment has no report yet (pending, running, stopped or failed), the page shows its
-status, current stage, job progress and any error, and refreshes automatically. Once the report
+While an assessment has no report yet, the page shows its phase (scanning, assessing, done), the
+pinned revision, the member scans with their progress, the current stage, job progress and any
+error, and refreshes automatically. It offers **Pause**, **Resume** and **Cancel**, the
+**Retry** / **Proceed without** decision for a failed member scan, and the upload of
+deterministic tool results until collection starts. Once the report
 exists, **Download Markdown** saves the same report as `GET /api/assessments/:id/report?format=markdown`.
 
 ## Member scans
@@ -107,6 +112,8 @@ first: higher confidence, then findings reported by more workflows or tools.
 | `completed` | The report is available. |
 | `failed` | An unrecoverable error stopped the assessment; `error` says why. |
 | `stopped` | Paused by a user, or created with `"autoStart": false`. |
+| `waiting_for_scans` | Started from the UI (`POST /api/assessments/launch`): the member scans are still running. The engine moves it to `pending` once every member scan has completed. |
+| `needs_decision` | A member scan of a launched assessment failed or was stopped. Retry the scan, or proceed without it (the report lists that workflow as not analysed). |
 
 You can change the status with `PATCH`:
 
