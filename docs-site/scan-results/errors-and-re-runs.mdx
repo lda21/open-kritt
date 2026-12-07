@@ -98,6 +98,12 @@ Post-processing is bounded by what analysis produced: about `ceil(findings / 50)
 batches, a similar number of ranking batches, and `canonical findings x post-scripts`
 post-script jobs. Budget for that on top of `jobLimit` when you estimate cost.
 
+Each deduplication batch compares up to 50 new findings with the canonical findings chosen so
+far. Once a scan has more than 100 canonical findings, a batch shows only the 100 most related
+to its targets (same file first, then same vulnerability type) with shortened explanations,
+and the prompt and engine log state how many were left out. A duplicate of a finding that was
+left out stays a separate finding rather than being merged.
+
 Before this rule, post-processing jobs shared the limit, so a scan could stop between
 analysis and ranking. Scans created earlier keep their `jobs_started` count; jobs counted
 toward it under the old rule are not refunded.
