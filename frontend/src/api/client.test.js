@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { api, attachmentFilename, resolveApiBase } from './client.js';
+import { api, attachmentFilename, auditQuery, resolveApiBase } from './client.js';
 
 describe('resolveApiBase', () => {
   it('uses same-origin requests when no API base is configured', () => {
@@ -299,5 +299,15 @@ describe('local repository API', () => {
     expect(request.url).toBe('/api/local-repos/working%20tree%20%231/stats');
     expect(request.options.method).toBeUndefined();
     expect(request.options.signal).toBe(signal);
+  });
+});
+
+describe('auditQuery', () => {
+  it('leaves out empty values', () => {
+    expect(auditQuery({ event: 'job_finished', limit: 500, order: 'asc', cursor: null })).toBe(
+      'event=job_finished&limit=500&order=asc'
+    );
+    expect(auditQuery({ cursor: '42' })).toBe('cursor=42');
+    expect(auditQuery()).toBe('');
   });
 });
