@@ -244,6 +244,52 @@ class PostgresAssessmentStore:
             yield row["json_answer"]
             yield row["post_script_answer"]
 
+    def load_member_analysis_gaps(self, conn, scan_id: int, *, limit: int = 1000) -> list[dict[str, Any]]:
+        """Analysis-step units of a member scan that never completed (every attempt failed, refused or stopped).
+
+        One row per step lineage (step, input, repeat run) with no ``completed`` metadata row. ``refused`` is set
+        when an attempt was blocked by the provider's safety policy; ``input_answer`` is the step result the unit
+        consumed, for a scope label.
+        """
+
+        return conn.execute(
+            """
+            WITH units AS (
+                SELECT m.step_id, m.prev_table, m.prev_id, m.repeat_run,
+                       max(m.workflow_id)::bigint AS workflow_id,
+                       count(*) FILTER (WHERE m.error LIKE 'attempt %%') AS attempts,
+                       bool_or(coalesce(m.error, '') LIKE '%%cyber_safety_blocked%%') AS refused,
+                       (array_agg(m.error ORDER BY (m.error LIKE 'attempt %%'), m.id DESC)
+                           FILTER (WHERE m.error IS NOT NULL))[1] AS error,
+                       (array_agg(m.status ORDER BY m.id DESC))[1] AS last_status
+                FROM workflows.step_metadata m
+                WHERE m.scan_id = %s AND m.kind = 'step'
+                GROUP BY m.step_id, m.prev_table, m.prev_id, m.repeat_run
+                HAVING NOT bool_or(m.status = 'completed')
+                   AND bool_or(m.status IN ('failed', 'interrupted', 'stopped'))
+            )
+            SELECT u.*, s.name AS step_name, s.depth AS step_depth, w.name AS workflow_name,
+                   r.json_answer AS input_answer
+            FROM units u
+            LEFT JOIN public.steps s ON s.id = u.step_id
+            LEFT JOIN public.llm_workflows w ON w.id = u.workflow_id
+            LEFT JOIN LATERAL (
+                SELECT sr.json_answer FROM workflows.step_results sr
+                WHERE u.prev_table = 'workflows.step_results' AND sr.id = u.prev_id AND sr.scan_id = %s
+                LIMIT 1
+            ) r ON true
+            ORDER BY u.step_id ASC, u.prev_id ASC NULLS FIRST, u.repeat_run ASC NULLS FIRST
+            LIMIT %s
+            """,
+            (scan_id, scan_id, limit),
+        ).fetchall()
+
+    def load_workflow_names(self, conn, workflow_ids: list[int]) -> dict[int, str]:
+        rows = conn.execute(
+            "SELECT id, name FROM public.llm_workflows WHERE id = ANY(%s)", ([int(value) for value in workflow_ids],)
+        ).fetchall()
+        return {int(row["id"]): row["name"] for row in rows}
+
     # -- tool runs ------------------------------------------------------------
 
     def load_tool_runs(self, conn, assessment_id: int, *, with_raw: bool = False) -> list[dict[str, Any]]:
