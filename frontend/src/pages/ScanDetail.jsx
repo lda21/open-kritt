@@ -27,6 +27,10 @@ import { modelOverridesDraft, modelOverridesEqual, reconcileModelOverrides } fro
 import { usePagination } from '../lib/usePagination.js';
 import Pagination from '../components/Pagination.jsx';
 import { saveBrowserDownload } from '../lib/download.js';
+import OperationsSummary from '../components/operations/OperationsSummary.jsx';
+
+// Scan states in which the engine status chip is shown.
+const OPERATIONS_SUMMARY_STATUSES = new Set(['prewarming_cache', 'running', 'rate_limited', 'post_processing']);
 
 export function scanActions(status) {
   const active = ['prewarming_cache', 'running', 'post_processing'].includes(status);
@@ -306,6 +310,11 @@ export default function ScanDetail() {
                 : ''}{' '}
               · {scan.repoKind === 'local' ? localRevisionLabel(scan) : `@${scan.commitShort}`}
             </div>
+            {OPERATIONS_SUMMARY_STATUSES.has(scan.status) && (
+              <div style={{ marginTop: 9 }}>
+                <OperationsSummary scanId={scan.id} />
+              </div>
+            )}
           </div>
           <div className="scan-detail-actions" style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
             <Button

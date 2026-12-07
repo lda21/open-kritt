@@ -104,6 +104,7 @@ class _ProviderAccountGate:
     def __init__(self):
         self.condition = threading.Condition()
         self.active = 0
+        self.waiting = 0  # jobs blocked on this account's ENGINE_WORKERS_PER_ACCOUNT limit (operations metrics)
 
 
 @dataclass(frozen=True)
@@ -1532,8 +1533,13 @@ def provider_account_lease(provider: str | None, home: str | None, *, data_dir: 
     with _PROVIDER_ACCOUNT_GATES_LOCK:
         gate = _PROVIDER_ACCOUNT_GATES.setdefault(key, _ProviderAccountGate())
     with gate.condition:
-        while gate.active >= _provider_account_worker_limit(data_dir):
-            gate.condition.wait(timeout=1.0)
+        if gate.active >= _provider_account_worker_limit(data_dir):
+            gate.waiting += 1
+            try:
+                while gate.active >= _provider_account_worker_limit(data_dir):
+                    gate.condition.wait(timeout=1.0)
+            finally:
+                gate.waiting -= 1
         gate.active += 1
     try:
         yield
@@ -1541,6 +1547,30 @@ def provider_account_lease(provider: str | None, home: str | None, *, data_dir: 
         with gate.condition:
             gate.active -= 1
             gate.condition.notify_all()
+
+
+def provider_account_gate_stats(*, data_dir: str | None = None) -> dict[str, Any]:
+    """Aggregate per-account gate use for operations metrics; no account identifiers."""
+
+    limit = _provider_account_worker_limit(data_dir)
+    with _PROVIDER_ACCOUNT_GATES_LOCK:
+        gates = list(_PROVIDER_ACCOUNT_GATES.items())
+    by_provider: dict[str, dict[str, int]] = {}
+    for (provider, _home), gate in gates:
+        with gate.condition:
+            active, waiting = gate.active, gate.waiting
+        entry = by_provider.setdefault(
+            provider, {"active": 0, "waiting": 0, "accounts_in_use": 0, "accounts_at_limit": 0}
+        )
+        entry["active"] += active
+        entry["waiting"] += waiting
+        entry["accounts_in_use"] += 1 if active or waiting else 0
+        entry["accounts_at_limit"] += 1 if active >= limit else 0
+    totals = {
+        key: sum(entry[key] for entry in by_provider.values())
+        for key in ("active", "waiting", "accounts_in_use", "accounts_at_limit")
+    }
+    return {"limit_per_account": limit, **totals, "by_provider": by_provider}
 
 
 def provider_accounts_all_rate_limited(provider: str | None, *, data_dir: str | None = None) -> bool:

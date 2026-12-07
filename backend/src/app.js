@@ -20,6 +20,7 @@ import accountsRouter from './routes/accounts.js';
 import settingsRouter from './routes/settings.js';
 import azureDevOpsSettingsRouter from './routes/azureDevOpsSettings.js';
 import repositoriesRouter from './routes/repositories.js';
+import operationsRouter from './routes/operations.js';
 import assessmentsRouter, { ASSESSMENT_TOOL_RUNS_PATH, assessmentToolRunBodyParser } from './routes/assessments.js';
 import { ValidationError } from './lib/validation.js';
 
@@ -103,6 +104,7 @@ export function createApp({ env = process.env } = {}) {
   app.use('/api/settings/azure-devops', azureDevOpsSettingsRouter);
   app.use('/api/settings', settingsRouter);
   app.use('/api/repositories', repositoriesRouter);
+  app.use('/api/operations', operationsRouter);
   app.use('/api/assessments', assessmentsRouter);
 
   // 404 for unknown API routes.

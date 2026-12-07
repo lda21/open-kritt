@@ -9,6 +9,7 @@ const STATIC = [
   { type: 'Page', label: 'Workflows', to: '/workflows' },
   { type: 'Page', label: 'Scans', to: '/scans' },
   { type: 'Page', label: 'Assessments', to: '/assessments' },
+  { type: 'Page', label: 'Operations', to: '/operations' },
   { type: 'Page', label: 'Settings', to: '/settings' },
   { type: 'Page', label: 'Accounts', to: '/accounts' },
   { type: 'Page', label: 'Steps', to: '/steps' },

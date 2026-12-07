@@ -138,6 +138,7 @@ export default function Sidebar({ onShareCommunity }) {
         <NavItem label="Workflows" to="/workflows" active={isActive('/workflows')} />
         <NavItem label="Scans" to="/scans" active={isActive('/scans')} />
         <NavItem label="Assessments" to="/assessments" active={isActive('/assessments')} />
+        <NavItem label="Operations" to="/operations" active={isActive('/operations')} />
       </div>
 
       <div className="mono sidebar-group-label" style={{ ...GROUP_LABEL, padding: '16px 8px 6px' }}>

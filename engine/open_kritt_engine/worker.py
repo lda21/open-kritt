@@ -57,6 +57,7 @@ from .memory_budget import (
 from .model_catalog import ModelCatalogRefresher
 from .model_output_artifacts import record_model_error_output
 from .models import ModelSelection, model_selection_for_depth, post_processing_model_selection
+from .operations_metrics import record_scan_work
 from .post_processing import PostProcessor, PostProcessRateLimited
 from .prompting import harness_prompt, native_agent_skills_prompt, render_prompt, repeat_append_prompt
 from .provider_credentials import provider_environment
@@ -1269,6 +1270,15 @@ class Worker:
                         step_results=step_results,
                     )
                     conn.commit()
+            record_scan_work(  # operations metrics hook: remember this scan's pending work
+                scan_id,
+                phase=current["status"],
+                workflow=workflow,
+                scan=current,
+                jobs=jobs,
+                claimed=claimed,
+                completed=completed,
+            )
 
             needs_new_container = current["status"] == "post_processing" or bool(jobs)
             if needs_new_container and not self._new_scan_container_allowed(scan_id):

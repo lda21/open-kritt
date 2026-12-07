@@ -21,6 +21,7 @@ import Steps from './pages/Steps.jsx';
 import AiGeneration from './pages/AiGeneration.jsx';
 import Accounts from './pages/Accounts.jsx';
 import Settings from './pages/Settings.jsx';
+import Operations from './pages/Operations.jsx';
 
 // Data router (createBrowserRouter) so pages can use useBlocker to guard
 // against navigating away from unsaved work.
@@ -42,6 +43,7 @@ export const router = createBrowserRouter(
         { path: 'assessments', element: <Assessments /> },
         { path: 'assessments/new', element: <NewAssessment /> },
         { path: 'assessments/:id', element: <AssessmentDetail /> },
+        { path: 'operations', element: <Operations /> },
         { path: 'settings', element: <Settings /> },
         { path: 'accounts', element: <Accounts /> },
         { path: 'post-scripts', element: <PostScripts /> },

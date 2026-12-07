@@ -132,6 +132,8 @@ export const api = {
   // non-secret engine runtime settings
   settings: () => request('/settings'),
   updateSettings: (body) => request('/settings', { method: 'PATCH', body }),
+  // live engine concurrency, bottleneck and estimates (sanitized, read-only)
+  operations: () => request('/operations'),
   // workflows
   workflows: () => request('/workflows'),
   workflow: (id) => request(`/workflows/${id}`),
