@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest';
 
 import {
   chapterOptions,
+  completenessMeta,
   conflictLabel,
   countBy,
+  coverageNeedsWarning,
   displayText,
   evidencePath,
   filterFindings,
@@ -16,6 +18,7 @@ import {
   requirementStatusMeta,
   stageLabel,
   surfaceCategoryRows,
+  unitStatusMeta,
   verdictMeta,
 } from './assessments.js';
 
@@ -127,5 +130,22 @@ describe('assessment helpers', () => {
       { category: 'source', total: 10, covered: 4, percent: 40, uncovered: ['a.js'], uncoveredCount: 6 },
     ]);
     expect(surfaceCategoryRows(null)).toEqual([]);
+  });
+});
+
+describe('analysis completeness helpers', () => {
+  it('only treats an explicitly complete section as complete', () => {
+    expect(coverageNeedsWarning({ status: 'complete' })).toBe(false);
+    expect(coverageNeedsWarning({ status: 'incomplete' })).toBe(true);
+    expect(coverageNeedsWarning({ status: 'unknown' })).toBe(true);
+    expect(coverageNeedsWarning(undefined)).toBe(true);
+    expect(completenessMeta('surprise').label).toBe('Unknown');
+    expect(completenessMeta('incomplete').color).toBe('var(--fail)');
+  });
+
+  it('labels unit statuses', () => {
+    expect(unitStatusMeta('refused').label).toBe('Refused by provider');
+    expect(unitStatusMeta('not_started').label).toBe('Not started');
+    expect(unitStatusMeta('odd_state').label).toBe('Odd state');
   });
 });

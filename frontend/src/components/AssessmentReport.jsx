@@ -11,8 +11,10 @@ import {
   NOT_TESTED_LABELS,
   REQUIREMENT_STATUSES,
   chapterOptions,
+  completenessMeta,
   conflictLabel,
   countBy,
+  coverageNeedsWarning,
   displayText,
   evidencePath,
   filterFindings,
@@ -24,6 +26,7 @@ import {
   requirementStatusMeta,
   stageLabel,
   surfaceCategoryRows,
+  unitStatusMeta,
   verdictMeta,
 } from '../lib/assessments.js';
 
@@ -357,6 +360,139 @@ export function ToolRuns({ runs }) {
   );
 }
 
+// ---------------------------------------------------------------------------
+// Analysis completeness
+// ---------------------------------------------------------------------------
+
+const MISSING_COMPLETENESS =
+  'This report does not record whether the member scans analysed every unit, so analysis coverage could not be ' +
+  'established.';
+
+export function CompletenessBanner({ completeness }) {
+  if (!coverageNeedsWarning(completeness)) return null;
+  const meta = completenessMeta(completeness?.status);
+  return (
+    <section
+      role="alert"
+      aria-label="Analysis completeness warning"
+      style={{ border: `1px solid ${meta.color}`, background: meta.bg, borderRadius: 12, padding: '14px 18px' }}
+    >
+      <div className="mono" style={{ fontSize: 11, letterSpacing: '0.07em', color: meta.color }}>
+        {completeness?.status === 'incomplete' ? 'ANALYSIS COVERAGE INCOMPLETE' : 'ANALYSIS COVERAGE UNKNOWN'}
+      </div>
+      <div style={{ fontSize: 14, marginTop: 6, lineHeight: 1.5 }}>
+        {displayText(completeness?.statement) || MISSING_COMPLETENESS}
+      </div>
+    </section>
+  );
+}
+
+export function RequirementCaveat({ completeness }) {
+  if (!coverageNeedsWarning(completeness)) return null;
+  const text =
+    completeness?.requirement_caveat ||
+    'Analysis coverage could not be established; pass and not applicable decisions may depend on scopes that ' +
+      'were not analysed.';
+  return (
+    <div
+      role="note"
+      aria-label="Requirement caveat"
+      style={{ fontSize: 12.5, color: 'var(--fail)', borderLeft: '3px solid var(--fail)', paddingLeft: 10 }}
+    >
+      <strong>Caveat: </strong>
+      {displayText(text)}
+    </div>
+  );
+}
+
+export function AnalysisCompleteness({ completeness }) {
+  const units = completeness?.units || [];
+  const pages = usePagination(units, { pageSize: TABLE_PAGE_SIZE });
+  if (!completeness) return <div style={{ fontSize: 13, color: 'var(--text-2)' }}>{MISSING_COMPLETENESS}</div>;
+  return (
+    <div>
+      <div style={{ fontSize: 13, marginBottom: 10, lineHeight: 1.5 }}>{displayText(completeness.statement)}</div>
+      <div style={{ overflowX: 'auto' }}>
+        <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+          <thead>
+            <tr>
+              <th style={thStyle}>Scan</th>
+              <th style={thStyle}>Workflow</th>
+              <th style={thStyle}>Coverage</th>
+              <th style={thStyle}>Failed</th>
+              <th style={thStyle}>Refused</th>
+              <th style={thStyle}>Not started</th>
+              <th style={thStyle}>Notes</th>
+            </tr>
+          </thead>
+          <tbody>
+            {(completeness.scans || []).map((scan) => (
+              <tr key={scan.scan_id}>
+                <td style={tdStyle}>
+                  <Link to={`/scans/${encodeURIComponent(scan.scan_id)}`} style={{ color: 'var(--accent)' }}>
+                    Scan #{scan.scan_id}
+                  </Link>
+                </td>
+                <td style={tdStyle}>{displayText(scan.workflow) || '—'}</td>
+                <td style={tdStyle}>
+                  <Pill meta={completenessMeta(scan.status)} />
+                </td>
+                <td style={tdStyle}>{scan.unit_counts?.failed ?? 0}</td>
+                <td style={tdStyle}>{scan.unit_counts?.refused ?? 0}</td>
+                <td style={tdStyle}>{scan.unit_counts?.not_started ?? 0}</td>
+                <td style={{ ...tdStyle, color: 'var(--text-2)' }}>
+                  {(scan.signals || []).map(displayText).join('; ') || '—'}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {units.length > 0 && (
+        <div style={{ marginTop: 16 }}>
+          <SectionLabel style={{ marginBottom: 6 }}>
+            UNITS NOT ANALYSED ({completeness.unit_count ?? units.length})
+          </SectionLabel>
+          <div style={{ overflowX: 'auto' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+              <thead>
+                <tr>
+                  <th style={thStyle}>Scan</th>
+                  <th style={thStyle}>Workflow</th>
+                  <th style={thStyle}>Scope</th>
+                  <th style={thStyle}>Status</th>
+                  <th style={thStyle}>Attempts</th>
+                  <th style={thStyle}>Reason</th>
+                </tr>
+              </thead>
+              <tbody>
+                {pages.pageItems.map((unit, index) => (
+                  <tr key={`${unit.scan_id}-${unit.unit_id}-${index}`}>
+                    <td style={tdStyle}>#{unit.scan_id}</td>
+                    <td style={tdStyle}>{displayText(unit.workflow) || '—'}</td>
+                    <td style={{ ...tdStyle, wordBreak: 'break-word' }}>{displayText(unit.scope)}</td>
+                    <td style={tdStyle}>
+                      <Pill meta={unitStatusMeta(unit.status)} />
+                    </td>
+                    <td style={tdStyle}>{unit.attempts ?? 0}</td>
+                    <td style={{ ...tdStyle, wordBreak: 'break-word' }}>{displayText(unit.reason)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <Pagination {...pages} itemLabel="units" />
+          {completeness.units_truncated && (
+            <div style={{ fontSize: 12, color: 'var(--text-3)', marginTop: 6 }}>
+              The list is truncated; see the member scans for every unit.
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function SummaryTab({ report, assessment }) {
   const standard = report.standard || {};
   const target = report.target || {};
@@ -366,11 +502,13 @@ export function SummaryTab({ report, assessment }) {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       <AssuranceCard assurance={report.assurance} />
+      <CompletenessBanner completeness={report.analysis_completeness} />
       {(report.limitations || []).length > 0 && (
         <Card title="LIMITATIONS">
           <TextList items={report.limitations} />
         </Card>
       )}
+      <RequirementCaveat completeness={report.analysis_completeness} />
       <RequirementTiles counts={counts} />
       {notTested.length > 0 && (
         <div style={{ fontSize: 12.5, color: 'var(--text-2)' }}>
@@ -389,6 +527,9 @@ export function SummaryTab({ report, assessment }) {
       </Card>
       <Card title="REQUIREMENTS BY CHAPTER">
         <ChapterTable chapters={report.chapters} />
+      </Card>
+      <Card title="ANALYSIS COMPLETENESS">
+        <AnalysisCompleteness completeness={report.analysis_completeness} />
       </Card>
       <Card title="MEMBER SCANS">
         <MemberScans scans={report.member_scans} />

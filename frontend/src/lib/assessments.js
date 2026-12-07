@@ -202,3 +202,31 @@ export function surfaceCategoryRows(surface) {
     }))
     .filter((row) => row.total > 0);
 }
+
+export const COMPLETENESS_META = {
+  complete: { label: 'Complete', color: 'var(--ok)', bg: 'var(--ok-bg)' },
+  incomplete: { label: 'Incomplete', color: 'var(--fail)', bg: 'var(--fail-bg)' },
+  unknown: { label: 'Unknown', color: 'var(--pend)', bg: 'var(--pend-bg)' },
+};
+
+export const UNIT_STATUS_META = {
+  failed: { label: 'Failed', color: 'var(--fail)', bg: 'var(--fail-bg)' },
+  refused: { label: 'Refused by provider', color: 'var(--fail)', bg: 'var(--fail-bg)' },
+  not_started: { label: 'Not started', color: 'var(--pend)', bg: 'var(--pend-bg)' },
+};
+
+/** Coverage status of the analysis; a missing section (older reports) is unknown, never complete. */
+export function completenessMeta(status) {
+  return COMPLETENESS_META[status] || COMPLETENESS_META.unknown;
+}
+
+export function unitStatusMeta(status) {
+  return (
+    UNIT_STATUS_META[status] || { label: humanize(status) || 'Unknown', color: 'var(--stop)', bg: 'var(--stop-bg)' }
+  );
+}
+
+/** Whether the report must warn that coverage is incomplete or could not be established. */
+export function coverageNeedsWarning(completeness) {
+  return completeness?.status !== 'complete';
+}
