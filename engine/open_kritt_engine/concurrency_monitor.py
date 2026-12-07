@@ -32,6 +32,16 @@ from typing import Any
 
 from .adaptive_concurrency import ConcurrencyController, concurrency_mode, load_adaptive_settings
 from .host_metrics import HostMetricsSampler
+from .operations_metrics import (
+    ACTIVE_SCAN_STATUSES,
+    SCAN_WORK,
+    THROUGHPUT_WINDOW_SECONDS,
+    ScanWorkRegistry,
+    StatusHistory,
+    bottleneck,
+    build_estimates,
+    history_sample,
+)
 from .runtime_config import runtime_float
 
 LOGGER = logging.getLogger("open_kritt_engine.concurrency")
@@ -42,6 +52,25 @@ STATUS_FILENAME = "concurrency-status.json"
 DB_CONNECTIONS_HIGH_SETTING = "ENGINE_ADAPTIVE_DB_CONNECTIONS_HIGH_PERCENT"
 DB_CHECK_INTERVAL_SECONDS = 30.0
 QUEUE_STATUSES = ("pending", "queued", "rate_limited", "prewarming_cache", "running", "post_processing")
+
+
+def _provider_account_stats(data_dir: str | None) -> dict[str, Any]:
+    from .workspace import provider_account_gate_stats
+
+    return provider_account_gate_stats(data_dir=data_dir)
+
+
+def _saved_history(path: Path | None) -> list[dict[str, Any]]:
+    """History points from the previous status file, so a restart keeps the sparklines."""
+
+    if path is None:
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    history = data.get("history") if isinstance(data, dict) else None
+    return [point for point in history if isinstance(point, dict)] if isinstance(history, list) else []
 
 
 def metrics_interval_seconds(data_dir: str | None) -> float:
@@ -128,6 +157,133 @@ def queue_counts(db) -> dict[str, Any]:
     return result
 
 
+def _seconds_ago(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        return round(max(0.0, float(value)), 1)
+    except (TypeError, ValueError):
+        return None
+
+
+def operations_counts(db, *, window_seconds: float = THROUGHPUT_WINDOW_SECONDS) -> dict[str, Any]:
+    """Read-only progress figures for the Operations view; an empty dict without a database.
+
+    Per active scan: done, failed and running jobs, jobs completed in the window
+    and when its first job started. Per running assessment: jobs done in its
+    current stage and completed in the window. Across both: the average and p95
+    run time of jobs completed in the window.
+    """
+
+    connect = getattr(db, "connect", None)
+    if not callable(connect):
+        return {}
+    result: dict[str, Any] = {}
+    window = int(window_seconds)
+    with connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT s.id::text AS scan_id, s.status AS status FROM public.scans s WHERE s.status = ANY(%s)
+            """,
+            (list(ACTIVE_SCAN_STATUSES),),
+        ).fetchall()
+        result["active_scans"] = {str(row.get("scan_id")): row.get("status") for row in rows if row.get("scan_id")}
+        rows = conn.execute(
+            """
+            SELECT m.scan_id::text AS scan_id,
+                   count(*) FILTER (WHERE m.status = 'completed') AS done,
+                   count(*) FILTER (WHERE m.status = 'failed') AS failed,
+                   count(*) FILTER (WHERE m.status = 'running') AS running,
+                   count(*) FILTER (WHERE m.status = 'running' AND coalesce(m.kind, 'step') = 'step') AS running_step,
+                   count(*) FILTER (WHERE m.status = 'completed' AND m.updated_at >= now() - make_interval(secs => %s))
+                       AS recent_completed,
+                   count(*) FILTER (WHERE m.status = 'completed' AND coalesce(m.kind, 'step') = 'step'
+                                     AND m.updated_at >= now() - make_interval(secs => %s)) AS recent_completed_step,
+                   extract(epoch FROM now() - min(m.run_started_at)) AS first_started_seconds_ago
+            FROM workflows.step_metadata m
+            JOIN public.scans s ON s.id = m.scan_id
+            WHERE s.status = ANY(%s)
+            GROUP BY m.scan_id
+            ORDER BY m.scan_id
+            """,
+            (window, window, list(ACTIVE_SCAN_STATUSES)),
+        ).fetchall()
+        result["scan_jobs"] = {
+            str(row.get("scan_id")): {
+                key: int(row.get(key) or 0)
+                for key in ("done", "failed", "running", "running_step", "recent_completed", "recent_completed_step")
+            }
+            | {"first_started_seconds_ago": _seconds_ago(row.get("first_started_seconds_ago"))}
+            for row in rows
+            if row.get("scan_id")
+        }
+        durations: list[tuple[int, float, float]] = []
+        row = conn.execute(
+            """
+            SELECT count(*) AS n, avg(run_time_ms) AS avg_ms,
+                   percentile_cont(0.95) WITHIN GROUP (ORDER BY run_time_ms) AS p95_ms
+            FROM workflows.step_metadata
+            WHERE status = 'completed' AND run_time_ms IS NOT NULL
+              AND updated_at >= now() - make_interval(secs => %s)
+            """,
+            (window,),
+        ).fetchone()
+        if row and row.get("n"):
+            durations.append((int(row["n"]), float(row.get("avg_ms") or 0), float(row.get("p95_ms") or 0)))
+        try:
+            rows = conn.execute(
+                """
+                SELECT j.assessment_id::text AS assessment_id,
+                       count(*) FILTER (WHERE j.stage = a.stage AND j.status IN ('completed', 'skipped')) AS stage_done,
+                       count(*) FILTER (WHERE j.status = 'failed') AS failed,
+                       count(*) FILTER (WHERE j.status IN ('completed', 'skipped')
+                                         AND j.finished_at >= now() - make_interval(secs => %s)) AS recent_completed,
+                       extract(epoch FROM now() - min(j.started_at)) AS first_started_seconds_ago
+                FROM workflows.assessment_jobs j
+                JOIN public.security_assessments a ON a.id = j.assessment_id
+                WHERE a.status = 'running' AND j.kind <> 'plan'
+                GROUP BY j.assessment_id
+                ORDER BY j.assessment_id
+                """,
+                (window,),
+            ).fetchall()
+            result["assessment_progress"] = {
+                str(row.get("assessment_id")): {
+                    "stage_done": int(row.get("stage_done") or 0),
+                    "failed": int(row.get("failed") or 0),
+                    "recent_completed": int(row.get("recent_completed") or 0),
+                    "first_started_seconds_ago": _seconds_ago(row.get("first_started_seconds_ago")),
+                }
+                for row in rows
+                if row.get("assessment_id")
+            }
+            row = conn.execute(
+                """
+                SELECT count(*) AS n, avg(run_time_ms) AS avg_ms,
+                       percentile_cont(0.95) WITHIN GROUP (ORDER BY run_time_ms) AS p95_ms
+                FROM workflows.assessment_jobs
+                WHERE status = 'completed' AND kind = 'model' AND run_time_ms IS NOT NULL
+                  AND finished_at >= now() - make_interval(secs => %s)
+                """,
+                (window,),
+            ).fetchone()
+            if row and row.get("n"):
+                durations.append((int(row["n"]), float(row.get("avg_ms") or 0), float(row.get("p95_ms") or 0)))
+        except Exception:  # noqa: BLE001 - assessments tables may be missing on old databases
+            conn.rollback()
+            result["assessment_progress"] = {}
+        conn.commit()
+    count = sum(n for n, _avg, _p95 in durations)
+    result["job_durations"] = {
+        "window_minutes": round(window / 60.0, 1),
+        "completed": count,
+        "avg_seconds": round(sum(n * avg for n, avg, _p95 in durations) / count / 1000.0, 1) if count else None,
+        # With both scans and assessments the larger p95 is reported (an upper bound of the combined p95).
+        "p95_seconds": round(max(p95 for _n, _avg, p95 in durations) / 1000.0, 1) if count else None,
+    }
+    return result
+
+
 class EngineConcurrency:
     """Controllers, sampler and monitor thread for one engine worker."""
 
@@ -170,6 +326,8 @@ class EngineConcurrency:
         self._running_assessments: collections.Counter[int] = collections.Counter()
         self._monitor: threading.Thread | None = None
         self._monitor_stop = threading.Event()
+        self.scan_work: ScanWorkRegistry = SCAN_WORK
+        self.history = StatusHistory(initial=_saved_history(status_path(self.data_dir)))
 
     def _runner_maximum(self) -> int:
         capacity = getattr(self.worker, "runtime_memory_capacity", None)
@@ -233,6 +391,49 @@ class EngineConcurrency:
             allocations = dict(getattr(self.worker, "_scan_allocations", {}) or {})
         return {str(scan_id): int(count) for scan_id, count in sorted(allocations.items()) if count > 0}
 
+    def _limits(self) -> dict[str, Any]:
+        """Configured limits the bottleneck reason refers to (live settings, best effort)."""
+
+        worker = self.worker
+        limits: dict[str, Any] = {}
+
+        def read(name: str, reader: Callable[[], Any]) -> None:
+            try:
+                limits[name] = reader()
+            except Exception:  # noqa: BLE001 - a missing figure is left out
+                pass
+
+        for name, attribute in (
+            ("worker_count", "runtime_worker_count"),
+            ("max_concurrent_scans", "runtime_max_concurrent_scans"),
+            ("max_workers_per_scan", "runtime_max_workers_per_scan"),
+        ):
+            method = getattr(worker, attribute, None)
+            if callable(method):
+                read(name, lambda method=method: int(method()))
+        capacity = getattr(worker, "runtime_memory_capacity", None)
+        if callable(capacity):
+            read("memory_capacity_workers", lambda: int(capacity().effective_workers))
+        storage = getattr(worker, "runtime_min_free_storage_bytes", None)
+        if callable(storage):
+            read("min_free_storage_gb", lambda: round(int(storage()) / 1024**3, 1))
+        read("assessment_workers", lambda: int(self.assessment.maximum_provider()))
+        read("workers_per_account", lambda: _provider_account_stats(self.data_dir)["limit_per_account"])
+        settings = load_adaptive_settings(self.data_dir)
+        limits["adaptive"] = {
+            "minimum": settings.minimum,
+            "interval_seconds": settings.interval_seconds,
+            "cpu_high_percent": round(settings.cpu_high * 100, 1),
+            "cpu_low_percent": round(settings.cpu_low * 100, 1),
+            "memory_low_percent": round(settings.memory_low_fraction * 100, 1),
+            "pressure_high_percent": settings.pressure_high,
+            "throttle_cooldown_seconds": settings.throttle_cooldown_seconds,
+            "db_connections_high_percent": runtime_float(
+                DB_CONNECTIONS_HIGH_SETTING, 80.0, data_dir=self.data_dir, minimum=1.0, maximum=100.0
+            ),
+        }
+        return limits
+
     def collect(self, *, include_queue: bool = True) -> dict[str, Any]:
         self.runners.update()
         self.assessment.update()
@@ -241,26 +442,74 @@ class EngineConcurrency:
             assessments = {str(key): value for key, value in sorted(self._running_assessments.items()) if value > 0}
         payload: dict[str, Any] = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
+            "interval_seconds": metrics_interval_seconds(self.data_dir),
             "mode": concurrency_mode(self.data_dir),
             "host": metrics.as_dict(),
             "pools": {"runners": self.runners.snapshot(), "assessment": self.assessment.snapshot()},
             "database_connections": self.database_connections(),
             "engine_running_units": {"scans": self._scan_allocations(), "assessments": assessments},
         }
+        try:
+            payload["provider_accounts"] = _provider_account_stats(self.data_dir)
+        except Exception:  # noqa: BLE001 - metrics are best effort
+            payload["provider_accounts"] = None
+        try:
+            payload["limits"] = self._limits()
+        except Exception:  # noqa: BLE001
+            payload["limits"] = {}
         if include_queue:
             try:
                 payload["queue"] = queue_counts(getattr(self.worker, "db", None))
             except Exception as exc:  # noqa: BLE001 - metrics are best effort
                 payload["queue"] = {"error": type(exc).__name__}
+            try:
+                payload["progress"] = operations_counts(getattr(self.worker, "db", None))
+            except Exception as exc:  # noqa: BLE001 - metrics are best effort
+                payload["progress"] = {"error": type(exc).__name__}
+        self._add_operations(payload)
         return payload
+
+    def _add_operations(self, payload: dict[str, Any]) -> None:
+        """Bottleneck reason and completion estimates (never raises)."""
+
+        progress = payload.get("progress") or {}
+        active = progress.get("active_scans") if isinstance(progress.get("active_scans"), dict) else None
+        try:
+            payload["scan_work"] = self.scan_work.snapshot(
+                [int(scan_id) for scan_id in active] if active is not None else None
+            )
+        except Exception:  # noqa: BLE001
+            payload["scan_work"] = {}
+        try:
+            payload["bottleneck"] = bottleneck(payload)
+        except Exception:  # noqa: BLE001
+            LOGGER.debug("bottleneck failed", exc_info=True)
+            payload["bottleneck"] = None
+        try:
+            queue_assessments = (payload.get("queue") or {}).get("assessment_jobs") or {}
+            assessment_progress = progress.get("assessment_progress") or {}
+            assessment_jobs = {
+                key: {**value, **assessment_progress.get(key, {})} for key, value in queue_assessments.items()
+            }
+            payload["estimates"] = build_estimates(
+                scan_work=payload["scan_work"],
+                scan_jobs=progress.get("scan_jobs") or {},
+                assessment_jobs=assessment_jobs,
+                active_scans=active or {},
+            )
+        except Exception:  # noqa: BLE001
+            LOGGER.debug("estimates failed", exc_info=True)
+            payload["estimates"] = None
 
     def emit(self) -> dict[str, Any]:
         payload = self.collect()
         LOGGER.info("concurrency_metrics %s", json.dumps(payload, sort_keys=True, default=str))
+        self.history.append(history_sample(payload))
         path = status_path(self.data_dir)
         if path is not None:
             try:
-                write_status_file(path, payload)
+                # The history goes to the status file only, not to the log line.
+                write_status_file(path, {**payload, "history": self.history.points()})
             except OSError as exc:
                 LOGGER.warning("could not write %s: %s", path, exc)
         return payload
