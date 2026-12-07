@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .job_transcripts import redact_secrets
 
 LOGGER = logging.getLogger("open_kritt_engine")
 MODEL_ERROR_OUTPUT_DIR = "model-error-outputs"
@@ -21,7 +22,8 @@ def _safe_file_name(name: str) -> str:
 
 
 def _write_text(path: Path, text: str):
-    path.write_text(text, encoding="utf-8", errors="replace")
+    # Raw model output can quote secrets read from the repository: mask them before writing.
+    path.write_text(redact_secrets(text), encoding="utf-8", errors="replace")
 
 
 def _rotate_outputs(root: Path):
@@ -53,10 +55,7 @@ def record_model_error_output(
     created_at = datetime.now(timezone.utc)
     root = Path(data_dir) / MODEL_ERROR_OUTPUT_DIR
     timestamp = created_at.strftime("%Y%m%dT%H%M%S.%fZ")
-    dirname = (
-        f"{timestamp}-{time.time_ns()}-"
-        f"{kind}-scan-{scan_id}-metadata-{metadata_id}-attempt-{attempt}"
-    )
+    dirname = f"{timestamp}-{time.time_ns()}-{kind}-scan-{scan_id}-metadata-{metadata_id}-attempt-{attempt}"
     if step_id is not None:
         dirname += f"-step-{step_id}"
     final_path = root / dirname

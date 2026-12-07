@@ -124,3 +124,27 @@ test('post-script serialization exposes creation timestamps for frontend orderin
     }
   );
 });
+
+test('the neutral triage post-script is valid, guarded and free of bounty or web assumptions', () => {
+  const sql = fs.readFileSync(
+    new URL('../../database/init/041_seed_neutral_triage_post_script.sql', import.meta.url),
+    'utf8'
+  );
+  const scripts = parseSeedScripts(sql);
+  assert.equal(scripts.length, 1);
+  const [script] = scripts;
+  assert.equal(script.name, 'Triage note');
+  assert.doesNotThrow(() => validatePostScript(script));
+  assert.deepEqual(script.outputFormat, { _chip_needs_review: 'boolean', note: 'string' });
+
+  const allowed = new Set(RESERVED_POST_SCRIPT_KEYS);
+  const refs = [...new Set(parseRefs(script.content))];
+  assert.deepEqual(
+    refs.filter((key) => !allowed.has(key)),
+    []
+  );
+  assert.equal(refs.some(isExtraRef), false, 'needs no scan extras');
+  assert.equal(refs.includes('exploitable'), false, 'coverage findings do not produce exploitable');
+  assert.doesNotMatch(script.content, /bug bounty program|mainnet|reward range|git diff/i);
+  assert.match(sql, /WHERE NOT EXISTS \(SELECT 1 FROM public\.post_scripts WHERE name = 'Triage note'\);/);
+});

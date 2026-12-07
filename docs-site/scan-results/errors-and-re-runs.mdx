@@ -37,6 +37,77 @@ work. Repeated limits use delays of 1, 2, 4, 8, then 10 minutes, capped at 10 mi
 the scan keeps trying at least once every 10 minutes. Authentication, invalid-model, and
 other non-temporary errors still fail normally.
 
+## Incomplete analysis
+
+Most workflows fan out into **units**: one job per inventory unit, entrypoint or flow. When a
+unit job still fails after its retries for a reason that concerns that job alone - a timeout,
+output that never passes validation, a model process that exits without a result - or the
+provider refuses it under its safety policy, the engine records the unit and the scan carries
+on with the other units. A refusal is not retried beyond `ENGINE_CYBER_SAFETY_RETRY_COUNT`
+(default `0`), exactly as before.
+
+Failures that would hit every job still fail the scan, so you can fix the cause and resume:
+authentication, model access, quota, configuration, network or provider outages, workspace
+setup, and any failure of a whole-scan job such as an inventory or completeness step.
+
+When workflow analysis ends, the scan records the units it did not analyse in its
+`reasoning`, and the scan API returns them as two top-level fields:
+
+```json
+{
+  "incomplete_units": [
+    {
+      "unit_id": "orders-write-endpoints",
+      "scope": "Order write endpoints; locations: src/Orders/..., src/Shared/Data/...",
+      "workflow": "security-coverage-authn-authz",
+      "status": "failed",
+      "reason": "step failed after 3 attempts: attempt 1: ...",
+      "attempts": 3
+    }
+  ],
+  "analysis_complete": false
+}
+```
+
+- `status` is `failed` (gave up after its retries), `refused` (provider safety refusal) or
+  `not_started` (the job limit was reached first). For a `not_started` whole-scan step, the
+  units it would have produced are unknown, and the scope says so.
+- `attempts` counts the model attempts made for the unit.
+- `analysis_complete` is `true` only when the list is empty and every planned job finished.
+- If both fields are **absent**, completeness is unknown: the scan predates this record, or
+  its analysis has not finished yet (resuming a scan clears and recomputes them).
+
+Units listed this way are given up for the scan: resuming does not retry them. Start a new
+scan, or a scan restricted with `repo_scope`, to analyse them again. Units skipped with
+`configuration.skip_attempted_step_ids` are listed as `failed` with that reason.
+
+When the scan's `jobLimit` is used up while analysis jobs are still waiting, the waiting
+jobs are listed as `not_started`. By default the scan is then `stopped`, so you can raise the
+limit and resume it. Set `configuration.job_limit_action` to `"complete"` to continue to
+post-processing instead and finish `completed` with the list.
+
+## Job limit and post-processing
+
+A scan's `jobLimit` counts **workflow analysis jobs only**: one per logical workflow task
+(each inventory, completeness, unit or flow job, per repeat run). Internal retries of a job
+do not count. Post-processing jobs - deduplication batches, ranking batches and one job per
+canonical finding and selected post-script - are **not counted and never blocked** by the
+limit, so analysis can never use up the budget that ranking and enrichment need.
+
+Post-processing is bounded by what analysis produced: about `ceil(findings / 50)` dedupe
+batches, a similar number of ranking batches, and `canonical findings x post-scripts`
+post-script jobs. Budget for that on top of `jobLimit` when you estimate cost.
+
+Each deduplication batch compares up to 50 new findings with the canonical findings chosen so
+far. Once a scan has more than 100 canonical findings, a batch shows only the 100 most related
+to its targets (same file first, then same vulnerability type) with shortened explanations,
+and the prompt and engine log state how many were left out. A duplicate of a finding that was
+left out stays a separate finding rather than being merged.
+
+Before this rule, post-processing jobs shared the limit, so a scan could stop between
+analysis and ranking. Scans created earlier keep their `jobs_started` count; jobs counted
+toward it under the old rule are not refunded.
+
 ## Resuming a scan
 
 You can **pause** a running scan and **resume** it later. Failed, paused, and stopped scans

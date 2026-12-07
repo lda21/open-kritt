@@ -9,6 +9,7 @@ import {
   validateModelSelection,
   validateModelOverrides,
   ValidationError,
+  validateSourceRevision,
 } from '../src/lib/validation.js';
 
 const terminalOutput = {
@@ -661,4 +662,23 @@ test('validateScan enforces model provider and harness compatibility after norma
         )
     );
   }
+});
+
+test('configuration.source_revision must name a commit and carry no credentials', () => {
+  const check = (configuration) => {
+    const errors = [];
+    validateSourceRevision(configuration, (field, message) => errors.push({ field, message }));
+    return errors.map(({ field }) => field);
+  };
+  assert.deepEqual(check({}), []);
+  assert.deepEqual(
+    check({ source_revision: { commit: '3f2a9c1d0b7e', origin: 'https://git.example.invalid/o/r' } }),
+    []
+  );
+  assert.deepEqual(check({ source_revision: 'abc1234' }), ['configuration.source_revision']);
+  assert.deepEqual(check({ source_revision: { commit: 'main' } }), ['configuration.source_revision.commit']);
+  assert.deepEqual(
+    check({ source_revision: { commit: 'abc1234', origin: 'https://user:fake-value@git.example.invalid/o/r' } }),
+    ['configuration.source_revision.origin']
+  );
 });

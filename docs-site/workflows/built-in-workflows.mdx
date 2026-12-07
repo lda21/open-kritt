@@ -12,6 +12,17 @@ Built-in workflows are starting points, not black boxes. Read their prompts and 
 schemas, check that their assumptions fit the codebase and configuration you are
 scanning, and adapt the pattern when your target needs something more specific.
 
+## Rules the engine adds to every prompt
+
+Whatever a workflow or post-script says, the engine appends its output instructions to every
+step and post-script prompt, and to the deduplication and ranking prompts. Those
+instructions include a no-secrets rule: the agent must never copy a secret value (password,
+API key, token, private key, connection-string credential and similar) into any output
+field, and must cite the file, line and key or setting name instead. The rule applies to
+custom and built-in workflows alike, including `external-flow-analysis` and the seeded
+post-scripts, without changing their analysis instructions. Stored output is also
+[redacted](/scan-results/job-audit-logs#stored-results) as a second line of defence.
+
 ## External flow analysis
 
 The included `external-flow-analysis` workflow follows externally controlled input from

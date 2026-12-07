@@ -89,6 +89,22 @@ _ASSIGNED_SECRET_RE = re.compile(
     r"(?P<sep>[\"']?\s*[:=]\s*[\"']?)"
     r"(?P<value>[A-Za-z0-9._~+/=-]{16,})"
 )
+# Connection-string credentials (ADO.NET, ODBC, Azure Storage/Service Bus style):
+# ``Password=...;``, ``Pwd=...``, ``AccountKey=...``, ``SharedAccessKey=...``. The key
+# must not follow an identifier character or a dot, so assignments in source code
+# such as ``user.Password = hash;`` are left alone; placeholders (``{...}``,
+# ``${...}``, ``<...>``, ``%s``, ``***``) are kept because they carry no secret.
+_CONNECTION_STRING_SECRET_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_.$])(?P<key>password|pwd|accountkey|sharedaccesskey)(?P<sep>=)"
+    r"(?![\s;\"'$%{<*\[])(?P<value>[^;\"'\s]{1,512})"
+)
+# Quoted settings-file credentials: ``"Password": "..."``. Placeholders are kept.
+_QUOTED_PASSWORD_RE = re.compile(
+    r"(?i)(?P<key>[\"'](?:[A-Za-z0-9_.-]{0,40}?)(?:password|passwd|pwd)[\"']\s*:\s*[\"'])"
+    r"(?![$%{<*\[])(?P<value>[^\"'\s]{1,512})(?=[\"'])"
+)
+# Azure shared access signatures: the ``sig`` query parameter of a SAS URL or token.
+_SAS_SIGNATURE_RE = re.compile(r"(?i)(?P<key>(?:^|[?&;\s\"'])sig=)(?P<value>[A-Za-z0-9%/+=_-]{16,})")
 _TRANSCRIPT_LOCK = threading.Lock()
 
 
@@ -150,8 +166,9 @@ def redact_secrets(text: str, *, secret_values: Iterable[str] = ()) -> str:
     """Remove credentials from free text.
 
     Redacts literal values of known secrets, bearer/basic credentials, common
-    API-key formats, credentials embedded in URLs, private keys and long
-    high-entropy values assigned to key/token/secret-like names.
+    API-key formats, credentials embedded in URLs, private keys, connection-string
+    passwords and account keys, quoted settings-file passwords, Azure SAS
+    signatures and long high-entropy values assigned to key/token/secret-like names.
     """
 
     if not text:
@@ -162,7 +179,31 @@ def redact_secrets(text: str, *, secret_values: Iterable[str] = ()) -> str:
             redacted = redacted.replace(value, REDACTED)
     for pattern, replacement in _SECRET_PATTERNS:
         redacted = pattern.sub(replacement, redacted)
+    for pattern in (_CONNECTION_STRING_SECRET_RE, _QUOTED_PASSWORD_RE, _SAS_SIGNATURE_RE):
+        redacted = pattern.sub(_redact_keyed_value, redacted)
     return _ASSIGNED_SECRET_RE.sub(_redact_assigned, redacted)
+
+
+def _redact_keyed_value(match: re.Match[str]) -> str:
+    prefix = match.group(0)[: match.start("value") - match.start(0)]
+    return f"{prefix}{REDACTED}"
+
+
+def redact_json_secrets(value: Any, *, secret_values: Iterable[str] = ()) -> Any:
+    """Return a copy of a JSON-like value with :func:`redact_secrets` applied to every string.
+
+    Object keys, numbers and booleans are kept, so a stored finding keeps its file,
+    line and field names; only secret values inside string fields are masked.
+    """
+
+    values = tuple(secret_values)
+    if isinstance(value, str):
+        return redact_secrets(value, secret_values=values)
+    if isinstance(value, Mapping):
+        return {key: redact_json_secrets(item, secret_values=values) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [redact_json_secrets(item, secret_values=values) for item in value]
+    return value
 
 
 def transcripts_enabled(data_dir: str | None = None) -> bool:

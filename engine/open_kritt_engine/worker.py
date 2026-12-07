@@ -37,7 +37,14 @@ from .harnesses import (
     validate_scan_runner_configuration,
 )
 from .job_audit import JOB_KIND_STEP, JobAuditTrail
-from .job_transcripts import JOB_TRANSCRIPT_DIR, cleanup_job_transcripts, transcript_retention_seconds
+from .job_transcripts import (
+    JOB_TRANSCRIPT_DIR,
+    cleanup_job_transcripts,
+    redact_json_secrets,
+    redact_secrets,
+    secret_values_from_env,
+    transcript_retention_seconds,
+)
 from .memory_budget import (
     GIB,
     MIB,
@@ -56,6 +63,12 @@ from .queue import build_pending_jobs, configured_step_ids
 from .runtime_config import runtime_bool, runtime_config_path, runtime_float, runtime_int, runtime_value
 from .schema import OutputValidationError, output_schema, validate_payload
 from .storage_cleanup import prune_docker_build_cache, prune_stopped_scan_containers, prune_unused_docker_images
+from .unit_outcomes import (
+    abandoned_unit_phase,
+    analysis_record,
+    failed_unit_entry,
+    not_started_entry,
+)
 from .workspace import (
     cleanup_job_workspace,
     cleanup_workspace,
@@ -1211,6 +1224,7 @@ class Worker:
             workflow = self.db.load_workflow(conn, int(scan["workflow_id"]))
 
         while True:
+            skipped: set = set()
             with self.db.connect() as conn:
                 current = self.db.load_scan(conn, scan_id)
                 if not current or current["status"] in NON_RUNNABLE_SCAN_STATUSES:
@@ -1228,10 +1242,17 @@ class Worker:
                 else:
                     completed = self.db.load_completed_metadata(conn, scan_id)
                     claimed = self.db.load_claimed_metadata(conn, scan_id)
+                    # Units given up after their retries count as finished (with no output) so
+                    # the scan moves on; they are listed in reasoning.incomplete_units.
+                    abandoned = self._abandoned_unit_keys(conn, scan_id)
+                    completed |= abandoned
+                    claimed |= abandoned
                     skip_attempted_step_ids = configured_step_ids(current, "skip_attempted_step_ids")
                     if skip_attempted_step_ids:
                         attempted = self.db.load_attempted_metadata(conn, scan_id)
-                        claimed |= {key for key in attempted if key[0] in skip_attempted_step_ids}
+                        skipped = {key for key in attempted if key[0] in skip_attempted_step_ids and key not in claimed}
+                        claimed |= skipped
+                        completed |= skipped
                     step_results = self.db.load_step_results(conn, scan_id)
                     jobs = build_pending_jobs(
                         scan=current,
@@ -1273,6 +1294,8 @@ class Worker:
                     return did_work
                 with self.db.connect() as conn:
                     transitioned = self.db.set_scan_status_if_current(conn, scan_id, "running", "post_processing")
+                    if transitioned:
+                        self._record_analysis_outcome(conn, current, workflow, skipped=skipped)
                     conn.commit()
                 if not transitioned:
                     return did_work
@@ -1295,7 +1318,66 @@ class Worker:
                 if did_claim:
                     return True
             if not did_claim:
+                if self._finish_at_job_limit(current, workflow, jobs, skipped=skipped):
+                    did_work = True
+                    continue
                 return did_work
+
+    def _abandoned_unit_keys(self, conn, scan_id: int) -> set:
+        loader = getattr(self.db, "load_abandoned_unit_keys", None)
+        return set(loader(conn, scan_id)) if callable(loader) else set()
+
+    def _incomplete_unit_entries(self, conn, scan: dict[str, Any], workflow, *, skipped=frozenset()) -> list:
+        loader = getattr(self.db, "load_failed_unit_rows", None)
+        if not callable(loader):
+            return []
+        workflow_name = getattr(workflow, "name", None)
+        entries = []
+        for row in loader(conn, int(scan["id"])):
+            key = (int(row["step_id"]), int(row.get("prev_id") or 0), row.get("prev_table"), int(row["repeat_run"]))
+            if row.get("abandoned") or key in skipped:
+                entries.append(failed_unit_entry(row, workflow_name=workflow_name, skipped=not row.get("abandoned")))
+        return entries
+
+    def _record_analysis_outcome(self, conn, scan: dict[str, Any], workflow, *, skipped=frozenset()) -> None:
+        recorder = getattr(self.db, "record_scan_analysis_outcome", None)
+        if not callable(recorder):
+            return
+        entries = self._incomplete_unit_entries(conn, scan, workflow, skipped=skipped)
+        recorder(conn, int(scan["id"]), analysis_record(entries))
+        if entries:
+            LOGGER.warning("scan %s finished analysis with %s incomplete unit(s)", scan["id"], len(entries))
+
+    def _finish_at_job_limit(self, scan: dict[str, Any], workflow, jobs, *, skipped=frozenset()) -> bool:
+        """List the jobs the job limit left unstarted and stop the scan or move it on."""
+
+        limit = scan.get("job_limit")
+        finisher = getattr(self.db, "finish_scan_at_job_limit", None)
+        if limit is None or not callable(finisher) or int(scan.get("jobs_started") or 0) < int(limit):
+            return False
+        configuration = scan.get("configuration") if isinstance(scan.get("configuration"), dict) else {}
+        continue_to_post_processing = configuration.get("job_limit_action") == "complete"
+        reason = f"Not started: the scan's job limit of {int(limit)} analysis jobs was reached."
+        with self.db.connect() as conn:
+            entries = self._incomplete_unit_entries(conn, scan, workflow, skipped=skipped)
+            entries.extend(
+                not_started_entry(job, workflow_name=getattr(workflow, "name", None), reason=reason) for job in jobs
+            )
+            finished = finisher(
+                conn,
+                int(scan["id"]),
+                continue_to_post_processing=continue_to_post_processing,
+                record=analysis_record(entries),
+            )
+            conn.commit()
+        if finished:
+            LOGGER.warning(
+                "scan %s reached its job limit with %s unit(s) not analysed; %s",
+                scan["id"],
+                len(entries),
+                "continuing to post-processing" if continue_to_post_processing else "stopped",
+            )
+        return finished
 
     def execute_job(self, *, scan, workflow_id, job, harness, model_selection: ModelSelection | None = None):
         step = job.step
@@ -1528,8 +1610,18 @@ class Worker:
                     usage = result.usage
                     codex_session_id = result.codex_session_id
                     payload_stub = bool(result.payload.get("stub"))
-                    stub_explanation = (result.payload.get("stub_explanation") or "").strip() or None
                     rows = validate_payload(result.payload, schema, step.multi_output)
+                    # Model output is stored and shown to users: mask secret values the agent
+                    # copied from the repository or its environment before anything is written.
+                    output_secret_values = secret_values_from_env(getattr(prepared.workspace, "env", None))
+                    rows = redact_json_secrets(rows, secret_values=output_secret_values)
+                    stub_explanation = (
+                        redact_secrets(
+                            (result.payload.get("stub_explanation") or "").strip(),
+                            secret_values=output_secret_values,
+                        )
+                        or None
+                    )
                     audit.attempt_succeeded(attempt, result=result)
                     run_time_ms = int((now_utc() - started).total_seconds() * 1000)
                     with self.db.connect() as conn:
@@ -1597,7 +1689,7 @@ class Worker:
                         last_error = f"{exc.public_message} Diagnostic: {exc.code}."
                     else:
                         last_error = str(exc)
-                    attempt_error = f"attempt {attempt}: {last_error}"
+                    attempt_error = redact_secrets(f"attempt {attempt}: {last_error}")
                     attempt_errors.append(attempt_error)
                     attempt_run_time_ms = int((now_utc() - started).total_seconds() * 1000)
                     with self.db.connect() as conn:
@@ -1693,6 +1785,9 @@ class Worker:
                 f"failed after {len(attempt_errors)} attempt{'s' if len(attempt_errors) != 1 else ''}: "
                 + " | ".join(attempt_errors)
             )
+            # A unit job (bound to one upstream row) that fails for a reason local to its own
+            # prompt or output is recorded and given up so the rest of the scan continues.
+            unit_phase = None if exhausted_rate_limit else abandoned_unit_phase(state.prev_id, last_exception)
             with self.db.connect() as conn:
                 self.db.update_metadata(
                     conn,
@@ -1701,9 +1796,18 @@ class Worker:
                     error=f"step {failure_summary}",
                     run_time_ms=run_time_ms,
                     raw_token_usage=None,
-                    phase="interrupted" if exhausted_rate_limit else "failed",
+                    phase="interrupted" if exhausted_rate_limit else unit_phase or "failed",
                 )
                 conn.commit()
+            if unit_phase:
+                LOGGER.warning(
+                    "scan %s step %s unit %s given up (%s); the scan continues and lists it as incomplete",
+                    scan["id"],
+                    step.id,
+                    state.prev_id,
+                    unit_phase,
+                )
+                return True
             if exhausted_rate_limit:
                 raise RateLimitExhausted(
                     f"step {step.id} was rate limited: {' | '.join(attempt_errors)}",

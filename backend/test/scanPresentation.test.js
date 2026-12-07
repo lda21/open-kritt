@@ -451,3 +451,83 @@ test('terminal scan cause outranks later cleanup interruptions', () => {
   assert.equal(isDerivativeScanStatusError(cleanup.message), true);
   assert.equal(orderScanErrorsForDisplay([cleanup, terminal])[0], terminal);
 });
+
+test('scan serialization exposes the incomplete-unit list only when the engine recorded it', () => {
+  const base = {
+    id: 59n,
+    workflowId: 2n,
+    postScriptId: 4n,
+    repoFull: 'owner/repo',
+    commitSha: 'HEAD',
+    repoScope: 'full',
+    dependencies: [],
+    configuration: {},
+    model: 'm',
+    harness: 'codex',
+    status: 'completed',
+    agentSkillIds: [],
+    insertedAt: new Date(),
+    updatedAt: new Date(),
+  };
+  const unknown = serializeScan({ ...base, reasoning: null });
+  assert.equal('incomplete_units' in unknown, false);
+  assert.equal('analysis_complete' in unknown, false);
+
+  const complete = serializeScan({ ...base, reasoning: { incomplete_units: [], analysis_complete: true } });
+  assert.deepEqual(complete.incomplete_units, []);
+  assert.equal(complete.analysis_complete, true);
+
+  const unit = {
+    unit_id: 'u-1',
+    scope: 'module A',
+    workflow: 'wf',
+    status: 'refused',
+    reason: 'blocked',
+    attempts: 1,
+  };
+  const incomplete = serializeScan({
+    ...base,
+    reasoning: {
+      code: 'job_limit_reached',
+      incomplete_units: [unit, { unit_id: 'u-2', status: 'weird', attempts: -1 }],
+      analysis_complete: true,
+    },
+  });
+  assert.deepEqual(incomplete.incomplete_units, [
+    unit,
+    { unit_id: 'u-2', scope: '', workflow: null, status: 'failed', reason: '', attempts: 0 },
+  ]);
+  assert.equal(incomplete.analysis_complete, false);
+});
+
+test('scan serialization exposes a declared local source revision', () => {
+  const base = {
+    id: 60n,
+    workflowId: 2n,
+    postScriptId: 4n,
+    repoFull: 'orders@3f2a9c1d0b7e',
+    repoKind: 'local',
+    commitSha: 'LOCAL_SNAPSHOT',
+    repoScope: 'full',
+    dependencies: [],
+    model: 'm',
+    harness: 'codex',
+    status: 'completed',
+    agentSkillIds: [],
+    insertedAt: new Date(),
+    updatedAt: new Date(),
+  };
+  const sha = '3F2A9C1D0B7E5A4C2D1E0F9A8B7C6D5E4F3A2B1C';
+  const serialized = serializeScan({
+    ...base,
+    configuration: { source_revision: { commit: sha, origin: 'https://git.example.invalid/o/r' } },
+  });
+  assert.deepEqual(serialized.sourceRevision, {
+    commit: sha.toLowerCase(),
+    commitShort: '3f2a9c1d0b7e',
+    tree: null,
+    origin: 'https://git.example.invalid/o/r',
+  });
+  assert.equal(serializeScan({ ...base, configuration: {} }).sourceRevision, null);
+  assert.equal(serializeScan({ ...base, configuration: { source_revision: { commit: 'x' } } }).sourceRevision, null);
+});

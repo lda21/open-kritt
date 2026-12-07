@@ -1,4 +1,5 @@
 import json
+import logging
 from datetime import datetime, timezone
 from typing import Any
 
@@ -14,10 +15,12 @@ from .harnesses import (
     normalize_harness_name,
 )
 from .job_audit import JobAuditTrail, post_process_job_kind
+from .job_transcripts import redact_json_secrets, redact_secrets
 from .model_output_artifacts import record_model_error_output
 from .models import post_processing_model_selection
 from .neutral_ranker import neutral_ranker_batch_for_scan, ranker_batch_size_for_scan
 from .prompting import (
+    NO_SECRETS_RULE,
     append_schema_prompt,
     harness_prompt,
     native_agent_skills_prompt,
@@ -41,7 +44,13 @@ from .workspace import (
     workspace_prompt_context,
 )
 
+LOGGER = logging.getLogger("open_kritt_engine")
 BATCH_SIZE = 50
+# Above this many canonical anchors, a dedupe batch shows only the anchors most likely to be
+# duplicated by its targets (same file, then same vulnerability type), with shorter
+# explanations, so the prompt no longer grows with every finding of the scan.
+DEDUPE_MAX_ANCHORS = 100
+DEDUPE_CAPPED_ANCHOR_EXPLANATION_CHARS = 800
 POST_WORKSPACE_ID_OFFSET = 1_000_000_000
 IMPACT_LEVELS = {"critical", "high", "medium", "low", "informational"}
 
@@ -144,7 +153,7 @@ def _json_text(value: Any, max_chars: int = 4000) -> str:
     return text[: max_chars - 3] + "..."
 
 
-def _vuln_item(row: dict[str, Any], *, include_rank: bool = False) -> dict[str, Any]:
+def _vuln_item(row: dict[str, Any], *, include_rank: bool = False, explanation_chars: int = 4000) -> dict[str, Any]:
     answer = row.get("json_answer") if isinstance(row.get("json_answer"), dict) else {}
     item: dict[str, Any] = {
         "id": _int(row["id"]),
@@ -155,7 +164,7 @@ def _vuln_item(row: dict[str, Any], *, include_rank: bool = False) -> dict[str, 
         "exploitable": answer.get("exploitable"),
         "malicious_actor": answer.get("malicious_actor"),
         "trigger_flow": answer.get("trigger_flow"),
-        "explanation": _json_text(answer.get("explanation")),
+        "explanation": _json_text(answer.get("explanation"), explanation_chars),
         "dedupe_is_canonical": row.get("dedupe_is_canonical"),
         "dedupe_canonical_id": _int(row["dedupe_canonical_id"]) if row.get("dedupe_canonical_id") is not None else None,
         "dedupe_cluster_id": row.get("dedupe_cluster_id"),
@@ -182,8 +191,39 @@ def dedupe_batch(
     vulnerabilities: list[dict[str, Any]], batch_size: int = BATCH_SIZE
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     anchors = [row for row in vulnerabilities if row.get("dedupe_is_canonical") is True]
-    targets = [row for row in vulnerabilities if row.get("dedupe_is_canonical") is None]
-    return anchors, targets[:batch_size]
+    targets = [row for row in vulnerabilities if row.get("dedupe_is_canonical") is None][:batch_size]
+    return select_dedupe_anchors(anchors, targets), targets
+
+
+def _answer_key(row: dict[str, Any], key: str) -> str:
+    answer = row.get("json_answer") if isinstance(row.get("json_answer"), dict) else {}
+    value = answer.get(key)
+    return str(value).strip().casefold() if value not in (None, "") else ""
+
+
+def select_dedupe_anchors(
+    anchors: list[dict[str, Any]], targets: list[dict[str, Any]], max_anchors: int = DEDUPE_MAX_ANCHORS
+) -> list[dict[str, Any]]:
+    """Keep every anchor up to ``max_anchors``; above it, keep the most relevant ones.
+
+    Relevance: anchors in a file a target names come first, then anchors of a vulnerability
+    type a target names, then the rest, oldest first. The caller reports how many were left out.
+    """
+
+    if len(anchors) <= max_anchors:
+        return anchors
+    target_files = {_answer_key(row, "file_path") for row in targets} - {""}
+    target_types = {_answer_key(row, "vulnerability_type") for row in targets} - {""}
+
+    def relevance(row: dict[str, Any]) -> tuple[int, int]:
+        if _answer_key(row, "file_path") in target_files:
+            return (0, _int(row["id"]))
+        if _answer_key(row, "vulnerability_type") in target_types:
+            return (1, _int(row["id"]))
+        return (2, _int(row["id"]))
+
+    selected = sorted(anchors, key=relevance)[:max_anchors]
+    return sorted(selected, key=lambda row: _int(row["id"]))
 
 
 def ranker_batch(
@@ -197,9 +237,22 @@ def ranker_batch(
     return anchors, targets[:batch_size]
 
 
-def build_dedupe_prompt(scan: dict[str, Any], anchors: list[dict[str, Any]], targets: list[dict[str, Any]]) -> str:
-    anchor_items = [_vuln_item(row) for row in anchors]
+def build_dedupe_prompt(
+    scan: dict[str, Any],
+    anchors: list[dict[str, Any]],
+    targets: list[dict[str, Any]],
+    omitted_anchors: int = 0,
+) -> str:
+    anchor_chars = DEDUPE_CAPPED_ANCHOR_EXPLANATION_CHARS if omitted_anchors else 4000
+    anchor_items = [_vuln_item(row, explanation_chars=anchor_chars) for row in anchors]
     target_items = [_vuln_item(row) for row in targets]
+    omitted_note = (
+        f"- {omitted_anchors} further canonical findings of this scan are not shown because they share neither a "
+        "file nor a vulnerability type with these targets. Treat a target as new unless it duplicates a shown "
+        "anchor or another target.\n"
+        if omitted_anchors
+        else ""
+    )
     return (
         "You are a senior security engineer doing semantic deduplication for one scan.\n"
         f"Repository: {scan['repo_full']}\n"
@@ -211,7 +264,8 @@ def build_dedupe_prompt(scan: dict[str, Any], anchors: list[dict[str, Any]], tar
         "- Every target id must appear exactly once in the output clusters, including singleton targets.\n"
         "- Include an anchor id in a cluster only when one or more target findings duplicate that anchor.\n"
         "- Do not cluster findings only because they share a vulnerability class.\n"
-        "- Prefer clustering only when one fix would address the same root cause and location/entrypoint.\n\n"
+        "- Prefer clustering only when one fix would address the same root cause and location/entrypoint.\n"
+        f"{omitted_note}\n"
         "Return only minified JSON matching the provided schema.\n\n"
         f"Canonical anchors JSON:\n{json.dumps(anchor_items, ensure_ascii=False, separators=(',', ':'))}\n\n"
         f"Target findings JSON:\n{json.dumps(target_items, ensure_ascii=False, separators=(',', ':'))}"
@@ -574,7 +628,7 @@ class PostProcessor:
                 rendered = render_prompt(prompt_template, context)
                 prompt_body = harness_prompt(rendered, multi_output=multi_output, schema=schema)
             else:
-                prompt_body = append_schema_prompt(prompt, schema)
+                prompt_body = append_schema_prompt(f"{prompt.rstrip()}\n\n{NO_SECRETS_RULE}", schema)
             prompt_parts = [
                 native_agent_skills_prompt(agent_skills, normalize_harness_name(selection.harness)),
                 workspace_prompt_context(prepared.layout, prepared.manifest_json),
@@ -664,7 +718,7 @@ class PostProcessor:
                     detail = (
                         f"{exc.public_message} Diagnostic: {exc.code}." if isinstance(exc, HarnessError) else str(exc)
                     )
-                    attempt_error = f"attempt {attempt}: {detail}"
+                    attempt_error = redact_secrets(f"attempt {attempt}: {detail}")
                     output = getattr(exc, "output", None) or getattr(result, "output", None)
                     if output is not None:
                         artifact_dir = record_model_error_output(
@@ -770,7 +824,17 @@ class PostProcessor:
             anchors, targets = dedupe_batch(vulnerabilities)
             if not targets:
                 return False
-            prompt = build_dedupe_prompt(current, anchors, targets)
+            canonical_count = sum(1 for row in vulnerabilities if row.get("dedupe_is_canonical") is True)
+            omitted_anchors = max(0, canonical_count - len(anchors))
+            if omitted_anchors:
+                LOGGER.info(
+                    "scan %s dedupe batch shows %s of %s canonical anchors (%s omitted as unrelated to its targets)",
+                    scan_id,
+                    len(anchors),
+                    canonical_count,
+                    omitted_anchors,
+                )
+            prompt = build_dedupe_prompt(current, anchors, targets, omitted_anchors)
             batch_index = self.db.next_post_process_batch_index(conn, scan_id, "dedupe")
             started = now_utc()
             selection = post_processing_model_selection(current)
@@ -901,6 +965,8 @@ class PostProcessor:
                 validator=validator,
                 kind="ranker",
             )
+            # Ranking reasoning is stored and shown to users: mask secret values first.
+            payload = redact_json_secrets(payload)
             if neutral:
                 updates = neutral.updates(payload, rank_run_id=metadata_id, model=selection.model)
             else:
@@ -1062,7 +1128,9 @@ class PostProcessor:
                 kind="post_script",
             )
             rows = validate_payload(payload, schema, multi_output=False)
-            result = rows[0] if rows else {}
+            # Post-script output is stored and shown to users: mask secret values first.
+            payload = redact_json_secrets(payload)
+            result = redact_json_secrets(rows[0]) if rows else {}
             run_time_ms = int((now_utc() - started).total_seconds() * 1000)
             with self.db.connect() as conn:
                 self.db.upsert_vulnerability_enrichment(

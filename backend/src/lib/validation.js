@@ -835,6 +835,31 @@ export function validateSeverityRanker(body) {
 // ----------------------------------------------------------------------------
 // Scan validation
 // ----------------------------------------------------------------------------
+const SOURCE_COMMIT_RE = /^[0-9a-f]{7,64}$/i;
+
+// configuration.source_revision records which commit a local snapshot was exported from
+// (see scripts/snapshot-local-repo.mjs). It is optional and informational, but when present
+// it must name a commit, and its origin must not carry credentials.
+export function validateSourceRevision(configuration, push) {
+  if (!configuration || typeof configuration !== 'object' || Array.isArray(configuration)) return;
+  if (!Object.prototype.hasOwnProperty.call(configuration, 'source_revision')) return;
+  const source = configuration.source_revision;
+  if (!source || typeof source !== 'object' || Array.isArray(source)) {
+    push('configuration.source_revision', 'source_revision must be an object with a commit SHA.');
+    return;
+  }
+  if (typeof source.commit !== 'string' || !SOURCE_COMMIT_RE.test(source.commit.trim())) {
+    push('configuration.source_revision.commit', 'Use a hexadecimal commit SHA (7 to 64 characters).');
+  }
+  if (source.origin != null) {
+    if (typeof source.origin !== 'string') {
+      push('configuration.source_revision.origin', 'origin must be a string.');
+    } else if (/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i.test(source.origin.trim())) {
+      push('configuration.source_revision.origin', 'Remove credentials from the origin URL.');
+    }
+  }
+}
+
 export function validateScanJobLimit(value, field = 'jobLimit') {
   if (value === undefined || value === null || `${value}`.trim() === '') return null;
   const text = typeof value === 'number' || typeof value === 'string' ? `${value}`.trim() : '';
@@ -941,6 +966,7 @@ export function validateScan(body, { localNames = null } = {}) {
       push('configuration', 'Configuration is not valid JSON.');
     }
   }
+  validateSourceRevision(configuration, push);
   const postProcessingInput = postProcessingRuntimeInput(body, configuration);
   const postProcessingModelOverride = hasPostProcessingModelOverride(postProcessingInput);
   let postProcessingSelection = {

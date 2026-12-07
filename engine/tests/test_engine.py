@@ -3383,3 +3383,31 @@ def test_post_processing_marks_rate_limited_batch_interrupted(monkeypatch):
 
     assert fake_db.updates[-1]["status"] == "interrupted"
     assert fake_db.updates[-1]["phase"] == "interrupted"
+
+
+def test_dedupe_anchor_cap_keeps_small_scans_unchanged_and_prefers_related_anchors():
+    from open_kritt_engine.post_processing import DEDUPE_MAX_ANCHORS, select_dedupe_anchors
+
+    def located(row, file_path, vulnerability_type):
+        row["json_answer"] = {**row["json_answer"], "file_path": file_path, "vulnerability_type": vulnerability_type}
+        return row
+
+    few = [vuln(i, canonical=True, canonical_id=i) for i in range(1, 11)]
+    assert select_dedupe_anchors(few, [vuln(99)]) == few
+
+    total = DEDUPE_MAX_ANCHORS + 50
+    anchors = [located(vuln(i, canonical=True, canonical_id=i), f"src/f{i}.cs", "other") for i in range(1, total + 1)]
+    located(anchors[-1], "src/Target.cs", "other")
+    located(anchors[-2], "src/elsewhere.cs", "sql_injection")
+    targets = [located(vuln(1000), "src/Target.cs", "sql_injection")]
+
+    selected = select_dedupe_anchors(anchors, targets)
+
+    assert len(selected) == DEDUPE_MAX_ANCHORS
+    ids = [row["id"] for row in selected]
+    assert ids == sorted(ids)
+    assert {total, total - 1} <= set(ids), "same-file and same-type anchors are always kept"
+
+    prompt = build_dedupe_prompt(scan(), selected, targets, total - len(selected))
+    assert "50 further canonical findings of this scan are not shown" in prompt
+    assert "further canonical findings" not in build_dedupe_prompt(scan(), few, targets)
