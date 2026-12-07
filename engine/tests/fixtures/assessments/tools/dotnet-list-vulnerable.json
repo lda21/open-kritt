@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "parameters": "--vulnerable --include-transitive",
+  "sources": ["https://api.nuget.org/v3/index.json"],
+  "projects": [
+    {
+      "path": "/work/monorepo/src/Api/Api.csproj",
+      "frameworks": [
+        {
+          "framework": "net8.0",
+          "topLevelPackages": [
+            {
+              "id": "Newtonsoft.Json",
+              "requestedVersion": "12.0.1",
+              "resolvedVersion": "12.0.1",
+              "vulnerabilities": [
+                {"severity": "High", "advisoryurl": "https://github.com/advisories/GHSA-5crp-9r3c-p9vr"}
+              ]
+            }
+          ],
+          "transitivePackages": [
+            {
+              "id": "System.Text.RegularExpressions",
+              "resolvedVersion": "4.3.0",
+              "vulnerabilities": [
+                {"severity": "Moderate", "advisoryurl": "https://github.com/advisories/GHSA-cmhx-cq75-c4mj"}
+              ]
+            }
+          ]
+        },
+        {
+          "framework": "net6.0",
+          "transitivePackages": [
+            {
+              "id": "System.Text.RegularExpressions",
+              "resolvedVersion": "4.3.0",
+              "vulnerabilities": [
+                {"severity": "Moderate", "advisoryurl": "https://github.com/advisories/GHSA-cmhx-cq75-c4mj"}
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "/work/monorepo/src/Worker/Worker.csproj",
+      "frameworks": [
+        {
+          "framework": "net8.0",
+          "topLevelPackages": [
+            {
+              "id": "Newtonsoft.Json",
+              "requestedVersion": "12.0.1",
+              "resolvedVersion": "12.0.1",
+              "vulnerabilities": [
+                {"severity": "High", "advisoryurl": "https://github.com/advisories/GHSA-5crp-9r3c-p9vr"}
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {"path": "/work/monorepo/src/Shared/Shared.csproj"}
+  ]
+}

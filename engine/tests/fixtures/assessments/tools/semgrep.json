@@ -1,0 +1,88 @@
+{
+  "version": "1.188.0",
+  "results": [
+    {
+      "check_id": "csharp.lang.security.sqli.csharp-sqli.csharp-sqli",
+      "path": "/work/monorepo/src/Api/Controllers/UsersController.cs",
+      "start": {"line": 42, "col": 13, "offset": 1210},
+      "end": {"line": 44, "col": 78, "offset": 1275},
+      "extra": {
+        "message": "Detected a formatted string in a SQL statement. Use parameterized queries.",
+        "metadata": {
+          "cwe": ["CWE-89: Improper Neutralization of Special Elements used in an SQL Command ('SQL Injection')"],
+          "owasp": ["A03:2021 - Injection"],
+          "category": "security",
+          "confidence": "HIGH",
+          "likelihood": "MEDIUM",
+          "impact": "HIGH",
+          "vulnerability_class": ["SQL Injection"],
+          "references": ["https://owasp.org/Top10/A03_2021-Injection"],
+          "source": "https://semgrep.dev/r/csharp.lang.security.sqli.csharp-sqli.csharp-sqli"
+        },
+        "severity": "ERROR",
+        "fingerprint": "requires login",
+        "lines": "var q = $\"SELECT * FROM Users WHERE Name = '{name}'\";",
+        "metavars": {"$X": {"abstract_content": "placeholder-metavar-value", "start": {"line": 42, "col": 20, "offset": 1217}, "end": {"line": 42, "col": 26, "offset": 1223}}},
+        "validation_state": "NO_VALIDATOR",
+        "engine_kind": "OSS"
+      }
+    },
+    {
+      "check_id": "typescript.react.security.audit.react-dangerouslysetinnerhtml.react-dangerouslysetinnerhtml",
+      "path": "/work/monorepo/web/src/components/Comment.tsx",
+      "start": {"line": 18, "col": 9, "offset": 402},
+      "end": {"line": 18, "col": 60, "offset": 453},
+      "extra": {
+        "message": "Setting dangerouslySetInnerHTML can lead to XSS.",
+        "metadata": {
+          "cwe": ["CWE-79: Improper Neutralization of Input During Web Page Generation ('Cross-site Scripting')"],
+          "confidence": "MEDIUM",
+          "vulnerability_class": ["Cross-Site-Scripting (XSS)"]
+        },
+        "severity": "WARNING",
+        "fingerprint": "requires login",
+        "lines": "requires login"
+      }
+    },
+    {
+      "check_id": "generic.secrets.security.detected-generic-secret.detected-generic-secret",
+      "path": "/work/monorepo/src/Api/appsettings.Development.json",
+      "start": {"line": 7, "col": 9, "offset": 180},
+      "end": {"line": 7, "col": 60, "offset": 231},
+      "extra": {
+        "message": "Generic Secret detected: placeholder-credential-value-0000",
+        "metadata": {"category": "security", "subcategory": ["vuln"], "cwe": ["CWE-798: Use of Hard-coded Credentials"], "confidence": "LOW"},
+        "severity": "ERROR",
+        "fingerprint": "requires login",
+        "lines": "  \"ApiKey\": \"placeholder-credential-value-0000\",",
+        "secret_hash": "v1:placeholdersecrethash0000",
+        "validation_state": "NO_VALIDATOR"
+      }
+    },
+    {
+      "check_id": "javascript.lang.security.audit.detect-eval-with-expression.detect-eval-with-expression",
+      "path": "/work/monorepo/web/src/legacy.js",
+      "start": {"line": 3, "col": 1, "offset": 40},
+      "end": {"line": 3, "col": 20, "offset": 59},
+      "extra": {
+        "message": "eval with an expression",
+        "metadata": {"cwe": ["CWE-95: Eval Injection"]},
+        "severity": "INFO",
+        "fingerprint": "requires login",
+        "lines": "requires login",
+        "is_ignored": true
+      }
+    }
+  ],
+  "errors": [
+    {
+      "code": 3,
+      "level": "warn",
+      "type": ["PartialParsing", [{"path": "/work/monorepo/src/Api/Broken.cs", "start": {"line": 1, "col": 1, "offset": 0}, "end": {"line": 1, "col": 2, "offset": 1}}]],
+      "message": "Syntax error at line src/Api/Broken.cs:1: `placeholder-credential-value-0000` was unexpected",
+      "path": "/work/monorepo/src/Api/Broken.cs",
+      "spans": [{"file": "/work/monorepo/src/Api/Broken.cs", "start": {"line": 1, "col": 1}, "end": {"line": 1, "col": 2}}]
+    }
+  ],
+  "paths": {"scanned": ["/work/monorepo/src/Api/Controllers/UsersController.cs", "/work/monorepo/web/src/components/Comment.tsx", "/work/monorepo/src/Api/appsettings.Development.json", "/work/monorepo/web/src/legacy.js"]}
+}

@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "results": [
+        {
+          "ruleId": "SCS0002",
+          "level": "warning",
+          "message": {"text": "SQL injection possible in method 'GetUser'. Use parameterized queries."},
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {"uri": "file:///work/monorepo/src/Api/Data/UserRepository.cs"},
+                "region": {"startLine": 31, "startColumn": 20, "endLine": 31, "endColumn": 80}
+              }
+            }
+          ],
+          "properties": {"warningLevel": 1}
+        },
+        {
+          "ruleId": "CA3075",
+          "level": "warning",
+          "message": {"text": "Insecure DTD processing in XML"},
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {"uri": "file:///work/monorepo/src/Api/My%20Reports/Import.cs"},
+                "region": {"startLine": 12, "startColumn": 9, "endLine": 12, "endColumn": 40}
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "SCS0005",
+          "level": "warning",
+          "suppressions": [{"kind": "inSource"}],
+          "message": {"text": "Weak random number generator."},
+          "locations": [
+            {"physicalLocation": {"artifactLocation": {"uri": "file:///work/monorepo/src/Api/Util.cs"}, "region": {"startLine": 5}}}
+          ]
+        }
+      ],
+      "tool": {
+        "driver": {
+          "name": "Microsoft (R) Visual C# Compiler",
+          "version": "4.12.0-3.24574.1 (abcdef12)",
+          "semanticVersion": "4.12.0",
+          "rules": [
+            {"id": "SCS0002", "shortDescription": {"text": "SQL Injection (LINQ)"}, "fullDescription": {"text": "SQL injection flaw: input reaches a query."}, "helpUri": "https://security-code-scan.github.io/#SCS0002", "properties": {"category": "Security", "tags": ["SDL", "Security", "CWE-89"]}, "defaultConfiguration": {"level": "warning"}},
+            {"id": "CA3075", "shortDescription": {"text": "Insecure DTD processing"}, "helpUri": "https://learn.microsoft.com/dotnet/fundamentals/code-analysis/quality-rules/ca3075", "properties": {"category": "Security", "tags": ["Telemetry", "EnabledRuleInAggressiveMode"]}},
+            {"id": "SCS0005", "shortDescription": {"text": "Weak random generator"}, "properties": {"category": "Security", "tags": ["CWE-338"]}}
+          ]
+        }
+      }
+    }
+  ]
+}

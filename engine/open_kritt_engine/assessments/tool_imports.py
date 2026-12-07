@@ -2,14 +2,20 @@
 
 Supported ``input_format`` values: ``sarif`` (2.1.0), ``cyclonedx`` (1.4 to 1.6
 ``vulnerabilities[]``), ``osv-scanner`` (JSON), ``gitleaks`` (JSON),
-``trivy`` (JSON: vulnerabilities, misconfigurations and secrets) and
-``npm-audit`` (``npm audit --json``, ``auditReportVersion`` 2).
+``trivy`` (JSON: vulnerabilities, misconfigurations and secrets),
+``npm-audit`` (``npm audit --json``, ``auditReportVersion`` 2), ``semgrep``
+(``semgrep --json``), ``dotnet-vulnerable``
+(``dotnet list package --vulnerable --include-transitive --format json``) and
+``checkov`` (``checkov -o json``).
 
 Findings are normalized to the structured finding contract:
 SCA results become ``vulnerable_component``, infrastructure-as-code results
 ``insecure_configuration``, and secret detections ``insecure_configuration``
 with CWE-798. Tool provenance (rule id, component, version, advisory) is kept
-under ``original``.
+under ``original``, together with the severity label exactly as the tool
+reported it (``severity_reported``) and a stable dedupe key (``stable_id``).
+Severities are the tool's own: the importer only lower-cases them or maps a
+SARIF level to a label; it never re-ranks a finding.
 
 Secret values are never kept. ``sanitize_tool_raw`` removes every field that
 can carry a matched secret (gitleaks ``Secret``/``Match``/``Line``, Trivy
@@ -21,27 +27,43 @@ still appears elsewhere is masked. Only locations and rule identifiers survive.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import posixpath
 import re
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import unquote
 
 from .catalog import CWE_UNKNOWN, AsvsCatalog, cwe_status, extract_cwes, normalize_cwe
 from .normalize import bounded_list, bounded_original, bounded_text, coerce_contract_finding
 from .paths import display_relative_path
 
-INPUT_FORMATS = ("sarif", "cyclonedx", "osv-scanner", "gitleaks", "trivy", "npm-audit")
-CATEGORIES = ("sca", "secrets", "iac", "sast", "other")
+INPUT_FORMATS = (
+    "sarif",
+    "cyclonedx",
+    "osv-scanner",
+    "gitleaks",
+    "trivy",
+    "npm-audit",
+    "semgrep",
+    "dotnet-vulnerable",
+    "checkov",
+)
+CATEGORIES = ("sca", "secrets", "iac", "sast", "container", "other")
 DEFAULT_CATEGORY = {
     "cyclonedx": "sca",
     "osv-scanner": "sca",
     "gitleaks": "secrets",
     "npm-audit": "sca",
+    "semgrep": "sast",
+    "dotnet-vulnerable": "sca",
+    "checkov": "iac",
 }
 MAX_RAW_BYTES = 10 * 1024 * 1024
 MAX_FINDINGS_PER_RUN = 5000
 REDACTED = "[REDACTED]"
+SECRET_MESSAGE = "Secret detection result; message removed at import."
 SECRET_CWE = "CWE-798"
 DEPENDENCY_CWE = "CWE-1395"
 _GHSA_RE = re.compile(r"GHSA(?:-[23456789cfghjmpqrvwx]{4}){3}", re.IGNORECASE)
@@ -102,7 +124,7 @@ def _sarif_drop_secret_messages(value: Any, removed: set[str]) -> Any:
         for key, item in value.items():
             if key == "message" and isinstance(item, dict):
                 _collect_strings(item, removed)
-                out[key] = {"text": "Secret detection result; message removed at import."}
+                out[key] = {"text": SECRET_MESSAGE}
                 continue
             out[key] = _sarif_drop_secret_messages(item, removed)
         return out
@@ -163,6 +185,114 @@ def _sarif_is_secret_category(category: str | None) -> bool:
     return category == "secrets"
 
 
+# Semgrep: matched source lines, metavariable values and traces are code, not findings data.
+_SEMGREP_CODE_KEYS = frozenset(
+    {"lines", "metavars", "dataflow_trace", "fix", "fix_regex", "fixed_lines", "rendered_fix", "extra_extra"}
+)
+_SEMGREP_SECRET_KEYS = frozenset({"message", "fingerprint", "secret_hash", "validation_state", "historical_info"})
+_SEMGREP_ERROR_DROP = frozenset({"message", "long_msg", "short_msg", "spans", "help"})
+_SEMGREP_SECRET_RULE_RE = re.compile(
+    r"secret|hard-?coded|password|passwd|credential|api-?key|private-?key|token", re.IGNORECASE
+)
+_SECRET_CWES = frozenset({"CWE-798", "CWE-259", "CWE-321"})
+
+
+def _semgrep_secret_like(result: dict[str, Any], category: str | None) -> bool:
+    if category == "secrets":
+        return True
+    extra = result.get("extra") if isinstance(result.get("extra"), dict) else {}
+    metadata = extra.get("metadata") if isinstance(extra.get("metadata"), dict) else {}
+    subcategories = metadata.get("subcategory")
+    subcategories = subcategories if isinstance(subcategories, list) else [subcategories]
+    if str(metadata.get("category") or "").lower() == "secrets" or any(
+        str(item or "").lower() in {"secrets", "secret"} for item in subcategories
+    ):
+        return True
+    if _SEMGREP_SECRET_RULE_RE.search(str(result.get("check_id") or "")):
+        return True
+    return bool(_SECRET_CWES & set(_semgrep_cwes(metadata)))
+
+
+def _sanitize_semgrep(raw: Any, category: str | None, removed: set[str]) -> Any:
+    if not isinstance(raw, dict):
+        return raw
+    out = dict(raw)
+    if isinstance(raw.get("results"), list):
+        results = []
+        for result in raw["results"]:
+            extra = result.get("extra") if isinstance(result, dict) else None
+            if not isinstance(extra, dict):
+                results.append(result)
+                continue
+            secret_like = _semgrep_secret_like(result, category)
+            if secret_like:
+                # Matched text, not the hashes, states and placeholders ("requires login") around it.
+                for key in ("lines", "message", "metavars", "fix", "fixed_lines", "rendered_fix"):
+                    if key in extra:
+                        _collect_strings(extra[key], removed)
+                removed.discard("requires login")
+            cleaned = _drop_keys(
+                extra, _SEMGREP_CODE_KEYS | (_SEMGREP_SECRET_KEYS if secret_like else frozenset()), set()
+            )
+            if secret_like:
+                cleaned["message"] = SECRET_MESSAGE
+            results.append({**result, "extra": cleaned})
+        out["results"] = results
+    if isinstance(raw.get("errors"), list):
+        # Error messages quote the offending source.
+        out["errors"] = [
+            _drop_keys(error, _SEMGREP_ERROR_DROP, set()) if isinstance(error, dict) else error
+            for error in raw["errors"]
+        ]
+    return out
+
+
+# Checkov: code blocks and evaluated values quote the scanned files.
+_CHECKOV_CODE_KEYS = frozenset({"code_block", "fixed_definition", "evaluations", "entity_tags", "connected_node"})
+_CHECKOV_SECRET_KEYS = frozenset({"details", "resource", "resource_address", "bc_check_id"})
+
+
+def _checkov_reports(raw: Any) -> list[dict[str, Any]]:
+    reports = raw if isinstance(raw, list) else [raw]
+    return [report for report in reports if isinstance(report, dict)]
+
+
+def _sanitize_checkov(raw: Any, removed: set[str]) -> Any:
+    def clean_report(report: Any) -> Any:
+        if not isinstance(report, dict):
+            return report
+        secrets = str(report.get("check_type") or "").lower() == "secrets"
+        results = report.get("results")
+        if not isinstance(results, dict):
+            return report
+        cleaned: dict[str, Any] = {}
+        for bucket, records in results.items():
+            if not isinstance(records, list):
+                cleaned[bucket] = records
+                continue
+            rows = []
+            for record in records:
+                if not isinstance(record, dict):
+                    rows.append(record)
+                    continue
+                if secrets:
+                    for key in (*_CHECKOV_CODE_KEYS, *_CHECKOV_SECRET_KEYS):
+                        if key in record:
+                            _collect_strings(record[key], removed)
+                keys = _CHECKOV_CODE_KEYS | (_CHECKOV_SECRET_KEYS if secrets else frozenset())
+                row = _drop_keys(record, keys, set())
+                if secrets:
+                    # The resource of a secrets check embeds a hash of the secret.
+                    row["resource"] = ""
+                rows.append(row)
+            cleaned[bucket] = rows
+        return {**report, "results": cleaned}
+
+    if isinstance(raw, list):
+        return [clean_report(report) for report in raw]
+    return clean_report(raw)
+
+
 def sanitize_tool_raw(input_format: str, raw: Any, *, category: str | None = None) -> tuple[Any, set[str]]:
     """Return (sanitized copy, removed secret-bearing strings). Never mutates ``raw``."""
 
@@ -172,6 +302,10 @@ def sanitize_tool_raw(input_format: str, raw: Any, *, category: str | None = Non
         value = _drop_keys(value, _GITLEAKS_SECRET_KEYS, removed)
     elif input_format == "trivy":
         value = _drop_keys(value, _TRIVY_SECRET_KEYS, removed)
+    elif input_format == "semgrep":
+        value = _sanitize_semgrep(value, category, removed)
+    elif input_format == "checkov":
+        value = _sanitize_checkov(value, removed)
     elif input_format == "sarif":
         value = _drop_keys(value, _SARIF_ALWAYS_DROP, set())
         if _sarif_is_secret_category(category):
@@ -194,15 +328,30 @@ def _looks_secret_bearing(value: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+_WINDOWS_ROOT_RE = re.compile(r"^[A-Za-z]:/")
+
+
+def _is_absolute_root(root: str) -> bool:
+    return root.startswith("/") or bool(_WINDOWS_ROOT_RE.match(root))
+
+
 def _relative(path: Any, target_root: str | None) -> str:
+    """Repository-relative POSIX path; absolute paths under ``target_root`` lose that prefix."""
+
     if not isinstance(path, str) or not path.strip():
         return ""
     text = path.strip().replace("\\", "/")
     if text.startswith("file://"):
-        text = text[len("file://") :]
+        text = unquote(text[len("file://") :])
+        if re.match(r"^/[A-Za-z]:/", text):
+            text = text[1:]
     root = (target_root or "").strip().replace("\\", "/").rstrip("/")
-    if root.startswith("/") and text.startswith(root + "/"):
-        text = text[len(root) + 1 :]
+    if root and _is_absolute_root(root):
+        # Windows drive paths compare case-insensitively.
+        windows = bool(_WINDOWS_ROOT_RE.match(root))
+        head = text[: len(root) + 1]
+        if (head.casefold() if windows else head) == ((root + "/").casefold() if windows else root + "/"):
+            text = text[len(root) + 1 :]
     return display_relative_path(text)
 
 
@@ -248,6 +397,8 @@ def _component_finding(
     manifest_path: str,
     fixed_version: str = "",
     extra: dict[str, Any] | None = None,
+    category: str = "sca",
+    severity_reported: str | None = None,
 ) -> dict[str, Any]:
     cwe = cwes[0] if cwes else DEPENDENCY_CWE
     version_text = version or "unknown version"
@@ -264,16 +415,19 @@ def _component_finding(
     original = {
         "tool": tool,
         "tool_version": tool_version,
-        "category": "sca",
+        "category": category,
         "ecosystem": ecosystem,
         "component": component,
         "version": version,
         "advisory_id": advisory_id,
         "aliases": aliases,
         "severity": severity,
+        "severity_reported": severity if severity_reported is None else severity_reported,
         "cwes": cwes,
         "fixed_version": fixed_version,
         "rule_id": advisory_id,
+        "manifest_path": manifest_path,
+        "project": posixpath.dirname(manifest_path),
     }
     if extra:
         original.update(extra)
@@ -335,6 +489,21 @@ def _sarif_rule_cwes(rule: dict[str, Any], result: dict[str, Any]) -> list[str]:
             if isinstance(component, dict) and str(component.get("name", "")).upper() == "CWE":
                 candidates.append(f"CWE-{taxon.get('id')}")
     return extract_cwes(candidates)
+
+
+def _sarif_fingerprints(result: dict[str, Any], category: str) -> dict[str, Any]:
+    """The producer's own result fingerprints (never for secret scanners: they may derive from the secret)."""
+
+    if category == "secrets":
+        return {}
+    out: dict[str, Any] = {}
+    for key in ("partialFingerprints", "fingerprints"):
+        value = result.get(key)
+        if isinstance(value, dict) and value:
+            out["tool_" + ("partial_fingerprints" if key == "partialFingerprints" else "fingerprints")] = {
+                bounded_text(name, 100): bounded_text(item, 200) for name, item in list(value.items())[:5]
+            }
+    return out
 
 
 def _sarif_text(value: Any) -> str:
@@ -411,7 +580,7 @@ def _parse_sarif(raw: Any, *, category: str, tool_name: str, tool_version: str, 
             elif category == "iac":
                 finding_class, cwe = "insecure_configuration", cwes[0] if cwes else CWE_UNKNOWN
                 vulnerability_type = "insecure configuration"
-            elif category == "sca":
+            elif category in {"sca", "container"}:
                 finding_class, cwe = "vulnerable_component", cwes[0] if cwes else DEPENDENCY_CWE
                 vulnerability_type = "vulnerable dependency"
             else:
@@ -449,7 +618,11 @@ def _parse_sarif(raw: Any, *, category: str, tool_name: str, tool_version: str, 
                         "level": level,
                         "security_severity": security_severity,
                         "severity": severity,
+                        "severity_reported": level,
                         "cwes": cwes,
+                        "rule_name": bounded_text(rule.get("name"), 200),
+                        "help_uri": bounded_text(rule.get("helpUri"), 500),
+                        **_sarif_fingerprints(result, category),
                     },
                 }
             )
@@ -810,7 +983,7 @@ def _parse_gitleaks(raw: Any, *, tool_name: str, tool_version: str, target_root:
 # ---------------------------------------------------------------------------
 
 
-def _parse_trivy(raw: Any, *, tool_name: str, tool_version: str, target_root: str | None):
+def _parse_trivy(raw: Any, *, tool_name: str, tool_version: str, target_root: str | None, category: str = "other"):
     # Trivy omits Results when nothing was scanned; SchemaVersion or ArtifactName identify its report.
     if (
         not isinstance(raw, dict)
@@ -823,6 +996,11 @@ def _parse_trivy(raw: Any, *, tool_name: str, tool_version: str, target_root: st
     misconfig_checks = 0
     skipped = {"passed": 0}
     tool = tool_name or "trivy"
+    # Image scans (and runs the operator filed as "container") report package vulnerabilities as container findings.
+    vulnerability_category = (
+        "container" if category == "container" or raw.get("ArtifactType") == "container_image" else "sca"
+    )
+    artifact_name = bounded_text(raw.get("ArtifactName"), 300)
     for result in raw.get("Results") or []:
         if not isinstance(result, dict):
             continue
@@ -834,7 +1012,12 @@ def _parse_trivy(raw: Any, *, tool_name: str, tool_version: str, target_root: st
                 continue
             name = str(vulnerability.get("PkgName") or vulnerability.get("PkgID") or "unknown-package")
             advisory_id = str(vulnerability.get("VulnerabilityID") or "unknown-advisory")
-            aliases = [str(vulnerability.get("PrimaryURL"))] if vulnerability.get("PrimaryURL") else []
+            aliases = [str(item) for item in vulnerability.get("VendorIDs") or [] if item]
+            if vulnerability.get("PrimaryURL"):
+                aliases.append(str(vulnerability["PrimaryURL"]))
+            identifier = (
+                vulnerability.get("PkgIdentifier") if isinstance(vulnerability.get("PkgIdentifier"), dict) else {}
+            )
             findings.append(
                 _component_finding(
                     tool=tool,
@@ -850,6 +1033,16 @@ def _parse_trivy(raw: Any, *, tool_name: str, tool_version: str, target_root: st
                     cwes=extract_cwes(vulnerability.get("CweIDs") or []),
                     manifest_path=target,
                     fixed_version=str(vulnerability.get("FixedVersion") or ""),
+                    category=vulnerability_category,
+                    extra={
+                        "purl": bounded_text(identifier.get("PURL"), 300),
+                        "trivy_class": bounded_text(result.get("Class"), 40),
+                        "artifact_name": artifact_name,
+                        "pkg_path": bounded_text(vulnerability.get("PkgPath"), 300),
+                        "status": bounded_text(vulnerability.get("Status"), 40),
+                        # OS packages belong to the image, not to a project directory.
+                        **({"project": ""} if result.get("Class") == "os-pkgs" else {}),
+                    },
                 )
             )
         summary_block = result.get("MisconfSummary") if isinstance(result.get("MisconfSummary"), dict) else {}
@@ -868,38 +1061,23 @@ def _parse_trivy(raw: Any, *, tool_name: str, tool_version: str, target_root: st
             rule_id = str(misconfiguration.get("AVDID") or misconfiguration.get("ID") or "unknown-check")
             title = bounded_text(misconfiguration.get("Title") or rule_id, 200)
             findings.append(
-                {
-                    "title": bounded_text(f"{title} ({rule_id}) in {target or 'configuration'}", 300),
-                    "summary": bounded_text(
-                        misconfiguration.get("Message") or misconfiguration.get("Description"), 2000
-                    ),
-                    "finding_class": "insecure_configuration",
-                    "vulnerability_type": "insecure configuration",
-                    "cwe": CWE_UNKNOWN,
-                    "asvs_requirements": [],
-                    "file_path": target,
-                    "line": start,
-                    "evidence_locations": [loc] if (loc := _location(target, start, end)) else [],
-                    "explanation": bounded_text(misconfiguration.get("Description"), 4000),
-                    "attack_scenario": "",
-                    "preconditions": [],
-                    "assumptions": ["The scanned configuration is the one used in deployment."],
-                    "malicious_actor": "",
-                    "malicious_input_example": "not applicable",
-                    "trigger_flow": f"{target or 'configuration'} -> {rule_id}",
-                    "confidence": "high",
-                    "verification_needed": "none",
-                    "recommendation": bounded_text(misconfiguration.get("Resolution"), 2000),
-                    "original": {
-                        "tool": tool,
-                        "tool_version": tool_version,
-                        "category": "iac",
-                        "rule_id": rule_id,
-                        "severity": str(misconfiguration.get("Severity") or "unknown").lower(),
+                _iac_finding(
+                    tool=tool,
+                    tool_version=tool_version,
+                    rule_id=rule_id,
+                    title=title,
+                    message=bounded_text(misconfiguration.get("Message") or misconfiguration.get("Description"), 2000),
+                    description=bounded_text(misconfiguration.get("Description"), 4000),
+                    resolution=bounded_text(misconfiguration.get("Resolution"), 2000),
+                    path=target,
+                    start=start,
+                    end=end,
+                    severity=str(misconfiguration.get("Severity") or "unknown").lower(),
+                    extra={
                         "resource": bounded_text(cause.get("Resource"), 300),
                         "provider": bounded_text(cause.get("Provider"), 100),
                     },
-                }
+                )
             )
         for secret in result.get("Secrets") or []:
             if not isinstance(secret, dict):
@@ -925,6 +1103,8 @@ def _parse_trivy(raw: Any, *, tool_name: str, tool_version: str, target_root: st
         "rule_count": misconfig_checks or None,
         "skipped": skipped,
         "schema_version": raw.get("SchemaVersion"),
+        "artifact_name": artifact_name or None,
+        "artifact_type": bounded_text(raw.get("ArtifactType"), 40) or None,
     }
     return findings, summary
 
@@ -1048,6 +1228,398 @@ def _parse_npm_audit(raw: Any, *, tool_name: str, tool_version: str, target_root
 
 
 # ---------------------------------------------------------------------------
+# Infrastructure-as-code finding (Trivy misconfigurations, Checkov)
+# ---------------------------------------------------------------------------
+
+
+def _iac_finding(
+    *,
+    tool: str,
+    tool_version: str,
+    rule_id: str,
+    title: str,
+    message: str,
+    description: str,
+    resolution: str,
+    path: str,
+    start: int,
+    end: int,
+    severity: str,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    original = {
+        "tool": tool,
+        "tool_version": tool_version,
+        "category": "iac",
+        "rule_id": rule_id,
+        "severity": severity,
+        "severity_reported": severity,
+    }
+    if extra:
+        original.update(extra)
+    return {
+        "title": bounded_text(f"{title} ({rule_id}) in {path or 'configuration'}", 300),
+        "summary": bounded_text(message or description, 2000),
+        "finding_class": "insecure_configuration",
+        "vulnerability_type": "insecure configuration",
+        "cwe": CWE_UNKNOWN,
+        "asvs_requirements": [],
+        "file_path": path,
+        "line": start,
+        "evidence_locations": [loc] if (loc := _location(path, start, end)) else [],
+        "explanation": bounded_text(description, 4000),
+        "attack_scenario": "",
+        "preconditions": [],
+        "assumptions": ["The scanned configuration is the one used in deployment."],
+        "malicious_actor": "",
+        "malicious_input_example": "not applicable",
+        "trigger_flow": f"{path or 'configuration'} -> {rule_id}",
+        "confidence": "high",
+        "verification_needed": "none",
+        "recommendation": bounded_text(resolution, 2000),
+        "original": original,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Semgrep JSON (semgrep --json; schema: semgrep_output_v1, cli_output)
+# ---------------------------------------------------------------------------
+
+_SEMGREP_LEVEL_SEVERITY = {
+    "error": "high",
+    "warning": "medium",
+    "info": "low",
+    "inventory": "informational",
+    "experiment": "informational",
+    "critical": "critical",
+    "high": "high",
+    "medium": "medium",
+    "low": "low",
+}
+_CONFIDENCE_LABELS = {"high": "high", "medium": "medium", "low": "low"}
+
+
+def _semgrep_cwes(metadata: dict[str, Any]) -> list[str]:
+    value = metadata.get("cwe")
+    return extract_cwes(value if isinstance(value, list) else [value])
+
+
+def _string_list(value: Any, *, limit: int = 5, item_limit: int = 300) -> list[str]:
+    items = value if isinstance(value, list) else [value]
+    return [bounded_text(item, item_limit) for item in items if isinstance(item, str) and item.strip()][:limit]
+
+
+def _parse_semgrep(raw: Any, *, tool_name: str, tool_version: str, target_root: str | None, category: str):
+    if not isinstance(raw, dict) or not isinstance(raw.get("results"), list):
+        raise ToolImportError("Semgrep content must be a `semgrep --json` object with a results array")
+    tool = tool_name or "semgrep"
+    reported_version = bounded_text(raw.get("version"), 100)
+    version = reported_version or tool_version
+    findings: list[dict[str, Any]] = []
+    rules: set[str] = set()
+    skipped = {"ignored": 0}
+    for result in raw["results"]:
+        if not isinstance(result, dict):
+            continue
+        extra = result.get("extra") if isinstance(result.get("extra"), dict) else {}
+        if extra.get("is_ignored") is True:
+            skipped["ignored"] += 1
+            continue
+        rule_id = str(result.get("check_id") or "unknown-rule")
+        rules.add(rule_id)
+        path = _relative(result.get("path"), target_root)
+        start = _int_or_zero((result.get("start") or {}).get("line") if isinstance(result.get("start"), dict) else 0)
+        end = _int_or_zero((result.get("end") or {}).get("line") if isinstance(result.get("end"), dict) else 0) or start
+        metadata = extra.get("metadata") if isinstance(extra.get("metadata"), dict) else {}
+        reported = str(extra.get("severity") or "unknown").strip().lower()
+        severity = _SEMGREP_LEVEL_SEVERITY.get(reported, reported or "unknown")
+        message = extra.get("message") if isinstance(extra.get("message"), str) else ""
+        cwes = _semgrep_cwes(metadata)
+        if _semgrep_secret_like(result, category):
+            finding = _secret_finding(
+                tool=tool,
+                tool_version=version,
+                rule_id=rule_id,
+                description=bounded_text(rule_id.rsplit(".", 1)[-1], 200),
+                path=path,
+                start=start,
+                end=end,
+                severity=severity,
+                extra={"severity_reported": reported, "cwes": cwes},
+            )
+            findings.append(finding)
+            continue
+        classes = _string_list(metadata.get("vulnerability_class"), limit=1, item_limit=120)
+        short_name = rule_id.rsplit(".", 1)[-1]
+        confidence = _CONFIDENCE_LABELS.get(str(metadata.get("confidence") or "").lower(), "medium")
+        findings.append(
+            {
+                "title": bounded_text(f"{short_name} ({rule_id})" if short_name != rule_id else rule_id, 300),
+                "summary": bounded_text(message or rule_id, 2000),
+                "finding_class": "vulnerability",
+                "vulnerability_type": bounded_text(classes[0] if classes else short_name, 200),
+                "cwe": cwes[0] if cwes else CWE_UNKNOWN,
+                "asvs_requirements": [],
+                "file_path": path,
+                "line": start,
+                "evidence_locations": [loc] if (loc := _location(path, start, end)) else [],
+                "explanation": bounded_text(message, 4000),
+                "attack_scenario": "",
+                "preconditions": [],
+                "assumptions": [],
+                "malicious_actor": "",
+                "malicious_input_example": "not applicable",
+                "trigger_flow": "",
+                "confidence": confidence,
+                "verification_needed": "human",
+                "recommendation": "",
+                "original": {
+                    "tool": tool,
+                    "tool_version": version,
+                    "category": "sast",
+                    "rule_id": rule_id,
+                    "severity": severity,
+                    "severity_reported": reported,
+                    "cwes": cwes,
+                    "owasp": _string_list(metadata.get("owasp")),
+                    "likelihood": bounded_text(metadata.get("likelihood"), 40),
+                    "impact": bounded_text(metadata.get("impact"), 40),
+                    "references": _string_list(metadata.get("references")),
+                    "rule_source": bounded_text(metadata.get("source"), 300),
+                },
+            }
+        )
+    errors = [item for item in raw.get("errors") or [] if isinstance(item, dict)]
+    paths = raw.get("paths") if isinstance(raw.get("paths"), dict) else {}
+    scanned = paths.get("scanned") if isinstance(paths.get("scanned"), list) else None
+    summary = {
+        "rule_count": len(rules) or None,
+        "files_scanned": len(scanned) if scanned is not None else None,
+        "skipped": skipped,
+        "tool_error_count": len(errors),
+        "tool_errors": [
+            {"level": bounded_text(item.get("level"), 20), "type": bounded_text(_error_type(item), 80)}
+            for item in errors[:20]
+        ],
+        "reported_tool_version": reported_version or None,
+    }
+    return findings, summary
+
+
+def _error_type(error: dict[str, Any]) -> str:
+    value = error.get("type")
+    if isinstance(value, list) and value:
+        value = value[0]
+    return str(value or "")
+
+
+# ---------------------------------------------------------------------------
+# dotnet list package --vulnerable --include-transitive --format json
+# (schema: NuGet.Client ListPackageJsonRenderer, output version 1)
+# ---------------------------------------------------------------------------
+
+_CVE_RE = re.compile(r"CVE-\d{4}-\d{4,}", re.IGNORECASE)
+
+
+def dotnet_advisory_id(url: str) -> str:
+    """GHSA or CVE id found in the advisory URL the tool printed; otherwise the URL itself."""
+
+    match = _GHSA_RE.search(url)
+    if match:
+        return "GHSA-" + match.group(0)[5:].lower()
+    match = _CVE_RE.search(url)
+    if match:
+        return match.group(0).upper()
+    return bounded_text(url, 300) or "unknown-advisory"
+
+
+def _parse_dotnet_vulnerable(raw: Any, *, tool_name: str, tool_version: str, target_root: str | None):
+    if not isinstance(raw, dict) or not isinstance(raw.get("projects"), list):
+        raise ToolImportError("dotnet list package content must be a --format json report with a projects array")
+    report_version = raw.get("version")
+    if report_version != 1:
+        raise ToolImportError(
+            f"unsupported dotnet list package output version {bounded_text(report_version, 20)!r}; expected 1"
+        )
+    if "--vulnerable" not in str(raw.get("parameters") or ""):
+        raise ToolImportError("dotnet list package content was not produced with --vulnerable")
+    tool = tool_name or "dotnet list package"
+    problems = [item for item in raw.get("problems") or [] if isinstance(item, dict)]
+    merged: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    projects: list[str] = []
+    package_count = 0
+    for project in raw["projects"]:
+        if not isinstance(project, dict):
+            continue
+        manifest = _relative(project.get("path"), target_root)
+        projects.append(manifest or "(unknown project)")
+        for framework in project.get("frameworks") or []:
+            if not isinstance(framework, dict):
+                continue
+            target_framework = bounded_text(framework.get("framework"), 60)
+            for key, direct in (("topLevelPackages", True), ("transitivePackages", False)):
+                for package in framework.get(key) or []:
+                    if not isinstance(package, dict):
+                        continue
+                    package_count += 1
+                    name = str(package.get("id") or "unknown-package")
+                    version = str(package.get("resolvedVersion") or "")
+                    for vulnerability in package.get("vulnerabilities") or []:
+                        if not isinstance(vulnerability, dict):
+                            continue
+                        url = str(vulnerability.get("advisoryurl") or "")
+                        advisory_id = dotnet_advisory_id(url)
+                        severity = str(vulnerability.get("severity") or "unknown").strip().lower()
+                        entry = merged.setdefault(
+                            (manifest, name, version, advisory_id),
+                            {
+                                "severity": severity,
+                                "url": url,
+                                "direct": direct,
+                                "requested": str(package.get("requestedVersion") or ""),
+                                "auto": bool(package.get("autoReferenced")),
+                                "frameworks": [],
+                            },
+                        )
+                        entry["direct"] = entry["direct"] or direct
+                        if target_framework and target_framework not in entry["frameworks"]:
+                            entry["frameworks"].append(target_framework)
+    findings: list[dict[str, Any]] = []
+    for (manifest, name, version, advisory_id), entry in sorted(merged.items()):
+        findings.append(
+            _component_finding(
+                tool=tool,
+                tool_version=tool_version,
+                ecosystem="nuget",
+                component=name,
+                version=version,
+                advisory_id=advisory_id,
+                aliases=[entry["url"]] if entry["url"] else [],
+                title="",
+                description=(
+                    f"dotnet list package reports {advisory_id} for {name} {version}"
+                    f" ({entry['severity']} severity). The tool output carries no further advisory details."
+                ),
+                severity=entry["severity"],
+                cwes=[],
+                manifest_path=manifest,
+                extra={
+                    "is_direct": entry["direct"],
+                    "requested_version": entry["requested"],
+                    "auto_referenced": entry["auto"],
+                    "target_frameworks": entry["frameworks"][:20],
+                    "installed_version_known": bool(version),
+                },
+            )
+        )
+    summary = {
+        "targets": sorted(set(projects)),
+        "files_scanned": len(set(projects)) or None,
+        "rule_count": None,
+        "package_count": package_count,
+        "report_version": report_version,
+        "problems": [
+            {"level": bounded_text(item.get("level"), 20), "text": bounded_text(item.get("text"), 300)}
+            for item in problems[:20]
+        ],
+    }
+    return findings, summary
+
+
+# ---------------------------------------------------------------------------
+# Checkov JSON (checkov -o json; one report object, or a list with one per framework)
+# ---------------------------------------------------------------------------
+
+_CHECKOV_SKIPPED_FRAMEWORKS = frozenset({"sca_package", "sca_image"})
+
+
+def _parse_checkov(raw: Any, *, tool_name: str, tool_version: str, target_root: str | None):
+    reports = _checkov_reports(raw)
+    if not reports or not all(isinstance(report.get("results"), dict) and "check_type" in report for report in reports):
+        if isinstance(raw, list) and not raw:
+            reports = []
+        else:
+            raise ToolImportError("Checkov content must be `checkov -o json` output (check_type and results)")
+    tool = tool_name or "checkov"
+    reported_version = ""
+    findings: list[dict[str, Any]] = []
+    frameworks: list[str] = []
+    skipped = {"suppressed": 0, "unsupported_framework": 0}
+    passed = failed = 0
+    for report in reports:
+        framework = str(report.get("check_type") or "").lower()
+        summary_block = report.get("summary") if isinstance(report.get("summary"), dict) else {}
+        reported_version = reported_version or bounded_text(summary_block.get("checkov_version"), 100)
+        passed += _int_or_zero(summary_block.get("passed"))
+        failed += _int_or_zero(summary_block.get("failed"))
+        results = report["results"]
+        skipped["suppressed"] += len(results.get("skipped_checks") or [])
+        if framework in _CHECKOV_SKIPPED_FRAMEWORKS:
+            skipped["unsupported_framework"] += len(results.get("failed_checks") or [])
+            continue
+        frameworks.append(framework)
+        version = reported_version or tool_version
+        for record in results.get("failed_checks") or []:
+            if not isinstance(record, dict):
+                continue
+            check_result = record.get("check_result") if isinstance(record.get("check_result"), dict) else {}
+            if str(check_result.get("result") or "FAILED").upper() != "FAILED":
+                continue
+            rule_id = str(record.get("check_id") or "unknown-check")
+            path = _relative(record.get("file_path") or record.get("file_abs_path"), target_root)
+            line_range = record.get("file_line_range") if isinstance(record.get("file_line_range"), list) else []
+            start = _int_or_zero(line_range[0]) if line_range else 0
+            end = (_int_or_zero(line_range[1]) if len(line_range) > 1 else 0) or start
+            severity = str(record.get("severity") or "unknown").strip().lower()
+            name = bounded_text(record.get("check_name") or rule_id, 200)
+            if framework == "secrets":
+                findings.append(
+                    _secret_finding(
+                        tool=tool,
+                        tool_version=version,
+                        rule_id=rule_id,
+                        description=name,
+                        path=path,
+                        start=start,
+                        end=end,
+                        severity=severity,
+                        extra={"framework": framework},
+                    )
+                )
+                continue
+            findings.append(
+                _iac_finding(
+                    tool=tool,
+                    tool_version=version,
+                    rule_id=rule_id,
+                    title=name,
+                    message=bounded_text(record.get("short_description") or record.get("description") or name, 2000),
+                    description=bounded_text(
+                        record.get("description") or record.get("short_description") or name, 4000
+                    ),
+                    resolution=bounded_text(record.get("guideline"), 500),
+                    path=path,
+                    start=start,
+                    end=end,
+                    severity=severity,
+                    extra={
+                        "framework": framework,
+                        "resource": bounded_text(record.get("resource"), 300),
+                        "guideline": bounded_text(record.get("guideline"), 500),
+                    },
+                )
+            )
+    summary = {
+        "frameworks": sorted(set(frameworks)),
+        "rule_count": (passed + failed) or None,
+        "files_scanned": None,
+        "skipped": skipped,
+        "reported_tool_version": reported_version or None,
+    }
+    return findings, summary
+
+
+# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
@@ -1070,38 +1642,41 @@ def parse_tool_output(
     category = category if category in CATEGORIES else DEFAULT_CATEGORY.get(input_format, "other")
     tool_name = bounded_text(tool_name, 100)
     tool_version = bounded_text(tool_version, 100)
-    target_root = target if isinstance(target, str) and target.startswith("/") else None
+    target_root = target if isinstance(target, str) and _is_absolute_root(target.strip().replace("\\", "/")) else None
     sanitized, removed = sanitize_tool_raw(input_format, raw, category=category)
+    common = {"tool_name": tool_name, "tool_version": tool_version, "target_root": target_root}
     if input_format == "sarif":
-        findings, summary = _parse_sarif(
-            sanitized, category=category, tool_name=tool_name, tool_version=tool_version, target_root=target_root
-        )
+        findings, summary = _parse_sarif(sanitized, category=category, **common)
     elif input_format == "cyclonedx":
-        manifest = _relative(target, target_root) if target and not target.startswith("/") else ""
-        findings, summary = _parse_cyclonedx(
-            sanitized, tool_name=tool_name, tool_version=tool_version, target_root=target_root, manifest_path=manifest
-        )
+        manifest = _relative(target, target_root) if target and not target_root else ""
+        findings, summary = _parse_cyclonedx(sanitized, manifest_path=manifest, **common)
     elif input_format == "osv-scanner":
-        findings, summary = _parse_osv(
-            sanitized, tool_name=tool_name, tool_version=tool_version, target_root=target_root
-        )
+        findings, summary = _parse_osv(sanitized, **common)
     elif input_format == "gitleaks":
-        findings, summary = _parse_gitleaks(
-            sanitized, tool_name=tool_name, tool_version=tool_version, target_root=target_root
-        )
+        findings, summary = _parse_gitleaks(sanitized, **common)
     elif input_format == "trivy":
-        findings, summary = _parse_trivy(
-            sanitized, tool_name=tool_name, tool_version=tool_version, target_root=target_root
-        )
+        findings, summary = _parse_trivy(sanitized, category=category, **common)
+    elif input_format == "semgrep":
+        findings, summary = _parse_semgrep(sanitized, category=category, **common)
+    elif input_format == "dotnet-vulnerable":
+        findings, summary = _parse_dotnet_vulnerable(sanitized, **common)
+    elif input_format == "checkov":
+        findings, summary = _parse_checkov(sanitized, **common)
     else:
-        findings, summary = _parse_npm_audit(
-            sanitized, tool_name=tool_name, tool_version=tool_version, target_root=target_root, target=target
-        )
+        findings, summary = _parse_npm_audit(sanitized, target=target if not target_root else None, **common)
+
+    # A version printed in the output itself is the one that produced it.
+    reported_version = summary.pop("reported_tool_version", None)
+    if reported_version and tool_version and reported_version != tool_version:
+        summary["declared_tool_version"] = tool_version
+    tool_version = reported_version or tool_version
 
     truncated = len(findings) > MAX_FINDINGS_PER_RUN
     normalized: list[dict[str, Any]] = []
     for finding in findings[:MAX_FINDINGS_PER_RUN]:
         original = mask_values(finding.pop("original", {}), removed)
+        original.setdefault("tool_version", tool_version)
+        original["stable_id"] = stable_finding_id(finding, original)
         contract, notes = coerce_contract_finding(mask_values(finding, removed), catalog=catalog)
         # Tool findings keep their explicit verification hint and class; the
         # contract coercion only bounds and validates them.
@@ -1117,10 +1692,35 @@ def parse_tool_output(
         "category": category,
         **summary,
         "finding_count": len(normalized),
+        "findings_total": len(findings),
         "truncated": truncated,
         "secret_fields_removed": bool(removed),
     }
     return ToolParseResult(findings=normalized, summary=mask_values(summary, removed))
+
+
+def stable_finding_id(finding: dict[str, Any], original: dict[str, Any]) -> str:
+    """A deterministic dedupe key: the same tool result in a later run keeps the same id.
+
+    Built from the rule or advisory, the component and version, the repository-relative
+    file, the line (for results tied to a line) and the resource or commit; never from the
+    tool, its version, severity or any secret value.
+    """
+
+    category = str(original.get("category") or "")
+    line = finding.get("line") if category in {"sast", "secrets", "iac", "other"} else 0
+    parts = [
+        category,
+        str(original.get("rule_id") or ""),
+        str(original.get("advisory_id") or ""),
+        str(original.get("component") or "").casefold(),
+        str(original.get("version") or ""),
+        str(finding.get("file_path") or ""),
+        str(line or 0),
+        str(original.get("resource") or ""),
+        str(original.get("commit") or ""),
+    ]
+    return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()[:32]
 
 
 def tool_finding_identity(finding: dict[str, Any]) -> dict[str, str]:
@@ -1167,7 +1767,9 @@ __all__ = [
     "npm_advisory_id",
     "npm_manifest_path",
     "osv_affected_ranges",
+    "dotnet_advisory_id",
     "parse_tool_output",
+    "stable_finding_id",
     "sanitize_tool_raw",
     "tool_finding_identity",
 ]
