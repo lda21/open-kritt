@@ -9,6 +9,11 @@ Two small hooks in ``worker.py`` call into this module:
   both are waiting, and at most ``ENGINE_ASSESSMENT_WORKERS`` threads (default
   1, ``0`` disables assessments) run assessment work at the same time, so
   assessments can neither starve nor crowd out scans.
+* Both kinds of unit pass through the engine's concurrency controllers
+  (:mod:`open_kritt_engine.concurrency_monitor`). In the default ``fixed``
+  mode they never refuse a unit; with ``ENGINE_CONCURRENCY_MODE=adaptive`` they
+  keep the number of running units between the configured minimum and maximum
+  according to host load and provider throttling.
 * ``Worker.cleanup_orphaned_artifacts`` calls
   :func:`retain_assessment_artifacts` so artifact cleanup keeps the job and
   evidence workspaces and the member-scan checkout caches that pending,
@@ -24,6 +29,8 @@ import time
 from datetime import datetime
 from typing import Any
 
+from ..adaptive_concurrency import SlotGuard
+from ..concurrency_monitor import EngineConcurrency
 from ..db import Database, now_utc
 from ..runtime_config import runtime_int
 from .db import PostgresAssessmentStore
@@ -47,18 +54,26 @@ def assessments_supported(db: Any) -> bool:
 class AssessmentScheduler:
     """Per-worker state for running assessment jobs on the scan worker threads."""
 
-    def __init__(self, worker, *, store=None, processor: AssessmentProcessor | None = None):
+    def __init__(
+        self,
+        worker,
+        *,
+        store=None,
+        processor: AssessmentProcessor | None = None,
+        concurrency: EngineConcurrency | None = None,
+    ):
         self.worker = worker
         self.store = store or PostgresAssessmentStore(worker.db)
         self.processor = processor or AssessmentProcessor(
             store=self.store, config=worker.config, engine_started_at=now_utc()
         )
+        self.concurrency = concurrency or EngineConcurrency(worker, assessment_maximum=self.configured_capacity)
         self._lock = threading.Lock()
         self._in_use = 0
         self._turn: dict[int, str] = {}
         self._last_error_log = 0.0
 
-    def capacity(self) -> int:
+    def configured_capacity(self) -> int:
         return runtime_int(
             ASSESSMENT_WORKERS_SETTING,
             DEFAULT_ASSESSMENT_WORKERS,
@@ -67,16 +82,28 @@ class AssessmentScheduler:
             maximum=MAX_ASSESSMENT_WORKERS,
         )
 
+    def capacity(self) -> int:
+        """Configured assessment workers; the adaptive target when adaptive mode is on."""
+
+        configured = self.configured_capacity()
+        controller = self.concurrency.assessment
+        if configured <= 0 or not controller.adaptive:
+            return configured
+        return max(0, min(configured, controller.target()))
+
     def _acquire(self) -> bool:
         with self._lock:
             if self._in_use >= self.capacity():
+                self.concurrency.assessment.note_waiting()
                 return False
             self._in_use += 1
-            return True
+        self.concurrency.assessment.started()
+        return True
 
-    def _release(self) -> None:
+    def _release(self, *, did_work: bool = False, duration_seconds: float | None = None) -> None:
         with self._lock:
             self._in_use = max(0, self._in_use - 1)
+        self.concurrency.assessment.release(did_work=did_work, duration_seconds=duration_seconds)
 
     def _storage_allows(self) -> bool:
         worker = self.worker
@@ -94,16 +121,15 @@ class AssessmentScheduler:
             return False
         if not self._acquire():
             return False
+        started = self.concurrency.assessment.clock()
+        did_work = False
         try:
-            if not worker._memory_allows_new_runner() or not self._storage_allows():
-                return False
-            with self.store.connect() as conn:
-                candidates = self.store.next_assessment_ids(conn, exclude=set(), limit=CANDIDATES_PER_PASS)
-                conn.commit()
-            for assessment_id in candidates:
-                if self.processor.process_once({"id": assessment_id}, worker._harness_for_model_selection):
-                    return True
-            return False
+            # Assessment units share the host-wide runner budget with scan units.
+            with SlotGuard(self.concurrency.runners) as runner_slot:
+                if not runner_slot.acquired:
+                    return False
+                did_work = runner_slot.did_work = self._run_assessment_unit()
+                return did_work
         except Exception:  # noqa: BLE001 - assessment problems must never stop scan work
             now = time.monotonic()
             if now - self._last_error_log >= ERROR_LOG_INTERVAL_SECONDS:
@@ -111,7 +137,29 @@ class AssessmentScheduler:
                 LOGGER.exception("security assessment scheduling failed")
             return False
         finally:
-            self._release()
+            self._release(did_work=did_work, duration_seconds=self.concurrency.assessment.clock() - started)
+
+    def _run_assessment_unit(self) -> bool:
+        worker = self.worker
+        if not worker._memory_allows_new_runner() or not self._storage_allows():
+            return False
+        with self.store.connect() as conn:
+            candidates = self.store.next_assessment_ids(conn, exclude=set(), limit=CANDIDATES_PER_PASS)
+            conn.commit()
+        for assessment_id in candidates:
+            with self.concurrency.assessment_unit(assessment_id):
+                if self.processor.process_once({"id": assessment_id}, worker._harness_for_model_selection):
+                    return True
+        return False
+
+    def run_scan_once(self, worker_id: int) -> bool:
+        """One scan unit, admitted by the host-wide runner budget."""
+
+        with SlotGuard(self.concurrency.runners) as slot:
+            if not slot.acquired:
+                return False
+            slot.did_work = bool(self.worker.run_scan_once(worker_id=worker_id))
+            return slot.did_work
 
     def iteration(self, worker_id: int) -> bool:
         """Alternate scan and assessment work on one worker thread."""
@@ -120,7 +168,7 @@ class AssessmentScheduler:
         if prefer_assessment and self.run_once(worker_id):
             self._turn[worker_id] = "scan"
             return True
-        if self.worker.run_scan_once(worker_id=worker_id):
+        if self.run_scan_once(worker_id):
             self._turn[worker_id] = "assessment"
             return True
         if not prefer_assessment and self.run_once(worker_id):
@@ -140,6 +188,7 @@ def scheduler_for(worker) -> AssessmentScheduler | None:
         if scheduler is None:
             scheduler = AssessmentScheduler(worker)
             worker._assessment_scheduler = scheduler
+            scheduler.concurrency.start_monitor()
         return scheduler
 
 

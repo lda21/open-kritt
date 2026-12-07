@@ -96,11 +96,14 @@ class Database:
         with psycopg.connect(self.database_url, row_factory=dict_row) as conn:
             yield conn
 
-    def claim_scans(self, conn, *, max_concurrent_scans: int = 1) -> list[dict[str, Any]]:
+    def claim_scans(
+        self, conn, *, max_concurrent_scans: int = 1, queued_scans_fill_slots: bool = False
+    ) -> list[dict[str, Any]]:
         """Admit at most one waiting scan and return the active scan pool.
 
         Pending scans may fill configured concurrent slots. Queued scans only
-        start once the active pool is empty.
+        start once the active pool is empty, unless ``queued_scans_fill_slots``
+        lets them fill free slots after every pending scan.
         """
 
         limit = max(1, int(max_concurrent_scans))
@@ -158,7 +161,8 @@ class Database:
                 (QUOTA_RETRY_MAX_SECONDS,),
             ).fetchone()
 
-        if active_count == 0 and not admitted:
+        queued_allowed = active_count == 0 or (queued_scans_fill_slots and active_count < limit)
+        if queued_allowed and not admitted:
             admitted = conn.execute(
                 """
             WITH next_scan AS (

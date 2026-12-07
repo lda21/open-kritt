@@ -3405,7 +3405,8 @@ def test_dedupe_anchor_cap_keeps_small_scans_unchanged_and_prefers_related_ancho
 
     assert len(selected) == DEDUPE_MAX_ANCHORS
     ids = [row["id"] for row in selected]
-    assert ids == sorted(ids)
+    given = [row["id"] for row in anchors]
+    assert ids == [anchor_id for anchor_id in given if anchor_id in set(ids)], "kept anchors keep the given order"
     assert {total, total - 1} <= set(ids), "same-file and same-type anchors are always kept"
 
     prompt = build_dedupe_prompt(scan(), selected, targets, total - len(selected))

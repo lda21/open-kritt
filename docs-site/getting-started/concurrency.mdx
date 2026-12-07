@@ -1,0 +1,157 @@
+---
+title: "Concurrency and workload planning"
+description: "How many jobs the engine runs at once, the opt-in adaptive controller, its metrics, and the pre-scan workload estimator."
+---
+
+The engine runs every unit of work (workflow step jobs, post-processing jobs and
+[security assessment](/assessments/overview) jobs) on one pool of worker threads. Each
+unit starts one isolated scan runner container. This page explains what limits how many
+run at once and how to raise those limits safely.
+
+## What bounds concurrency
+
+| Limit | Setting (default) | Needed for correctness? |
+| --- | --- | --- |
+| Worker threads, the host-wide runner cap | `ENGINE_WORKER_COUNT` (`2`), lowered by the memory budget below | No. It is a capacity choice |
+| Memory budget | `ENGINE_MEMORY_RESERVE_GB` (`2`) and `ENGINE_SCAN_RUNNER_MEMORY_RESERVATION_MB` (`1536`): runners = (memory − reserve) ÷ reservation | No. It protects the host |
+| Per-runner hard memory limit | `ENGINE_SCAN_RUNNER_MEMORY_MB` (`1536`) | Yes. Contains one runaway runner |
+| Scans admitted at once | `ENGINE_MAX_CONCURRENT_SCANS` (`1`) | No |
+| Queued scans | wait for an empty active pool unless `ENGINE_QUEUED_SCANS_FILL_SLOTS=true` | No. It is a launch policy |
+| Workers per scan | `ENGINE_MAX_WORKERS_PER_SCAN` (`0` = fair share) | No |
+| Assessment workers | `ENGINE_ASSESSMENT_WORKERS` (`1`) | No |
+| Root model calls per provider account | `ENGINE_WORKERS_PER_ACCOUNT` (`15`) | Protects subscription rate limits |
+| Parallel workspace preparation | `ENGINE_WORKSPACE_SETUP_CONCURRENCY` (`2`, needs a restart) | No. It limits disk I/O bursts |
+| Free disk floor | `ENGINE_MIN_FREE_STORAGE_GB` (`20`) | Yes. Stops new runners before the disk fills |
+
+Some steps are serial by design and stay serial: repeat runs of one task, a depth that
+consumes all outputs of the previous depth, the anchored dedupe and ranker batches of one
+scan's post-processing, and an assessment's stages (each needs the previous stage's
+output) including its ranking batches. Independent jobs inside a depth, post-scripts,
+assessment dedupe, validation and requirements jobs, and different scans all run in
+parallel.
+
+Post-processing batches are formed in a fixed order based on finding content, not on
+the order in which parallel jobs finished. The same findings always form the same batches,
+whatever the number of workers.
+
+## Adaptive concurrency (opt-in)
+
+With the default `ENGINE_CONCURRENCY_MODE=fixed`, nothing changes. Set
+`ENGINE_CONCURRENCY_MODE=adaptive` to let the engine choose how many units run at once,
+between a minimum and the worker cap above. Scan, post-processing and assessment units
+share one host-wide budget. The assessment share is also capped by
+`ENGINE_ASSESSMENT_WORKERS`.
+
+Once per interval the controller:
+
+- **starts slowly**: it begins at the minimum and adds one slot per interval while work is
+  waiting and every slot is busy;
+- **lowers the target by one** while the host or the engine container is under pressure:
+  host CPU busy above the high mark, available memory below the low mark, memory or I/O
+  stall pressure (Linux PSI), or the engine container's own CPU or memory stall pressure,
+  or its memory use at 90% of its limit;
+- **holds** while CPU is above the low mark, recent job latency is 1.5× its baseline, free
+  disk is within 1.5× of the floor, or open database connections are near
+  `max_connections`;
+- **halves the target** on a provider rate-limit, usage-limit or capacity throttle,
+  then holds it for the cooldown and recovers one step per interval. Several throttles
+  within one interval count as one.
+
+A throttle never fails a unit and never changes retries: the existing rate-limit handling
+still defers and resumes the unit. Policy or safety refusals are not throttles; they still
+stop the unit with no retry. If no host metric can be read, the controller uses the
+configured fixed value, but it keeps an active throttle backoff.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `ENGINE_CONCURRENCY_MODE` | `fixed` | `fixed` or `adaptive` |
+| `ENGINE_ADAPTIVE_MIN_WORKERS` | `2` | Lowest host-wide target |
+| `ENGINE_ADAPTIVE_INITIAL_WORKERS` | `0` | Start value; `0` starts at the minimum |
+| `ENGINE_ADAPTIVE_MIN_ASSESSMENT_WORKERS` | `1` | Lowest assessment target |
+| `ENGINE_ADAPTIVE_INTERVAL_SECONDS` | `30` | Decision interval |
+| `ENGINE_ADAPTIVE_CPU_HIGH_PERCENT` | `90` | Host CPU busy above this lowers the target |
+| `ENGINE_ADAPTIVE_CPU_LOW_PERCENT` | `75` | Host CPU busy above this stops growth |
+| `ENGINE_ADAPTIVE_MEMORY_LOW_PERCENT` | `10` | Available memory below this lowers the target |
+| `ENGINE_ADAPTIVE_PRESSURE_HIGH_PERCENT` | `20` | PSI `some avg10` above this lowers the target |
+| `ENGINE_ADAPTIVE_DB_CONNECTIONS_HIGH_PERCENT` | `80` | Open connections above this share of `max_connections` stop growth |
+| `ENGINE_ADAPTIVE_THROTTLE_BACKOFF` | `0.5` | Multiplier applied on a provider throttle |
+| `ENGINE_ADAPTIVE_THROTTLE_COOLDOWN_SECONDS` | `300` | Hold after a throttle |
+| `ENGINE_QUEUED_SCANS_FILL_SLOTS` | `false` | Queued scans fill free scan slots after pending scans |
+| `ENGINE_CONCURRENCY_METRICS_INTERVAL_SECONDS` | `60` | Metrics period; `0` disables |
+
+All of them are live: edit `engine-runtime.env` in the engine data directory or set them
+in `.env`. A mode change takes effect at the end of the current interval.
+
+### Suggested starting values
+
+Measure first: the metrics below show the CPU, memory and throttle behaviour of your own
+jobs. These values assume short jobs that use little CPU and memory, and one subscription
+account.
+
+| Setting | 16 vCPU / 64 GiB | 32 vCPU / 128 GiB |
+| --- | --- | --- |
+| `ENGINE_CONCURRENCY_MODE` | `adaptive` | `adaptive` |
+| `ENGINE_WORKER_COUNT` (runner cap) | `32` | `56` |
+| `ENGINE_ADAPTIVE_MIN_WORKERS` | `4` | `6` |
+| `ENGINE_ADAPTIVE_INTERVAL_SECONDS` | `60` | `60` |
+| `ENGINE_ADAPTIVE_THROTTLE_COOLDOWN_SECONDS` | `600` | `600` |
+| `ENGINE_MAX_CONCURRENT_SCANS` | `8` | `12` |
+| `ENGINE_QUEUED_SCANS_FILL_SLOTS` | `true` | `true` |
+| `ENGINE_MAX_WORKERS_PER_SCAN` | `8` | `8` |
+| `ENGINE_ASSESSMENT_WORKERS` | `8` | `12` |
+| `ENGINE_WORKERS_PER_ACCOUNT` | ≥ runner cap ÷ accounts | ≥ runner cap ÷ accounts |
+| `ENGINE_SCAN_RUNNER_MEMORY_RESERVATION_MB` | `512` | `512` |
+| `ENGINE_SCAN_RUNNER_MEMORY_MB` (hard limit) | `1536` | `1536` |
+| `ENGINE_MEMORY_RESERVE_GB` | `8` | `12` |
+| `ENGINE_WORKSPACE_SETUP_CONCURRENCY` | `6` | `8` |
+| Engine container limit | 4 CPU, 6 GiB | 6 CPU, 10 GiB |
+| Database container limit, `max_connections` | 2 CPU, 2 GiB, `200` | 4 CPU, 4 GiB, `300` |
+
+Each running job holds a Docker client process and its captured output in the engine
+container, and the engine opens a short database connection for each operation. Size the
+engine and database containers with the runner cap. Root model calls above
+`ENGINE_WORKERS_PER_ACCOUNT` wait inside their job, so with one account that value caps
+real provider concurrency.
+
+## Metrics
+
+Every `ENGINE_CONCURRENCY_METRICS_INTERVAL_SECONDS` the engine logs one line
+`concurrency_metrics {json}` and writes the same JSON to `concurrency-status.json` in its
+data directory. The API serves it read-only:
+
+```bash
+curl http://localhost:3002/api/settings/concurrency
+```
+
+The response has `available`, `stale` (older than 10 minutes), `ageSeconds` and `status`,
+which contains:
+
+- `pools.runners` and `pools.assessment`: `mode`, `state` (`fixed`, `starting`, `growing`,
+  `steady`, `holding`, `pressure`, `throttle_backoff`, `fallback_no_metrics`, `disabled`),
+  `reasons`, `target`, `minimum`, `maximum`, `running`, `waiting`, `jobs_per_minute`,
+  recent and baseline latency, `throttle_events` by kind, `backoff_active` and
+  `backoff_remaining_seconds`;
+- `host`: CPU busy share and load per CPU, total and available memory, free disk, PSI
+  stall percentages for CPU, memory and I/O, and the engine container's stall pressure and
+  memory use;
+- `engine_running_units`: running units per scan and per assessment;
+- `queue`: scans by status, running step and post-processing jobs per scan, and pending
+  and running assessment jobs per assessment and stage;
+- `database_connections`: open connections and `max_connections`.
+
+## Workload estimate before a scan
+
+The estimator reads a repository snapshot folder offline and read-only. It skips vendored
+and build-output directories, symbolic links, binary, minified and large files.
+
+```bash
+docker compose exec engine python -m open_kritt_engine.workload_estimate /path/to/snapshot \
+  --per-job-seconds 90 --max-concurrency 16          # add --json for machine-readable output
+```
+
+It reports files and lines of code by language; project, solution and lock files;
+entry points counted from route, controller and handler registrations in common
+ecosystems; and configuration, container, infrastructure-as-code, orchestration and CI
+files. From these it estimates, for each built-in workflow, the units at each depth, a job
+limit with 20% headroom, workers per scan and a rough duration. All figures are
+**estimates**: the real units come from each workflow's inventory step.

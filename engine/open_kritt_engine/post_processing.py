@@ -30,6 +30,7 @@ from .prompting import (
     scan_context,
     scan_revision,
 )
+from .result_ordering import finding_order_key, stable_finding_order
 from .runtime_config import runtime_int
 from .schema import EXTRACTOR_HELPER_FIELD, OutputValidationError, output_schema, validate_payload
 from .workspace import (
@@ -190,8 +191,11 @@ def _vuln_item(row: dict[str, Any], *, include_rank: bool = False, explanation_c
 def dedupe_batch(
     vulnerabilities: list[dict[str, Any]], batch_size: int = BATCH_SIZE
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    anchors = [row for row in vulnerabilities if row.get("dedupe_is_canonical") is True]
-    targets = [row for row in vulnerabilities if row.get("dedupe_is_canonical") is None][:batch_size]
+    # Deterministic-order hook: batches must not depend on job completion order. The anchor
+    # cap is applied to the anchors in that order, so the kept anchors are deterministic too.
+    anchors = stable_finding_order([row for row in vulnerabilities if row.get("dedupe_is_canonical") is True])
+    targets = stable_finding_order([row for row in vulnerabilities if row.get("dedupe_is_canonical") is None])
+    targets = targets[:batch_size]
     return select_dedupe_anchors(anchors, targets), targets
 
 
@@ -207,7 +211,9 @@ def select_dedupe_anchors(
     """Keep every anchor up to ``max_anchors``; above it, keep the most relevant ones.
 
     Relevance: anchors in a file a target names come first, then anchors of a vulnerability
-    type a target names, then the rest, oldest first. The caller reports how many were left out.
+    type a target names, then the rest. Ties keep the order the anchors are given in
+    (``dedupe_batch`` passes them in the completion-order independent order), and the kept
+    anchors are returned in that order. The caller reports how many were left out.
     """
 
     if len(anchors) <= max_anchors:
@@ -215,15 +221,16 @@ def select_dedupe_anchors(
     target_files = {_answer_key(row, "file_path") for row in targets} - {""}
     target_types = {_answer_key(row, "vulnerability_type") for row in targets} - {""}
 
-    def relevance(row: dict[str, Any]) -> tuple[int, int]:
+    def relevance(item: tuple[int, dict[str, Any]]) -> tuple[int, int]:
+        position, row = item
         if _answer_key(row, "file_path") in target_files:
-            return (0, _int(row["id"]))
+            return (0, position)
         if _answer_key(row, "vulnerability_type") in target_types:
-            return (1, _int(row["id"]))
-        return (2, _int(row["id"]))
+            return (1, position)
+        return (2, position)
 
-    selected = sorted(anchors, key=relevance)[:max_anchors]
-    return sorted(selected, key=lambda row: _int(row["id"]))
+    selected = sorted(enumerate(anchors), key=relevance)[:max_anchors]
+    return [row for _, row in sorted(selected, key=lambda item: item[0])]
 
 
 def ranker_batch(
@@ -233,7 +240,7 @@ def ranker_batch(
     anchors = [row for row in canonicals if row.get("bounty_rank") is not None]
     anchors.sort(key=lambda row: (_int(row.get("bounty_rank") or 0), _int(row["id"])))
     targets = [row for row in canonicals if row.get("bounty_rank") is None]
-    targets.sort(key=lambda row: (_int(row.get("rank") or 0), _int(row["id"])))
+    targets.sort(key=finding_order_key)  # deterministic-order hook (not completion order)
     return anchors, targets[:batch_size]
 
 
