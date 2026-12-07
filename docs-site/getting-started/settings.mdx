@@ -49,7 +49,10 @@ many scans can share that capacity, while workers per scan prevents one scan fro
 every slot. With automatic sharing, active scans receive a fair portion of the available
 workers.
 
-Queued scans remain separate from that pool: they start only after active scans finish.
+Queued scans remain separate from that pool: they start only after active scans finish,
+unless `ENGINE_QUEUED_SCANS_FILL_SLOTS=true` lets them fill free slots. For the opt-in
+adaptive mode, concurrency metrics and the workload estimator, see
+[Concurrency and workload planning](/getting-started/concurrency).
 Automatic resume of an entire failed scan remains intentionally unavailable.
 
 Model-call retries do not automatically resume a scan after it reaches the failed

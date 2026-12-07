@@ -22,7 +22,8 @@
           "getting-started/self-hosted-vs-managed",
           "getting-started/installation-and-setup",
           "getting-started/headless-cli",
-          "getting-started/settings"
+          "getting-started/settings",
+        "getting-started/concurrency"
         ]
       },
       {
