@@ -113,6 +113,7 @@
           "assessments/overview",
           "assessments/api-reference",
           "assessments/deterministic-tools",
+          "assessments/campaign-runner",
           "assessments/limitations"
         ]
       }

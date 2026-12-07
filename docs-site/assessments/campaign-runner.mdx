@@ -1,0 +1,230 @@
+---
+title: "Assessment campaigns"
+description: "Run every scan of an internal security assessment and the assessment itself from one command, unattended and resumable."
+---
+
+An **assessment campaign** runs a complete internal security assessment of one repository
+revision: the `external-flow-analysis` workflow and the nine
+[security coverage workflows](/workflows/security-coverage-workflows) as scans of a fixed
+local snapshot, optional [deterministic tool](/assessments/deterministic-tools) output, and
+one [security assessment](/assessments/overview) over all of it.
+
+`scripts/assessment-campaign/run-campaign.mjs` drives the whole campaign through the HTTP
+API from one JSON file. It can run unattended for days: every step is checkpointed, so
+running the same command again resumes where it stopped and never creates a second scan,
+assessment or tool upload. It needs Node.js 20 or later and nothing else.
+
+## Before any source code is sent to a model provider
+
+The scans send the snapshot's contents to the model provider you configure. Before you start
+a campaign, make sure that:
+
+- the owner of the code has authorized this assessment, in writing, including that the code
+  is sent to **this** provider under **this** account or API key;
+- the provider's terms for that account (data retention, training on inputs, processing
+  region, sub-processors) are acceptable for the code's classification, and any data
+  processing agreement your organization requires is in place;
+- any cyber access program you select (for example `daybreak_blue`) is approved for this
+  use and this code;
+- the snapshot contains no credentials or personal data that must not leave your network
+  (review it before the run; the snapshot script only exports files tracked at the commit);
+- the instance is isolated as you intend: web tools disabled for scan agents, scan egress
+  restricted to the provider, and a cyber-safety retry count of `0` so that refused requests
+  are never resent. The runner checks the settings the API reports (see
+  [`requiredSettings`](#campaign-file)) but cannot see network isolation.
+
+## End to end
+
+<Steps>
+  <Step title="Snapshot the revision">
+    Export one commit as an immutable folder under `LOCAL_REPOS_PATH`, on a trusted host
+    with your own Git credentials (see
+    [snapshot a checkout](/scans/local-vs-remote#snapshot-a-checkout-from-any-git-host)):
+
+    ```bash
+    node scripts/snapshot-local-repo.mjs --repo /work/orders-service --commit <sha> --out ./local_repos
+    ```
+
+    It prints the folder name (`orders-service@<sha12>`) and writes
+    `orders-service@<sha12>.snapshot.json` next to it. The campaign copies that manifest's
+    commit, tree, origin and archive SHA-256 into every scan's `source_revision` and refuses
+    to start if the folder no longer matches the manifest's file count.
+  </Step>
+  <Step title="Estimate the workload (optional)">
+    If you have a workload estimator, name it in `estimate.command` and add `--estimate` to a
+    dry run. The runner executes it without a shell, with `{snapshotFolder}`,
+    `{snapshotManifest}` and `{snapshotPath}` replaced, and records its exit code and output
+    (parsed when it prints JSON) in `estimate.json` and the campaign summary.
+  </Step>
+  <Step title="Run the deterministic tools (optional)">
+    On a host with network access, against the same snapshot, writing outside it:
+
+    ```bash
+    scripts/security-tools/run-deterministic-tools.sh ./local_repos/orders-service@<sha12> ./tool-output/orders-service
+    ```
+
+    Point `tools.outputDir` at that directory. The campaign uploads every successful output
+    listed in its `manifest.json` after checking each file's SHA-256. For advisory data in
+    the dependencies workflow, convert the SCA output with
+    `scripts/security-tools/sca-to-scan-config.mjs` and set `scans.scaConfigFile`.
+  </Step>
+  <Step title="Write the campaign file">
+    Copy `scripts/assessment-campaign/campaign.example.json` and replace every `REPLACE_`
+    value. See [campaign file](#campaign-file).
+  </Step>
+  <Step title="Dry run">
+    ```bash
+    node scripts/assessment-campaign/run-campaign.mjs campaign.json --dry-run
+    ```
+
+    Runs every preflight check, resolves names to ids, and prints the exact scan and
+    assessment requests. Nothing is created and nothing is written.
+  </Step>
+  <Step title="Run">
+    ```bash
+    node scripts/assessment-campaign/run-campaign.mjs campaign.json
+    ```
+
+    Run it under `nohup`, `tmux` or a service manager. If it stops for any reason (a crash, a
+    reboot, a pause on a limit, `--stop`), run the same command again.
+  </Step>
+  <Step title="Read the outputs">
+    Everything is written to `outputDir`; see [outputs](#outputs).
+  </Step>
+</Steps>
+
+## Phases
+
+| Phase | Name | What happens |
+| --- | --- | --- |
+| 0 | preflight | `GET /api/health`; prints the isolation-relevant settings and refuses to start when one differs from `requiredSettings` (it never changes settings); resolves workflows, the severity ranker, the post-script, the model, access program and account by name; checks the snapshot manifest and folder; reads the tool manifest; runs the estimator with `--estimate`. Runs on every invocation; a resumed campaign must resolve to the same ids it started with. |
+| 1 | scans | Creates one scan per workflow and scope, at most `scans.maxConcurrent` at a time. |
+| 2 | monitor | Polls the scans with backoff, records status, jobs, attempts, incomplete units and timing, and launches waiting scans as slots free. |
+| 3 | tools | Creates the assessment **stopped** over every scan that finished (the API accepts tool output only before an assessment starts), then imports the tool output. |
+| 4 | assessment | Starts the assessment and follows its stages until it completes. |
+| 5 | export | Writes the report, findings, requirements, jobs, tool runs, scans and token usage, then the campaign summary and `SHA256SUMS`. |
+
+`--until <n>` runs phases 0 to n; `--phase <n>` runs only phase n (its predecessors must be
+done). `--status` prints progress without changing anything. `--stop` pauses the
+campaign's running scans (stops queued and rate-limited ones) and stops the assessment; the
+next normal run resumes them.
+
+Every scan carries the neutral [internal-assessment preset](/scans/internal-assessment),
+which the campaign file cannot change: the neutral-mode severity ranker, the **Triage note**
+post-script only, no agent skills, `repeat_runs: 1` and `job_limit_action: "complete"`.
+After creating a scan or the assessment, the runner checks that the API kept these values
+and the configured access program, attacker model and deployment context. If it did not
+(an older API), the scan is stopped or the assessment is left stopped, and the run ends
+with an error instead of producing a report under different settings.
+
+## How the runner handles failures
+
+| Situation | What the runner does |
+| --- | --- |
+| The provider refuses a unit under its safety policy | The engine records the unit as `refused` and the scan continues. The runner lists it; it never retries it. |
+| A scan fails on a provider safety-policy block | Recorded as `policy_blocked`, **never** resumed or resubmitted, and left out of the assessment. With `limits.onPolicyBlock: "continue"` (default) the other scans and the assessment carry on; with `"stop"` the run ends at once with exit code 5 and the next run continues without that scan. Either way the final exit code is 5. |
+| A scan is `rate_limited` (provider rate or usage limit) | Waits: the engine retries by itself. After `limits.maxRateLimitWaitSeconds` of one continuous wait, the run pauses with exit code 4, leaving the scan as it is. Run the command again later. |
+| A scan fails on an account, credit or sign-in limit | The run pauses with exit code 4. Fix the account and run again: the runner then resumes that scan once. |
+| A scan fails for a transient reason (network, provider capacity, model process, timeout) | Resumed only when `limits.resumeTransientFailures` is `true`, the API reports the scan as resumable, and it has been resumed fewer than `limits.maxResumesPerScan` times. Otherwise it is recorded as failed and left out of the assessment. |
+| A scan finishes with units not analysed (job limit, failed or refused units) | It joins the assessment and every unit is listed in the summary. |
+| A scan or the assessment is paused or stopped outside the campaign | A paused scan is waited for; a stopped scan is left out; a stopped assessment ends the run with exit code 6. |
+| The assessment fails | A policy block ends the run with exit code 5. A transient failure is resumed under the same rules as scans (`limits.maxAssessmentResumes`); anything else is an error. |
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Complete: every scan finished with complete analysis, the assessment completed, outputs are written. |
+| `3` | Complete with incomplete units: outputs are written, but some scan, unit, tool upload or assessment job was not analysed. The summary lists each one. |
+| `4` | Paused on a provider or account limit. Run the same command again later. |
+| `5` | Stopped on, or completed despite, a provider policy block. |
+| `6` | Stopped by the operator (`--stop`) or by a change outside the campaign. |
+| `1` | Error, for example a failed preflight check. The message names every problem. |
+| `2` | Usage error: bad arguments or an invalid campaign file. |
+
+## Campaign file
+
+Relative paths are resolved against the campaign file's directory.
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `campaignVersion` | required | `1`. |
+| `name` | required | Campaign name, up to 120 characters. |
+| `api.baseUrl` | `http://127.0.0.1:3002` | The only address the runner contacts. |
+| `api.tokenEnv` | none | Name of an environment variable holding a bearer token, for an API behind an authenticating proxy. The token itself is never written in the file, printed or stored. |
+| `api.requestTimeoutSeconds` | `60` | Per request. |
+| `outputDir` | required | State, events and outputs. Must not be inside the snapshot. One output directory is one campaign. |
+| `snapshot.folder` | required | The folder name under `LOCAL_REPOS_PATH`, for example `orders-service@3f2a9c1d0b7e`. |
+| `snapshot.manifest` | required | Path of its `.snapshot.json` manifest. |
+| `snapshot.localPath` | none | Path of the folder on this host, to count its files against the manifest. |
+| `workflows` | required | Workflow names, resolved to ids through the API. A missing name fails preflight. |
+| `scopes` | `["full repository"]` | `repo_scope` values. Each workflow runs once per scope, so a list splits a repository per application (include the shared libraries each application uses in its scope; `repo_scope` is advisory). Workflows x scopes is at most 50. |
+| `model.provider`, `model.harness`, `model.model` | required | Checked against `GET /api/model-catalog`. |
+| `model.thinkingEffort`, `model.postProcessingThinkingEffort` | API default | |
+| `model.accessProgram` | none | Codex access program, checked against the catalog. |
+| `model.account` | none | Account label, e-mail or id. Resolved through `GET /api/accounts`; it must exist and be active. Only its opaque id is logged. Scans cannot be pinned to one account; with `model.requireSoleActiveAccount: true` the runner refuses to start while other accounts of the provider are active. |
+| `preset.severityRanker`, `preset.postScript` | `Neutral application security severity`, `Triage note` | Names of a neutral-mode ranker and a neutral post-script. |
+| `scans.jobLimit` | none | `jobLimit` of every scan. |
+| `scans.maxConcurrent` | `1` | Campaign scans running at once. The engine's own `maxConcurrentScans` still applies. |
+| `scans.launchPolicy` | `immediate` | `immediate` or `queue` (see [create a scan](/scans/create)). |
+| `scans.extra` | `{}` | Extra values a workflow requires. |
+| `scans.scaConfigFile`, `scans.scaWorkflows` | none, `["security-coverage-dependencies"]` | Advisory data from `sca-to-scan-config.mjs`, merged into those workflows' configuration. |
+| `context.deployment` | none | Deployment facts, stored as each scan's `configuration.deployment`. |
+| `context.deploymentText` | rendered from `deployment` | The assessment's `deploymentContext`. |
+| `context.attackerModel` | none | The assessment's `attackerModel`. |
+| `assessment.name`, `assessment.asvsLevel`, `assessment.jobLimit`, `assessment.stages` | campaign name, `2`, API default, all on | The assessment's settings. The campaign id is appended to the name. |
+| `assessment.severityRanker` | `preset.severityRanker` | Ranker name for the ranking stage. |
+| `assessment.model` | the scans' model | `{ provider, harness, model, thinkingEffort, accessProgram }`. |
+| `tools.outputDir`, `tools.manifest`, `tools.required` | none, `<outputDir>/manifest.json`, `false` | Deterministic tool output. With `required: true` a failed upload ends the run. |
+| `estimate.command`, `estimate.timeoutSeconds` | none, `600` | Estimator program and arguments, for `--estimate`. |
+| `requiredSettings` | `{}` | Setting name to required value, for example `{"disableScanWebTools": true, "cyberSafetyRetryCount": 0}`. Preflight refuses to start on any difference. |
+| `limits.maxRateLimitWaitSeconds` | `21600` | Longest continuous wait on a provider limit before pausing. |
+| `limits.maxStallSeconds` | none | Pause when a scan or the assessment shows no progress this long. |
+| `limits.resumeTransientFailures`, `limits.maxResumesPerScan`, `limits.maxAssessmentResumes` | `false`, `1`, `1` | Automatic resume of transient failures. |
+| `limits.onPolicyBlock` | `continue` | `continue` or `stop`. |
+| `polling.initialSeconds`, `polling.maxSeconds`, `polling.factor` | `15`, `300`, `1.5` | Poll interval, growing while nothing changes. |
+
+The snapshot, workflows, scopes, model, preset and job limit define the campaign: changing
+them for an existing `outputDir` is refused. Limits, polling and the assessment settings can
+change between runs (assessment settings only until the assessment exists).
+
+## Outputs
+
+| File | Content |
+| --- | --- |
+| `campaign-summary.json`, `campaign-summary.md` | Outcome, the immutable revision (commit, tree, archive and manifest SHA-256), resolved ids, a timeline per phase and per run, per-scan duration, jobs, attempts, incomplete and refused units, throttle waits, resumes and token usage, assessment stages with job counts, attempts and run time, tool imports, and everything that was **not analysed**. |
+| `exports/assessment-report.json`, `exports/assessment-report.md` | The assessment report. |
+| `exports/findings.json`, `exports/requirements.json`, `exports/assessment-jobs.json`, `exports/tool-runs.json`, `exports/assessment.json` | Every page of each list, and the assessment with its counts. |
+| `exports/scans.json`, `exports/usage.json` | Each scan's final state, and token usage summed from the [job audit trail](/scan-results/job-audit-logs). |
+| `SHA256SUMS` | SHA-256 of every exported file and of the summary. |
+| `campaign-events.jsonl` | One JSON line per event; stdout shows the same events as one line each (`--json` prints the JSON lines). |
+| `campaign-state.json` | The checkpointed state the runner resumes from. Written atomically. |
+| `estimate.json` | The estimator's result, with `--estimate`. |
+
+Account labels and e-mail addresses seen in the accounts API, and the API token, are
+removed from everything the runner writes; logs also remove anything shaped like an e-mail
+address.
+
+## What the runner cannot detect or control
+
+- **Which account served a job.** The engine chooses among the provider's active accounts.
+- **Network isolation.** Egress proxies and allowlists are not visible through the API.
+- **Snapshot content.** The folder is compared with its manifest by file count; an edit that
+  keeps the count is not detected. Keep `LOCAL_REPOS_PATH` read-only for other users.
+- **Exact timings.** Throttle waits and stage durations are observed by polling; the
+  engine-reported job run time is exact.
+- **Token usage** that a harness does not report, or that an API version without job audit
+  events cannot return.
+- **What a static assessment cannot show**: see [limitations](/assessments/limitations).
+
+## API endpoints used
+
+`GET /api/health`, `GET /api/settings`, `GET /api/workflows`, `GET /api/severity-rankers`,
+`GET /api/post-scripts`, `GET /api/model-catalog`, `GET /api/accounts`,
+`GET /api/local-repos`, `GET /api/local-repos/:name/stats`, `GET|POST /api/scans`,
+`GET|PATCH /api/scans/:id`, `GET /api/scans/:id/audit-events`, `GET|POST /api/assessments`,
+`GET|PATCH /api/assessments/:id`, `GET|POST /api/assessments/:id/tool-runs`,
+`GET /api/assessments/:id/findings`, `/requirements`, `/jobs`, `/audit-events` and
+`/report?format=json|markdown`.
+
+Next: [limitations](/assessments/limitations).
