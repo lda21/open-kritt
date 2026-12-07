@@ -683,22 +683,212 @@ router.get('/:id/export', async (req, res, next) => {
   }
 });
 
+/**
+ * Validate a scan create request and check its model selections against the
+ * catalogs (outside any transaction). Returns what insertScan needs.
+ */
+export async function prepareScanCreate(body) {
+  const valid = validateScan(body, { localNames: localRepoNames() });
+  await assertModelSelectionAvailable(valid);
+  await assertSelectionAvailable(assertModelSelectionAvailable, valid.postProcessingSelection, 'post_processing');
+  const codexAccessProgram = validateCodexAccessProgram(body, valid.configuration);
+  await assertCodexAccessProgramAvailable(
+    codexAccessProgram,
+    scanModelSelections({
+      main: valid,
+      postProcessing: valid.postProcessingSelection,
+      modelOverrides: valid.modelOverrides,
+    }),
+    { getCatalog: (provider) => prisma.modelCatalog.findUnique({ where: { provider } }) }
+  );
+  // Access-program keys are never taken from the raw configuration: only the
+  // value validated against the catalog above is stored.
+  const configurationObject = withoutCodexAccessProgram(valid.configuration);
+  const configuredPostScriptIds = [
+    ...new Set(
+      [
+        `${valid.postScriptId}`,
+        ...(Array.isArray(configurationObject.post_script_ids)
+          ? configurationObject.post_script_ids
+          : Array.isArray(configurationObject.post_scripts)
+            ? configurationObject.post_scripts
+            : []
+        ).map((id) => `${id}`),
+      ].filter((id) => id.trim() !== '')
+    ),
+  ];
+  const invalidPostScriptIds = configuredPostScriptIds.filter((id) => !/^\d+$/.test(id));
+  const queryPostScriptIds = configuredPostScriptIds.filter((id) => /^\d+$/.test(id));
+  const requestedAgentSkills =
+    body?.agentSkillIds ??
+    body?.agent_skill_ids ??
+    configurationObject.agent_skill_ids ??
+    configurationObject.agent_skills ??
+    [];
+  const configuredAgentSkillIds = [
+    ...new Set(
+      (Array.isArray(requestedAgentSkills)
+        ? requestedAgentSkills
+        : typeof requestedAgentSkills === 'string'
+          ? requestedAgentSkills.split(',')
+          : []
+      )
+        .map((item) => (item && typeof item === 'object' ? item.id : item))
+        .map((id) => `${id}`.trim())
+        .filter(Boolean)
+    ),
+  ];
+  const invalidAgentSkillIds = configuredAgentSkillIds.filter((id) => !/^\d+$/.test(id));
+  const queryAgentSkillIds = configuredAgentSkillIds.filter((id) => /^\d+$/.test(id));
+
+  return {
+    valid,
+    codexAccessProgram,
+    configurationObject,
+    configuredPostScriptIds,
+    invalidPostScriptIds,
+    queryPostScriptIds,
+    configuredAgentSkillIds,
+    invalidAgentSkillIds,
+    queryAgentSkillIds,
+  };
+}
+
+/** Insert a prepared scan with the given status inside a transaction (workflow, post-script and skill checks). */
+export async function insertScan(tx, prepared, status) {
+  const {
+    valid,
+    codexAccessProgram,
+    configurationObject,
+    configuredPostScriptIds,
+    invalidPostScriptIds,
+    queryPostScriptIds,
+    configuredAgentSkillIds,
+    invalidAgentSkillIds,
+    queryAgentSkillIds,
+  } = prepared;
+  await lockScanConfigurationResources(tx, {
+    workflowId: BigInt(valid.workflowId),
+    postScriptIds: queryPostScriptIds.map((id) => BigInt(id)),
+    agentSkillIds: queryAgentSkillIds.map((id) => BigInt(id)),
+  });
+  const [workflow, postScripts, agentSkills] = await Promise.all([
+    tx.workflow.findUnique({ where: { id: BigInt(valid.workflowId) } }),
+    tx.postScript.findMany({ where: { id: { in: queryPostScriptIds.map((id) => BigInt(id)) } } }),
+    tx.agentSkill.findMany({ where: { id: { in: queryAgentSkillIds.map((id) => BigInt(id)) } } }),
+  ]);
+  const postScriptMap = new Map(postScripts.map((ps) => [ps.id.toString(), ps]));
+  const agentSkillMap = new Map(agentSkills.map((skill) => [skill.id.toString(), skill]));
+  const missingPostScriptIds = queryPostScriptIds.filter((id) => !postScriptMap.has(id));
+  const missingAgentSkillIds = queryAgentSkillIds.filter((id) => !agentSkillMap.has(id));
+  const postScript = postScriptMap.get(`${valid.postScriptId}`);
+  const errors = [];
+  if (!workflow) errors.push({ field: 'workflowId', message: 'Workflow does not exist.' });
+  if (!postScript) errors.push({ field: 'postScriptId', message: 'Post-script does not exist.' });
+  if (invalidPostScriptIds.length)
+    errors.push({
+      field: 'postScriptIds',
+      message: `Post-script id(s) are invalid: ${invalidPostScriptIds.join(', ')}.`,
+    });
+  if (missingPostScriptIds.length)
+    errors.push({
+      field: 'postScriptIds',
+      message: `Post-script(s) do not exist: ${missingPostScriptIds.join(', ')}.`,
+    });
+  if (invalidAgentSkillIds.length)
+    errors.push({
+      field: 'agentSkillIds',
+      message: `Agent skill id(s) are invalid: ${invalidAgentSkillIds.join(', ')}.`,
+    });
+  if (missingAgentSkillIds.length)
+    errors.push({
+      field: 'agentSkillIds',
+      message: `Agent skill(s) do not exist: ${missingAgentSkillIds.join(', ')}.`,
+    });
+  if (errors.length) throw new ValidationError(errors);
+
+  // The selected workflow and post-scripts declare which extra.<key> values
+  // their prompts expect. Derive workflow keys from the steps (authoritative)
+  // unioned with the stored array, so this also supports workflows saved before
+  // the extra field existed. Every selected-config key must be supplied.
+  const wfSteps = workflow.stepIds?.length
+    ? await tx.step.findMany({ where: { id: { in: workflow.stepIds } }, select: { content: true, depth: true } })
+    : [];
+  validateModelOverrides(valid.modelOverrides, { allowedDepths: wfSteps.map((step) => step.depth) });
+  await assertModelOverridesAvailable(valid.modelOverrides, transactionModelAvailabilityChecker(tx));
+  const selectedPostScripts = queryPostScriptIds.map((id) => postScriptMap.get(id));
+  const expectedExtra = requiredScanExtraKeys(workflow, wfSteps, selectedPostScripts);
+  const providedExtra = valid.extra && typeof valid.extra === 'object' ? valid.extra : {};
+  const missingExtra = expectedExtra.filter((k) => {
+    const v = providedExtra[k];
+    return v === undefined || v === null || (typeof v === 'string' && v.trim() === '');
+  });
+  if (missingExtra.length) {
+    throw new ValidationError(
+      missingExtra.map((k) => ({
+        field: `extra.${k}`,
+        message: `Extra value "${k}" is required by the selected workflow or post-scripts.`,
+      }))
+    );
+  }
+  // Keep only the keys the selected workflow and post-scripts expect.
+  const extra = {};
+  for (const k of expectedExtra) extra[k] = providedExtra[k];
+
+  // Structured dependencies for the engine; the legacy text[] keeps the addresses/names.
+  const dependenciesDetail = valid.dependencies.map((d) => ({
+    kind: d.kind,
+    repo_full: d.repoFull,
+    commit_sha: d.commitSha,
+  }));
+
+  return tx.scan.create({
+    data: {
+      workflowId: workflow.id,
+      postScriptId: postScript.id,
+      repoFull: valid.repoFull,
+      repoKind: valid.repoKind,
+      commitSha: valid.commitSha,
+      repoScope: valid.repoScope,
+      dependencies: valid.dependencies.map((d) => d.repoFull),
+      dependenciesDetail,
+      agentSkillIds: queryAgentSkillIds.map((id) => BigInt(id)),
+      configuration: {
+        ...configurationObject,
+        post_script_ids: configuredPostScriptIds,
+        agent_skill_ids: configuredAgentSkillIds,
+        post_processing_thinking_effort: valid.postProcessingThinkingEffort,
+        ...(codexAccessProgram ? { [CODEX_ACCESS_PROGRAM_KEY]: codexAccessProgram } : {}),
+        ...(valid.postProcessingModelOverride
+          ? {
+              post_processing_model: valid.postProcessingSelection.model,
+              post_processing_model_provider: valid.postProcessingSelection.modelProvider,
+              post_processing_harness: valid.postProcessingSelection.harness,
+            }
+          : {}),
+      },
+      model: valid.model,
+      modelProvider: valid.modelProvider,
+      harness: valid.harness,
+      thinkingEffort: valid.thinkingEffort,
+      modelOverrides: valid.modelOverrides,
+      severityRanker: valid.severityRanker,
+      severityRankerMode: valid.severityRankerMode,
+      status,
+      jobLimit: valid.jobLimit,
+      // Legacy JSON column retained for existing schema compatibility; scan columns are authoritative.
+      config: {},
+      // scopes must include files, lines.
+      scopes: { files: [], lines: [] },
+      extra: expectedExtra.length ? extra : null,
+    },
+  });
+}
+
 // POST /api/scans — create a scan now or place it behind active scans.
 router.post('/', async (req, res, next) => {
   try {
-    const valid = validateScan(req.body, { localNames: localRepoNames() });
-    await assertModelSelectionAvailable(valid);
-    await assertSelectionAvailable(assertModelSelectionAvailable, valid.postProcessingSelection, 'post_processing');
-    const codexAccessProgram = validateCodexAccessProgram(req.body, valid.configuration);
-    await assertCodexAccessProgramAvailable(
-      codexAccessProgram,
-      scanModelSelections({
-        main: valid,
-        postProcessing: valid.postProcessingSelection,
-        modelOverrides: valid.modelOverrides,
-      }),
-      { getCatalog: (provider) => prisma.modelCatalog.findUnique({ where: { provider } }) }
-    );
+    const prepared = await prepareScanCreate(req.body);
     const activeScanCount = await prisma.scan.count({ where: { status: { in: ACTIVE_SCAN_STATUSES } } });
     const launchDecision = scanLaunchDecision(req.body, activeScanCount);
     if (launchDecision.kind === 'choice-required') {
@@ -714,164 +904,7 @@ router.post('/', async (req, res, next) => {
       });
     }
 
-    // Access-program keys are never taken from the raw configuration: only the
-    // value validated against the catalog above is stored.
-    const configurationObject = withoutCodexAccessProgram(valid.configuration);
-    const configuredPostScriptIds = [
-      ...new Set(
-        [
-          `${valid.postScriptId}`,
-          ...(Array.isArray(configurationObject.post_script_ids)
-            ? configurationObject.post_script_ids
-            : Array.isArray(configurationObject.post_scripts)
-              ? configurationObject.post_scripts
-              : []
-          ).map((id) => `${id}`),
-        ].filter((id) => id.trim() !== '')
-      ),
-    ];
-    const invalidPostScriptIds = configuredPostScriptIds.filter((id) => !/^\d+$/.test(id));
-    const queryPostScriptIds = configuredPostScriptIds.filter((id) => /^\d+$/.test(id));
-    const requestedAgentSkills =
-      req.body?.agentSkillIds ??
-      req.body?.agent_skill_ids ??
-      configurationObject.agent_skill_ids ??
-      configurationObject.agent_skills ??
-      [];
-    const configuredAgentSkillIds = [
-      ...new Set(
-        (Array.isArray(requestedAgentSkills)
-          ? requestedAgentSkills
-          : typeof requestedAgentSkills === 'string'
-            ? requestedAgentSkills.split(',')
-            : []
-        )
-          .map((item) => (item && typeof item === 'object' ? item.id : item))
-          .map((id) => `${id}`.trim())
-          .filter(Boolean)
-      ),
-    ];
-    const invalidAgentSkillIds = configuredAgentSkillIds.filter((id) => !/^\d+$/.test(id));
-    const queryAgentSkillIds = configuredAgentSkillIds.filter((id) => /^\d+$/.test(id));
-
-    const created = await prisma.$transaction(async (tx) => {
-      await lockScanConfigurationResources(tx, {
-        workflowId: BigInt(valid.workflowId),
-        postScriptIds: queryPostScriptIds.map((id) => BigInt(id)),
-        agentSkillIds: queryAgentSkillIds.map((id) => BigInt(id)),
-      });
-      const [workflow, postScripts, agentSkills] = await Promise.all([
-        tx.workflow.findUnique({ where: { id: BigInt(valid.workflowId) } }),
-        tx.postScript.findMany({ where: { id: { in: queryPostScriptIds.map((id) => BigInt(id)) } } }),
-        tx.agentSkill.findMany({ where: { id: { in: queryAgentSkillIds.map((id) => BigInt(id)) } } }),
-      ]);
-      const postScriptMap = new Map(postScripts.map((ps) => [ps.id.toString(), ps]));
-      const agentSkillMap = new Map(agentSkills.map((skill) => [skill.id.toString(), skill]));
-      const missingPostScriptIds = queryPostScriptIds.filter((id) => !postScriptMap.has(id));
-      const missingAgentSkillIds = queryAgentSkillIds.filter((id) => !agentSkillMap.has(id));
-      const postScript = postScriptMap.get(`${valid.postScriptId}`);
-      const errors = [];
-      if (!workflow) errors.push({ field: 'workflowId', message: 'Workflow does not exist.' });
-      if (!postScript) errors.push({ field: 'postScriptId', message: 'Post-script does not exist.' });
-      if (invalidPostScriptIds.length)
-        errors.push({
-          field: 'postScriptIds',
-          message: `Post-script id(s) are invalid: ${invalidPostScriptIds.join(', ')}.`,
-        });
-      if (missingPostScriptIds.length)
-        errors.push({
-          field: 'postScriptIds',
-          message: `Post-script(s) do not exist: ${missingPostScriptIds.join(', ')}.`,
-        });
-      if (invalidAgentSkillIds.length)
-        errors.push({
-          field: 'agentSkillIds',
-          message: `Agent skill id(s) are invalid: ${invalidAgentSkillIds.join(', ')}.`,
-        });
-      if (missingAgentSkillIds.length)
-        errors.push({
-          field: 'agentSkillIds',
-          message: `Agent skill(s) do not exist: ${missingAgentSkillIds.join(', ')}.`,
-        });
-      if (errors.length) throw new ValidationError(errors);
-
-      // The selected workflow and post-scripts declare which extra.<key> values
-      // their prompts expect. Derive workflow keys from the steps (authoritative)
-      // unioned with the stored array, so this also supports workflows saved before
-      // the extra field existed. Every selected-config key must be supplied.
-      const wfSteps = workflow.stepIds?.length
-        ? await tx.step.findMany({ where: { id: { in: workflow.stepIds } }, select: { content: true, depth: true } })
-        : [];
-      validateModelOverrides(valid.modelOverrides, { allowedDepths: wfSteps.map((step) => step.depth) });
-      await assertModelOverridesAvailable(valid.modelOverrides, transactionModelAvailabilityChecker(tx));
-      const selectedPostScripts = queryPostScriptIds.map((id) => postScriptMap.get(id));
-      const expectedExtra = requiredScanExtraKeys(workflow, wfSteps, selectedPostScripts);
-      const providedExtra = valid.extra && typeof valid.extra === 'object' ? valid.extra : {};
-      const missingExtra = expectedExtra.filter((k) => {
-        const v = providedExtra[k];
-        return v === undefined || v === null || (typeof v === 'string' && v.trim() === '');
-      });
-      if (missingExtra.length) {
-        throw new ValidationError(
-          missingExtra.map((k) => ({
-            field: `extra.${k}`,
-            message: `Extra value "${k}" is required by the selected workflow or post-scripts.`,
-          }))
-        );
-      }
-      // Keep only the keys the selected workflow and post-scripts expect.
-      const extra = {};
-      for (const k of expectedExtra) extra[k] = providedExtra[k];
-
-      // Structured dependencies for the engine; the legacy text[] keeps the addresses/names.
-      const dependenciesDetail = valid.dependencies.map((d) => ({
-        kind: d.kind,
-        repo_full: d.repoFull,
-        commit_sha: d.commitSha,
-      }));
-
-      return tx.scan.create({
-        data: {
-          workflowId: workflow.id,
-          postScriptId: postScript.id,
-          repoFull: valid.repoFull,
-          repoKind: valid.repoKind,
-          commitSha: valid.commitSha,
-          repoScope: valid.repoScope,
-          dependencies: valid.dependencies.map((d) => d.repoFull),
-          dependenciesDetail,
-          agentSkillIds: queryAgentSkillIds.map((id) => BigInt(id)),
-          configuration: {
-            ...configurationObject,
-            post_script_ids: configuredPostScriptIds,
-            agent_skill_ids: configuredAgentSkillIds,
-            post_processing_thinking_effort: valid.postProcessingThinkingEffort,
-            ...(codexAccessProgram ? { [CODEX_ACCESS_PROGRAM_KEY]: codexAccessProgram } : {}),
-            ...(valid.postProcessingModelOverride
-              ? {
-                  post_processing_model: valid.postProcessingSelection.model,
-                  post_processing_model_provider: valid.postProcessingSelection.modelProvider,
-                  post_processing_harness: valid.postProcessingSelection.harness,
-                }
-              : {}),
-          },
-          model: valid.model,
-          modelProvider: valid.modelProvider,
-          harness: valid.harness,
-          thinkingEffort: valid.thinkingEffort,
-          modelOverrides: valid.modelOverrides,
-          severityRanker: valid.severityRanker,
-          severityRankerMode: valid.severityRankerMode,
-          status: launchDecision.status,
-          jobLimit: valid.jobLimit,
-          // Legacy JSON column retained for existing schema compatibility; scan columns are authoritative.
-          config: {},
-          // scopes must include files, lines.
-          scopes: { files: [], lines: [] },
-          extra: expectedExtra.length ? extra : null,
-        },
-      });
-    });
+    const created = await prisma.$transaction((tx) => insertScan(tx, prepared, launchDecision.status));
     res.status(201).json(await assembleScan(created));
   } catch (e) {
     next(e);

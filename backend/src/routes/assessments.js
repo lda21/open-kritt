@@ -7,6 +7,20 @@
 import express, { Router } from 'express';
 
 import { prisma } from '../db.js';
+import {
+  combinedDeploymentContext,
+  launchRecord,
+  memberScanBody,
+  memberView,
+  planLaunchAction,
+  storedLaunch,
+  validateLaunchAction,
+  validateLaunchRequest,
+} from '../lib/assessmentLaunch.js';
+import { logger } from '../lib/logger.js';
+import { assembleScans } from '../lib/repo.js';
+import { RepositoryRefError, resolveRepositoryRef } from '../lib/repositoryRefs.js';
+import { insertScan, patchScanIfPresent, prepareScanCreate } from './scans.js';
 import { assertCodexAccessProgramAvailable } from '../lib/codexAccessProgram.js';
 import { assertModelSelectionAvailable } from '../lib/modelSelection.js';
 import { parseJobAuditQuery, serializeJobAuditEvent } from '../lib/jobAudit.js';
@@ -144,12 +158,8 @@ async function reportFlags(ids) {
   return new Set(rows.map((row) => row.id.toString()));
 }
 
-export async function createAssessment(tx, input, { assertAvailable = assertModelSelectionAvailable } = {}) {
-  const scans = await tx.scan.findMany({
-    where: { id: { in: input.scanIds } },
-    select: { id: true, status: true, repoFull: true, commitSha: true, configuration: true },
-  });
-  const target = checkMemberScans(input.scanIds, scans);
+/** Ranker, model and access-program checks shared by both ways of creating an assessment. */
+export async function assertAssessmentReferences(tx, input, { assertAvailable = assertModelSelectionAvailable } = {}) {
   if (input.severityRankerId !== null) {
     const ranker = await tx.severityRanker.findUnique({ where: { id: input.severityRankerId }, select: { id: true } });
     if (!ranker) {
@@ -166,6 +176,15 @@ export async function createAssessment(tx, input, { assertAvailable = assertMode
       getCatalog,
     }
   );
+}
+
+export async function createAssessment(tx, input, { assertAvailable = assertModelSelectionAvailable } = {}) {
+  const scans = await tx.scan.findMany({
+    where: { id: { in: input.scanIds } },
+    select: { id: true, status: true, repoFull: true, commitSha: true, configuration: true },
+  });
+  const target = checkMemberScans(input.scanIds, scans);
+  await assertAssessmentReferences(tx, input, { assertAvailable });
   return tx.securityAssessment.create({
     data: {
       name: input.name,
@@ -184,13 +203,20 @@ export async function createAssessment(tx, input, { assertAvailable = assertMode
   });
 }
 
-export async function changeAssessmentStatus(tx, id, requested) {
+export async function changeAssessmentStatus(tx, id, requestedStatus) {
+  let requested = requestedStatus;
   const existing = await lockAssessment(tx, id);
   if (!existing) return { kind: 'not-found' };
   if (!assessmentTransitionAllowed(existing.status, requested)) {
     return { kind: 'conflict', error: `Cannot change a ${existing.status} assessment to ${requested}.` };
   }
   if (existing.status === requested) return { kind: 'ok', assessment: existing };
+  if (existing.status === 'stopped' && requested === 'pending' && storedLaunch(existing.configuration)) {
+    // An assessment launched with its scans that was stopped before collecting waits for them again;
+    // the engine hands it over once every member scan has completed.
+    const jobs = await tx.assessmentJob.count({ where: { assessmentId: id } });
+    if (jobs === 0) requested = 'waiting_for_scans';
+  }
   if (existing.status === 'failed' && requested === 'pending') {
     // Retry: the failed jobs of the current stage run again, except jobs the
     // provider blocked under its cyber-safety policy. Those stay failed (the
@@ -208,7 +234,11 @@ export async function changeAssessmentStatus(tx, id, requested) {
   }
   const assessment = await tx.securityAssessment.update({
     where: { id },
-    data: { status: requested, updatedAt: new Date(), ...(requested === 'pending' ? { error: null } : {}) },
+    data: {
+      status: requested,
+      updatedAt: new Date(),
+      ...(['pending', 'waiting_for_scans'].includes(requested) ? { error: null } : {}),
+    },
   });
   return { kind: 'ok', assessment };
 }
@@ -265,6 +295,170 @@ export async function deleteAssessment(tx, id) {
   return { kind: 'ok' };
 }
 
+/**
+ * Validate a launch request, pin the revision once and prepare every member scan
+ * (outside any transaction). Returns what insertLaunch needs.
+ */
+export async function prepareLaunch(body, { resolveRef = resolveRepositoryRef, prepareScan = prepareScanCreate } = {}) {
+  const input = validateAssessmentCreate(body, { requireScanIds: false });
+  const launch = validateLaunchRequest(body);
+  let commit = null;
+  if (launch.repository.kind === 'remote') {
+    // Resolve once: every member scan is pinned to this exact commit, never to a moving ref.
+    commit = launch.repository.commit;
+    if (!commit) {
+      try {
+        commit = (
+          await resolveRef(launch.repository.repository, launch.repository.ref, { kind: launch.repository.refKind })
+        ).commit;
+      } catch (error) {
+        if (error instanceof RepositoryRefError) {
+          throw new ValidationError([{ field: 'repository.ref', message: error.message }]);
+        }
+        throw error;
+      }
+    }
+  }
+  const prepared = [];
+  for (const workflowId of launch.workflowIds) {
+    try {
+      prepared.push(await prepareScan(memberScanBody({ launch, workflowId, commit, body })));
+    } catch (error) {
+      if (error instanceof ValidationError) {
+        throw new ValidationError(error.errors.map((item) => ({ ...item, field: `scan.${item.field}` })));
+      }
+      throw error;
+    }
+  }
+  const commits = new Set(prepared.map((item) => item.valid.commitSha));
+  if (commits.size !== 1 || (commit && !commits.has(commit))) {
+    throw new Error('Member scans did not receive one pinned revision.');
+  }
+  input.configuration.deployment_context = combinedDeploymentContext(
+    launch.deploymentText,
+    input.configuration.deployment_context
+  );
+  return { input, launch, commit, prepared };
+}
+
+/** Insert the member scans (pending) and the waiting assessment in one transaction. */
+export async function insertLaunch(
+  tx,
+  { input, launch, commit, prepared },
+  { assertAvailable, insert = insertScan } = {}
+) {
+  const workflows = await tx.workflow.findMany({
+    where: { id: { in: launch.workflowIds.map((id) => BigInt(id)) } },
+    select: { id: true, name: true },
+  });
+  const byId = new Map(workflows.map((workflow) => [workflow.id.toString(), workflow]));
+  const missing = launch.workflowIds.filter((id) => !byId.has(id));
+  if (missing.length) {
+    throw new ValidationError([{ field: 'workflowIds', message: `Workflow(s) do not exist: ${missing.join(', ')}.` }]);
+  }
+  await assertAssessmentReferences(tx, input, assertAvailable ? { assertAvailable } : {});
+  const scans = [];
+  for (const item of prepared) scans.push(await insert(tx, item, 'pending'));
+  const target = checkMemberScans(
+    scans.map((scan) => BigInt(scan.id)),
+    scans,
+    { requireCompleted: false }
+  );
+  return tx.securityAssessment.create({
+    data: {
+      name: input.name,
+      repoFull: target.repoFull,
+      commitSha: target.commitSha,
+      status: 'waiting_for_scans',
+      stage: 'collect',
+      scanIds: scans.map((scan) => BigInt(scan.id)),
+      asvsLevel: input.asvsLevel,
+      configuration: {
+        ...input.configuration,
+        launch: launchRecord({
+          launch,
+          commit,
+          workflows: launch.workflowIds.map((id) => byId.get(id)),
+          scans,
+        }),
+      },
+      model: input.selection.model,
+      modelProvider: input.selection.modelProvider,
+      harness: input.selection.harness,
+      thinkingEffort: input.selection.thinkingEffort,
+    },
+  });
+}
+
+/** Apply a group action (pause, resume, cancel, retry a scan, proceed without a scan) in one transaction. */
+export async function applyLaunchAction(tx, id, { action, scanId }, { patchScan = patchScanIfPresent } = {}) {
+  const existing = await lockAssessment(tx, id);
+  if (!existing) return { kind: 'not-found' };
+  const [scans, jobCount] = await Promise.all([
+    tx.scan.findMany({ where: { id: { in: existing.scanIds } }, select: { id: true, status: true } }),
+    tx.assessmentJob.count({ where: { assessmentId: id } }),
+  ]);
+  const plan = planLaunchAction({ assessment: existing, scans, jobCount, action, scanId });
+  if (plan.kind === 'conflict') return plan;
+  if (plan.kind === 'delegate') return changeAssessmentStatus(tx, id, plan.status);
+  for (const change of plan.scans) {
+    await patchScan(tx, BigInt(change.id), { status: change.status });
+  }
+  const assessment = await tx.securityAssessment.update({
+    where: { id },
+    data: { ...plan.assessment, updatedAt: new Date() },
+  });
+  return { kind: 'ok', assessment };
+}
+
+// Member scans of an assessment with progress, plus the scans it proceeded without.
+async function assessmentMembers(row) {
+  const launch = storedLaunch(row.configuration);
+  const excludedIds = (Array.isArray(launch?.excluded) ? launch.excluded : [])
+    .map((item) => parsePositiveId(item?.scan_id))
+    .filter((value) => value !== null);
+  const ids = [...row.scanIds, ...excludedIds.filter((value) => !row.scanIds.includes(value))];
+  if (!ids.length) return [];
+  try {
+    const scans = await assembleScans(
+      await prisma.scan.findMany({ where: { id: { in: ids } }, orderBy: { id: 'asc' } })
+    );
+    const excluded = new Set(excludedIds.map(String));
+    return scans.map((scan) => memberView(scan, { excluded: excluded.has(String(scan.id)) }));
+  } catch (error) {
+    // Member progress is auxiliary: the assessment itself must still load.
+    logger.warn({ err: { name: error?.name } }, 'loading assessment member scans failed');
+    return null;
+  }
+}
+
+// POST /api/assessments/launch — create the member scans (one per workflow, one pinned commit)
+// and an assessment that starts once they have all completed.
+router.post('/launch', async (req, res, next) => {
+  try {
+    const prepared = await prepareLaunch(req.body);
+    const assessment = await prisma.$transaction((tx) => insertLaunch(tx, prepared), { timeout: 60_000 });
+    res.status(201).json(serializeAssessment(assessment));
+  } catch (e) {
+    next(e);
+  }
+});
+
+// POST /api/assessments/:id/actions — {action: pause|resume|cancel|retry_scan|proceed_without, scanId?}
+router.post('/:id/actions', async (req, res, next) => {
+  try {
+    const id = routeId(req, res);
+    if (id === null) return;
+    const request = validateLaunchAction(req.body);
+    const result = await prisma.$transaction((tx) => applyLaunchAction(tx, id, request), { timeout: 30_000 });
+    if (result.kind === 'not-found') return res.status(404).json({ error: 'Assessment not found.' });
+    if (result.kind === 'conflict') return res.status(409).json({ error: result.error });
+    res.json(serializeAssessment({ ...result.assessment, report: result.assessment.report ? {} : null }));
+  } catch (e) {
+    next(e);
+  }
+});
+
 // POST /api/assessments
 router.post('/', async (req, res, next) => {
   try {
@@ -308,7 +502,7 @@ router.get('/:id', async (req, res, next) => {
     if (id === null) return;
     const row = await prisma.securityAssessment.findUnique({ where: { id }, select: ASSESSMENT_LIST_SELECT });
     if (!row) return res.status(404).json({ error: 'Assessment not found.' });
-    const [withReport, findingGroups, requirementGroups, jobGroups, toolRuns] = await Promise.all([
+    const [withReport, findingGroups, requirementGroups, jobGroups, toolRuns, members] = await Promise.all([
       reportFlags([id]),
       prisma.assessmentFinding.groupBy({
         by: ['validationVerdict', 'isCanonical'],
@@ -327,6 +521,7 @@ router.get('/:id', async (req, res, next) => {
         orderBy: { id: 'asc' },
         select: TOOL_RUN_SELECT,
       }),
+      assessmentMembers(row),
     ]);
     res.json(
       serializeAssessment(
@@ -334,6 +529,7 @@ router.get('/:id', async (req, res, next) => {
         {
           counts: assessmentCounts({ findingGroups, requirementGroups, jobGroups }),
           toolRuns: toolRuns.map(serializeToolRun),
+          members,
         }
       )
     );

@@ -19,6 +19,7 @@ import generationsRouter from './routes/generations.js';
 import accountsRouter from './routes/accounts.js';
 import settingsRouter from './routes/settings.js';
 import assessmentsRouter, { ASSESSMENT_TOOL_RUNS_PATH, assessmentToolRunBodyParser } from './routes/assessments.js';
+import repositoriesRouter from './routes/repositories.js';
 import { ValidationError } from './lib/validation.js';
 
 export function prismaUniqueConflict(error) {
@@ -100,6 +101,7 @@ export function createApp({ env = process.env } = {}) {
   app.use('/api/accounts', accountsRouter);
   app.use('/api/settings', settingsRouter);
   app.use('/api/assessments', assessmentsRouter);
+  app.use('/api/repositories', repositoriesRouter);
 
   // 404 for unknown API routes.
   app.use('/api', (req, res) => res.status(404).json({ error: 'Not found.' }));
