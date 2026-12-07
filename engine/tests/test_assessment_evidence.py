@@ -233,6 +233,25 @@ def test_workspace_listing_skips_vendored_vcs_generated_and_symlinked_entries(wo
     assert list_workspace_files(str(workspace), limit=1) == ["image.bin"]
 
 
+def test_workspace_listing_skips_dotnet_build_output_only_next_to_a_project(tmp_path):
+    root = tmp_path / "ws"
+    for relative in (
+        "src/Api/Api.csproj",
+        "src/Api/Program.cs",
+        "src/Api/bin/Debug/Api.dll",
+        "src/Api/obj/project.assets.json",
+        ".vs/config/applicationhost.config",
+        "TestResults/run.trx",
+        "tools/bin/www",
+        "tools/obj/keep.txt",
+    ):
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x")
+    files = list_workspace_files(str(root))
+    assert sorted(files) == ["src/Api/Api.csproj", "src/Api/Program.cs", "tools/bin/www", "tools/obj/keep.txt"]
+
+
 # ---------------------------------------------------------------------------
 # Search evidence
 # ---------------------------------------------------------------------------

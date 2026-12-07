@@ -62,6 +62,27 @@ CATALOG = load_catalog()
         ("docs/conf.py", "source"),
         ("static/logo.png", "asset"),
         ("data/blob.xyz", "asset"),
+        # .NET / MSBuild build configuration is manifest, not asset or configuration
+        ("Directory.Packages.props", "manifest"),
+        ("src/Directory.Build.props", "manifest"),
+        ("Directory.Build.targets", "manifest"),
+        ("src/Api/packages.lock.json", "manifest"),
+        ("global.json", "manifest"),
+        ("NuGet.Config", "manifest"),
+        ("src/Web/libman.json", "manifest"),
+        ("build/Common.props", "manifest"),
+        ("build/Signing.targets", "manifest"),
+        ("infra/main.bicepparam", "infrastructure"),
+        ("main.bicep", "infrastructure"),
+        # test projects by directory name
+        ("Tests/HomeTests.cs", "test"),
+        ("src/UnitTests/Helpers.cs", "test"),
+        ("src/IntegrationTest/Setup.cs", "test"),
+        ("src/MyApp.Tests/Fixture.cs", "test"),
+        ("src/MyApp.UnitTests/Fixture.cs", "test"),
+        ("src/latest/handler.py", "source"),
+        ("src/contests/handler.py", "source"),
+        ("src/MyApp.Testing/handler.cs", "source"),
     ],
 )
 def test_classify_path(path, category):

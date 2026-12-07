@@ -88,9 +88,22 @@ _MANIFEST_NAMES = frozenset(
         "deno.lock",
         "conanfile.txt",
         "vcpkg.json",
+        # .NET / MSBuild central package and build configuration
+        "directory.packages.props",
+        "directory.build.props",
+        "directory.build.targets",
+        "packages.lock.json",
+        "global.json",
+        "nuget.config",
+        "libman.json",
     }
 )
-_MANIFEST_PATTERNS = (re.compile(r"^requirements[-_.].*\.(txt|in)$"), re.compile(r".*\.(csproj|fsproj|vbproj|nuspec)$"))
+_MANIFEST_PATTERNS = (
+    re.compile(r"^requirements[-_.].*\.(txt|in)$"),
+    re.compile(r".*\.(csproj|fsproj|vbproj|nuspec)$"),
+    # MSBuild property and target files imported into project builds
+    re.compile(r".*\.(props|targets)$"),
+)
 _CI_NAMES = frozenset(
     {
         ".gitlab-ci.yml",
@@ -109,7 +122,7 @@ _CI_DIRECTORIES = (".github/workflows/", ".circleci/", ".buildkite/", ".gitlab/"
 _INFRA_NAMES = frozenset(
     {"dockerfile", "containerfile", "vagrantfile", "procfile", "docker-compose.yml", "docker-compose.yaml"}
 )
-_INFRA_EXTENSIONS = frozenset({".tf", ".tfvars", ".hcl", ".bicep", ".nomad"})
+_INFRA_EXTENSIONS = frozenset({".tf", ".tfvars", ".hcl", ".bicep", ".bicepparam", ".nomad"})
 _INFRA_DIRECTORIES = frozenset(
     {"k8s", "kubernetes", "helm", "charts", "terraform", "infra", "infrastructure", "deploy", "deployment", "ansible"}
 )
@@ -119,6 +132,9 @@ _DOC_DIRECTORIES = frozenset({"docs", "doc", "documentation"})
 _TEST_DIRECTORIES = frozenset(
     {"test", "tests", "__tests__", "spec", "specs", "e2e", "testdata", "fixtures", "__mocks__"}
 )
+# Test project directories such as ``Tests``, ``UnitTests``, ``IntegrationTest`` or ``MyApp.Tests``
+# (path parts are lower-cased before matching).
+_TEST_DIRECTORY_RE = re.compile(r"(^|\.)(unit|integration)?tests?$")
 _TEST_NAME_RE = re.compile(
     r"(^test_.*\.py$|.*_test\.(py|go|rb|exs?)$|.*\.(test|spec)\.[cm]?[jt]sx?$|.*Tests?\.(java|kt|cs)$)"
 )
@@ -170,7 +186,9 @@ def classify_path(path: str) -> str:
         return "ci"
     if name in _MANIFEST_NAMES or any(pattern.match(name) for pattern in _MANIFEST_PATTERNS):
         return "manifest"
-    if any(part in _TEST_DIRECTORIES for part in parts) or _TEST_NAME_RE.match(normalized.rsplit("/", 1)[-1]):
+    if any(part in _TEST_DIRECTORIES or _TEST_DIRECTORY_RE.search(part) for part in parts) or _TEST_NAME_RE.match(
+        normalized.rsplit("/", 1)[-1]
+    ):
         return "test"
     if (
         name in _INFRA_NAMES

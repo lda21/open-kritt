@@ -65,8 +65,14 @@ SKIPPED_DIRECTORIES = frozenset(
         "bower_components",
         "__pycache__",
         ".tox",
+        ".vs",
+        "TestResults",
     }
 )
+# .NET build output (bin/, obj/) is skipped only next to a .NET project file, because
+# bin/ is also a common source directory (for example Node and Ruby executables).
+DOTNET_BUILD_OUTPUT_DIRECTORIES = frozenset({"bin", "obj"})
+DOTNET_PROJECT_EXTENSIONS = (".csproj", ".fsproj", ".vbproj")
 GENERATED_ROOT_FILES = frozenset({"WORKSPACE.json", "WORKSPACE.md"})
 _ELLIPSIS_RE = re.compile(r"\.\.\.|…")
 _SEARCH_WORKER = Path(__file__).resolve().parent / "search_worker.py"
@@ -113,10 +119,13 @@ def list_workspace_files(root: str, *, limit: int = MAX_LISTED_FILES) -> list[st
     out: list[str] = []
     root = os.path.realpath(root)
     for current, directories, files in os.walk(root, followlinks=False):
+        dotnet_project = any(name.lower().endswith(DOTNET_PROJECT_EXTENSIONS) for name in files)
         directories[:] = sorted(
             name
             for name in directories
-            if name not in SKIPPED_DIRECTORIES and not os.path.islink(os.path.join(current, name))
+            if name not in SKIPPED_DIRECTORIES
+            and not (dotnet_project and name in DOTNET_BUILD_OUTPUT_DIRECTORIES)
+            and not os.path.islink(os.path.join(current, name))
         )
         relative_dir = os.path.relpath(current, root)
         for name in sorted(files):
