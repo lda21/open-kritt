@@ -44,6 +44,7 @@ KNOWN_SECRET_ENV_NAMES = frozenset(
     {
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
+        "AZURE_DEVOPS_PAT",
         "CLAUDE_CODE_OAUTH_TOKEN",
         "CODEX_API_KEY",
         "CURSOR_API_KEY",
@@ -70,6 +71,10 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bxai-[A-Za-z0-9_-]{20,}"), REDACTED),
     (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"), REDACTED),
     (re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}"), REDACTED),
+    # Azure DevOps Personal Access Tokens: the 84-character format (with the
+    # "AZDO" signature) and the legacy 52-character base32 format.
+    (re.compile(r"\b[A-Za-z0-9]{76}AZDO[A-Za-z0-9]{4}\b"), REDACTED),
+    (re.compile(r"\b[a-z2-7]{52}\b"), REDACTED),
     (re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}"), REDACTED),
     (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), REDACTED),
     (re.compile(r"\bAIza[0-9A-Za-z_-]{30,}"), REDACTED),
@@ -106,6 +111,36 @@ _QUOTED_PASSWORD_RE = re.compile(
 # Azure shared access signatures: the ``sig`` query parameter of a SAS URL or token.
 _SAS_SIGNATURE_RE = re.compile(r"(?i)(?P<key>(?:^|[?&;\s\"'])sig=)(?P<value>[A-Za-z0-9%/+=_-]{16,})")
 _TRANSCRIPT_LOCK = threading.Lock()
+# Secrets that exist only in engine memory (for example the decrypted Azure DevOps
+# token while a repository is fetched). They are redacted like environment secrets.
+_RUNTIME_SECRET_VALUES: set[str] = set()
+_RUNTIME_SECRET_LOCK = threading.Lock()
+
+
+def register_runtime_secret(*values: str) -> None:
+    """Add in-memory secret values (and nothing else) to every redaction."""
+
+    with _RUNTIME_SECRET_LOCK:
+        for value in values:
+            if isinstance(value, str) and len(value.strip()) >= _MIN_SECRET_VALUE_CHARS:
+                _RUNTIME_SECRET_VALUES.add(value.strip())
+
+
+def runtime_secret_values() -> set[str]:
+    with _RUNTIME_SECRET_LOCK:
+        return set(_RUNTIME_SECRET_VALUES)
+
+
+def redact_runtime_secrets(text: str) -> str:
+    """Replace only registered in-memory secret values (used on model prompts)."""
+
+    if not isinstance(text, str) or not text:
+        return text
+    redacted = text
+    for value in sorted(runtime_secret_values(), key=len, reverse=True):
+        if value in redacted:
+            redacted = redacted.replace(value, REDACTED)
+    return redacted
 
 
 def _shannon_entropy(value: str) -> float:
@@ -152,6 +187,7 @@ def secret_values_from_env(env: Mapping[str, Any] | None, *, include_process_env
     if include_process_env:
         for name in KNOWN_SECRET_ENV_NAMES:
             add(name, os.environ.get(name))
+        values |= runtime_secret_values()
     return values
 
 
@@ -174,7 +210,8 @@ def redact_secrets(text: str, *, secret_values: Iterable[str] = ()) -> str:
     if not text:
         return text or ""
     redacted = text
-    for value in sorted({value for value in secret_values if value}, key=len, reverse=True):
+    values = {value for value in secret_values if value} | runtime_secret_values()
+    for value in sorted(values, key=len, reverse=True):
         if len(value) >= _MIN_SECRET_VALUE_CHARS and value in redacted:
             redacted = redacted.replace(value, REDACTED)
     for pattern, replacement in _SECRET_PATTERNS:

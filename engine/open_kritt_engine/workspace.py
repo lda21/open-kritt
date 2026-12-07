@@ -19,10 +19,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from . import azure_devops
 from .claude_auth import CLAUDE_OAUTH_EXPIRY_ENV, prepare_claude_job_credentials
 from .provider_credentials import job_environment
 from .repository import (
     LOCAL_SNAPSHOT_REVISION,
+    RepoError,
     checkout_repo,
     copy_checkout,
     copy_local_snapshot,
@@ -47,6 +49,7 @@ _PROVIDER_ACCOUNT_GATES: dict[tuple[str, str], "_ProviderAccountGate"] = {}
 _PROVIDER_ACCOUNT_GATES_LOCK = threading.Lock()
 CACHE_READY_FILENAME = ".open-kritt-ready.json"
 CACHE_MARKER_VERSION = 3
+AZURE_DEVOPS_CACHE_KIND = "azure-devops"
 RESERVED_WORKSPACE_ENTRIES = {"WORKSPACE.json", "WORKSPACE.md"}
 LOGGER = logging.getLogger("open_kritt_engine.workspace")
 SCAN_RUNNER_WORKDIR = "/workspace"
@@ -479,6 +482,7 @@ def _prepare_dependency_snapshot_workspace(
                 "alias": alias,
                 "path": dependency_path,
                 "relative_path": alias,
+                **_intake_field(kind, repo_full, dep_cache_checkout),
             }
         )
 
@@ -489,6 +493,7 @@ def _prepare_dependency_snapshot_workspace(
             "requested_commit": requested_commit,
             "commit": checked_out_commit,
             "path": SCAN_RUNNER_WORKDIR,
+            **_intake_field(primary_kind, scan["repo_full"], primary_cache_checkout),
         },
         "dependencies": dependencies,
     }
@@ -549,10 +554,12 @@ def _prepare_dependency_workspace_tree(
     if primary_kind == "local":
         repo_dir, checked_out_commit = copy_local_snapshot(primary_cache_checkout, str(target_dir))
     else:
-        repo_dir, checked_out_commit = copy_checkout(
+        repo_dir = str(target_dir)
+        checked_out_commit = _copy_remote_checkout(
+            primary_kind,
+            scan["repo_full"],
             primary_cache_checkout,
-            str(target_dir),
-            shared=True,
+            repo_dir,
             hardlink=hardlink_worktree,
         )
     _add_timing(timings, "workspace_copy_ms", _elapsed_ms(copy_started))
@@ -582,11 +589,8 @@ def _prepare_dependency_workspace_tree(
         if kind == "local":
             _, dep_commit = copy_local_snapshot(dep_cache_checkout, str(dep_path))
         else:
-            _, dep_commit = copy_checkout(
-                dep_cache_checkout,
-                str(dep_path),
-                shared=True,
-                hardlink=hardlink_worktree,
+            dep_commit = _copy_remote_checkout(
+                kind, repo_full, dep_cache_checkout, str(dep_path), hardlink=hardlink_worktree
             )
         _add_timing(timings, "workspace_copy_ms", _elapsed_ms(copy_started))
         dependency_entries.append(
@@ -598,6 +602,7 @@ def _prepare_dependency_workspace_tree(
                 "alias": alias,
                 "path": str(dep_path),
                 "relative_path": alias,
+                **_intake_field(kind, repo_full, dep_cache_checkout),
             }
         )
 
@@ -608,6 +613,7 @@ def _prepare_dependency_workspace_tree(
             "requested_commit": requested_commit,
             "commit": checked_out_commit,
             "path": repo_dir,
+            **_intake_field(primary_kind, scan["repo_full"], primary_cache_checkout),
         },
         "dependencies": dependency_entries,
     }
@@ -1170,10 +1176,48 @@ def _checkout_scan_repo_to_cache(
 
     if kind == "local":
         repo_dir, checked_out = snapshot_local_repo(repo_full, str(cache_base), os.getenv("LOCAL_REPOS_PATH"))
+    elif _is_azure_devops(kind, repo_full):
+        # Exported files only: no .git, remote URL or credentials are kept.
+        try:
+            repo_dir, checked_out, _report = azure_devops.checkout_to_cache(repo_full, commit_sha, str(cache_base))
+        except azure_devops.AzureDevOpsError as exc:
+            raise RepoError(str(exc)) from exc
+        kind = AZURE_DEVOPS_CACHE_KIND
     else:
         repo_dir, checked_out = checkout_repo(repo_full, commit_sha, str(cache_base), github_token)
     _write_ready_cache_checkout(cache_base, repo_dir, checked_out, kind=kind)
     return repo_dir, checked_out
+
+
+def _is_azure_devops(kind: str, repo_full: str) -> bool:
+    return kind != "local" and azure_devops.looks_like_azure_devops_url(repo_full)
+
+
+def _copy_remote_checkout(kind: str, repo_full: str, source: str, destination: str, *, hardlink: bool) -> str:
+    """Copy a cached remote checkout into a job workspace and return its commit."""
+
+    if _is_azure_devops(kind, repo_full):
+        # Same snapshot copy as local folders (never a .git directory); the
+        # commit comes from the cache, which pinned it.
+        commit = (azure_devops.read_intake_report(source) or {}).get("commit")
+        copy_local_snapshot(source, destination)
+        if not commit:
+            raise RepoError("the Azure DevOps checkout cache is missing its commit record")
+        return commit
+    _, commit = copy_checkout(source, destination, shared=True, hardlink=hardlink)
+    return commit
+
+
+def _intake_field(kind: str, repo_full: str, cache_checkout: str) -> dict[str, Any]:
+    """Azure DevOps only: what was not fetched (submodules, Git LFS files)."""
+
+    if not _is_azure_devops(kind, repo_full):
+        return {}
+    report = azure_devops.read_intake_report(cache_checkout) or {}
+    not_analysed = report.get("not_analysed")
+    if not isinstance(not_analysed, dict):
+        return {}
+    return {"source_intake": {"provider": azure_devops.PROVIDER, "not_analysed": not_analysed}}
 
 
 def _read_ready_cache_checkout(cache_base: Path) -> tuple[str, str] | None:
@@ -1199,6 +1243,14 @@ def _read_ready_cache_checkout(cache_base: Path) -> tuple[str, str] | None:
         if repo_path is not None and isinstance(commit, str) and commit and _path_is_inside(repo_path, cache_base):
             if kind == "local":
                 if commit == LOCAL_SNAPSHOT_REVISION and repo_path.is_dir() and not repo_path.is_symlink():
+                    return str(repo_path), commit
+            elif kind == AZURE_DEVOPS_CACHE_KIND:
+                if (
+                    re.fullmatch(r"[0-9a-f]{40}", commit)
+                    and repo_path.is_dir()
+                    and not repo_path.is_symlink()
+                    and not (repo_path / ".git").exists()
+                ):
                     return str(repo_path), commit
             elif _git_head_commit(repo_path) == commit:
                 return str(repo_path), commit
@@ -1297,9 +1349,11 @@ def _checkout_cache_base(
         repo_digest = hashlib.sha256(str(repo_full or "").encode("utf-8")).hexdigest()[:10]
         scan_part = _safe_alias(str(scan_id)) if scan_id is not None else "unscoped"
         return cache_dir / f"local__scan-{scan_part}__{repo_part}-{repo_digest}@{LOCAL_SNAPSHOT_REVISION}"
+    commit_part = _safe_alias(commit_sha or "HEAD")
+    if azure_devops.is_azure_devops_url(repo_full):
+        return cache_dir / f"{azure_devops.cache_name(repo_full)}@{commit_part}"
     normalized = normalize_repo_full(repo_full).rstrip("/").removesuffix(".git")
     repo_part = _safe_alias(normalized.replace("/", "__"))
-    commit_part = _safe_alias(commit_sha or "HEAD")
     return cache_dir / f"{repo_part}@{commit_part}"
 
 

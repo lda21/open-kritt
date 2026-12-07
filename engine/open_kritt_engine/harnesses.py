@@ -21,6 +21,7 @@ from .codex_access import (
     access_programs_enabled,
     session_evidence,
 )
+from .job_transcripts import redact_runtime_secrets
 from .provider_credentials import provider_environment
 from .schema import EXTRACTOR_HELPER_FIELD
 
@@ -683,7 +684,8 @@ def _run_process(cmd, prompt, cwd, timeout, env=None):
             _prepare_docker_sandbox(process_cmd)
         proc = subprocess.run(
             process_cmd,
-            input=prompt,
+            # In-memory secrets (such as a decrypted repository token) never reach a model.
+            input=redact_runtime_secrets(prompt),
             cwd=cwd,
             env=process_env,
             text=True,
