@@ -14,6 +14,7 @@ from .harnesses import (
     normalize_harness_name,
 )
 from .job_audit import JobAuditTrail, post_process_job_kind
+from .job_transcripts import redact_json_secrets, redact_secrets
 from .model_output_artifacts import record_model_error_output
 from .models import post_processing_model_selection
 from .neutral_ranker import neutral_ranker_batch_for_scan, ranker_batch_size_for_scan
@@ -664,7 +665,7 @@ class PostProcessor:
                     detail = (
                         f"{exc.public_message} Diagnostic: {exc.code}." if isinstance(exc, HarnessError) else str(exc)
                     )
-                    attempt_error = f"attempt {attempt}: {detail}"
+                    attempt_error = redact_secrets(f"attempt {attempt}: {detail}")
                     output = getattr(exc, "output", None) or getattr(result, "output", None)
                     if output is not None:
                         artifact_dir = record_model_error_output(
@@ -901,6 +902,8 @@ class PostProcessor:
                 validator=validator,
                 kind="ranker",
             )
+            # Ranking reasoning is stored and shown to users: mask secret values first.
+            payload = redact_json_secrets(payload)
             if neutral:
                 updates = neutral.updates(payload, rank_run_id=metadata_id, model=selection.model)
             else:
@@ -1062,7 +1065,9 @@ class PostProcessor:
                 kind="post_script",
             )
             rows = validate_payload(payload, schema, multi_output=False)
-            result = rows[0] if rows else {}
+            # Post-script output is stored and shown to users: mask secret values first.
+            payload = redact_json_secrets(payload)
+            result = redact_json_secrets(rows[0]) if rows else {}
             run_time_ms = int((now_utc() - started).total_seconds() * 1000)
             with self.db.connect() as conn:
                 self.db.upsert_vulnerability_enrichment(

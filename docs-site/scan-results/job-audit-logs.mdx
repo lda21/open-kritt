@@ -90,6 +90,19 @@ the engine data directory with file mode `0600`. Secrets are redacted before wri
 the `attempt_finished` event records the transcript's relative path. Redaction is
 pattern-based, so treat transcripts as sensitive files.
 
+### Stored results
+
+Model output that the engine stores is redacted with the same patterns before it is
+written: findings and step results (including the unit inventory that later steps read),
+stub explanations, post-script and ranking output, failed-attempt error messages, and the
+model-error artifacts under `model-error-outputs/`. Besides the formats above, the
+patterns cover connection-string credentials (`Password=`, `Pwd=`, `AccountKey=`,
+`SharedAccessKey=`), quoted settings-file passwords (`"Password": "..."`), Azure SAS
+signatures (`sig=`) and credentials embedded in URLs such as `postgres://user:pass@host`.
+Only the value is replaced with `[REDACTED]`; file paths, line numbers and key names stay,
+so a finding still says where the secret is. Placeholders such as `${DB_PASSWORD}` or
+`{0}` are kept. The stored prompt (`prompt_filled`) is not redacted separately.
+
 ## Query the audit trail
 
 Use the scan's audit-events endpoint. Results are ordered by event id, oldest first.

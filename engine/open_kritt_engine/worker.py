@@ -37,7 +37,14 @@ from .harnesses import (
     validate_scan_runner_configuration,
 )
 from .job_audit import JOB_KIND_STEP, JobAuditTrail
-from .job_transcripts import JOB_TRANSCRIPT_DIR, cleanup_job_transcripts, transcript_retention_seconds
+from .job_transcripts import (
+    JOB_TRANSCRIPT_DIR,
+    cleanup_job_transcripts,
+    redact_json_secrets,
+    redact_secrets,
+    secret_values_from_env,
+    transcript_retention_seconds,
+)
 from .memory_budget import (
     GIB,
     MIB,
@@ -1528,8 +1535,18 @@ class Worker:
                     usage = result.usage
                     codex_session_id = result.codex_session_id
                     payload_stub = bool(result.payload.get("stub"))
-                    stub_explanation = (result.payload.get("stub_explanation") or "").strip() or None
                     rows = validate_payload(result.payload, schema, step.multi_output)
+                    # Model output is stored and shown to users: mask secret values the agent
+                    # copied from the repository or its environment before anything is written.
+                    output_secret_values = secret_values_from_env(getattr(prepared.workspace, "env", None))
+                    rows = redact_json_secrets(rows, secret_values=output_secret_values)
+                    stub_explanation = (
+                        redact_secrets(
+                            (result.payload.get("stub_explanation") or "").strip(),
+                            secret_values=output_secret_values,
+                        )
+                        or None
+                    )
                     audit.attempt_succeeded(attempt, result=result)
                     run_time_ms = int((now_utc() - started).total_seconds() * 1000)
                     with self.db.connect() as conn:
@@ -1597,7 +1614,7 @@ class Worker:
                         last_error = f"{exc.public_message} Diagnostic: {exc.code}."
                     else:
                         last_error = str(exc)
-                    attempt_error = f"attempt {attempt}: {last_error}"
+                    attempt_error = redact_secrets(f"attempt {attempt}: {last_error}")
                     attempt_errors.append(attempt_error)
                     attempt_run_time_ms = int((now_utc() - started).total_seconds() * 1000)
                     with self.db.connect() as conn:
