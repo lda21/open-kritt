@@ -7,7 +7,7 @@ import { Spinner, ErrorState, StatusBadge, Button } from '../components/ui.jsx';
 import { saveBrowserDownload } from '../lib/download.js';
 import { isAssessmentActive, isReportNotReady, stageLabel } from '../lib/assessments.js';
 import { CoverageTab, FindingsTab, RequirementsTab, RunProgress, SummaryTab } from '../components/AssessmentReport.jsx';
-import { LaunchPanel, ToolImport } from '../components/AssessmentControls.jsx';
+import { LaunchPanel, RelaunchButton, ToolImport } from '../components/AssessmentControls.jsx';
 
 const TABS = [
   ['summary', 'Summary'],
@@ -158,11 +158,14 @@ export default function AssessmentDetail() {
             <span>{stageLabel(assessment.stage)}</span>
           </div>
         </div>
-        {hasReport && (
-          <Button variant="ghost" disabled={downloading} onClick={downloadMarkdown}>
-            {downloading ? 'Downloading…' : 'Download Markdown'}
-          </Button>
-        )}
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <RelaunchButton assessment={assessment} />
+          {hasReport && (
+            <Button variant="ghost" disabled={downloading} onClick={downloadMarkdown}>
+              {downloading ? 'Downloading…' : 'Download Markdown'}
+            </Button>
+          )}
+        </div>
       </div>
       {downloadError && (
         <div style={{ marginBottom: 16 }}>

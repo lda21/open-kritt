@@ -167,6 +167,8 @@ export const api = {
       method: 'POST',
       body: { action, ...(scanId ? { scanId } : {}) },
     }),
+  relaunchAssessment: (id, body = {}) =>
+    request(`/assessments/${encodeURIComponent(id)}/relaunch`, { method: 'POST', body }),
   addAssessmentToolRun: (id, body) =>
     request(`/assessments/${encodeURIComponent(id)}/tool-runs`, { method: 'POST', body }),
   assessments: ({ page = 1, pageSize = 12 } = {}) =>

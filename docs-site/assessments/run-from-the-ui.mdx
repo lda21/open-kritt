@@ -84,6 +84,14 @@ The state is stored on the server, so you can close the page and come back.
 - **Cancel** stops every unfinished member scan and the assessment. Completed work is kept,
   and the assessment can be resumed or deleted later.
 
+**Relaunch** (on an assessment launched from this page that is stopped, failed, completed or
+waiting for a decision) creates a new assessment with new member scans on the same pinned
+commit, workflows, deployment context and settings; the original is not changed. The
+confirmation shows the name, revision, workflow count, model and Codex access program: the
+original's program, or **Daybreak Blue** when the original had none and the model offers it.
+The API equivalent is `POST /api/assessments/:id/relaunch` with optional `name` and
+`codex_access_program`.
+
 ## 3. Add deterministic tool results (optional)
 
 Until the assessment starts collecting, the page offers **Deterministic tool results**: pick

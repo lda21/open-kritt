@@ -4,6 +4,7 @@ import {
   assessmentPhase,
   buildExistingPayload,
   buildLaunchPayload,
+  canRelaunch,
   confirmationFor,
   groupScansByRevision,
   neutralPreset,
@@ -11,6 +12,7 @@ import {
   duplicateVersionNames,
   orderedWorkflows,
   portfolioWorkflowIds,
+  relaunchPlan,
   splitWorkflowVersions,
   scanSelectionProblem,
 } from './assessmentLaunch.js';
@@ -198,5 +200,47 @@ describe('workflow versions', () => {
     expect(duplicateVersionNames(list, ['30', '4'])).toEqual([]);
     expect(duplicateVersionNames(list, ['3'])).toEqual([]);
     expect(duplicateVersionNames(list, ['3', '30'])).toEqual(['security-coverage-x']);
+  });
+});
+
+describe('relaunch', () => {
+  const launched = (overrides = {}) => ({
+    id: '7',
+    name: 'Orders',
+    status: 'stopped',
+    model: 'gpt-x',
+    configuration: {
+      codexAccessProgram: null,
+      launch: {
+        revision: { kind: 'remote', ref: 'main', refKind: 'branch', commit: SHA },
+        workflows: [{ workflowId: '1' }, { workflowId: '3' }],
+      },
+    },
+    ...overrides,
+  });
+
+  it('is offered only for launched assessments that are no longer running', () => {
+    for (const status of ['stopped', 'failed', 'completed', 'needs_decision']) {
+      expect(canRelaunch(launched({ status }))).toBe(true);
+    }
+    for (const status of ['waiting_for_scans', 'pending', 'running']) {
+      expect(canRelaunch(launched({ status }))).toBe(false);
+    }
+    expect(canRelaunch(launched({ configuration: { launch: null } }))).toBe(false);
+  });
+
+  it('summarises the relaunch and defaults the access program to Daybreak Blue when offered', () => {
+    expect(relaunchPlan(launched(), ['daybreak_blue'])).toEqual({
+      name: 'Orders (relaunch)',
+      revision: 'main',
+      shortCommit: SHA.slice(0, 12),
+      workflowCount: 2,
+      model: 'gpt-x',
+      codexAccessProgram: 'daybreak_blue',
+    });
+    expect(relaunchPlan(launched(), []).codexAccessProgram).toBe('');
+    const red = launched();
+    red.configuration.codexAccessProgram = 'daybreak_red';
+    expect(relaunchPlan(red, ['daybreak_blue', 'daybreak_red']).codexAccessProgram).toBe('daybreak_red');
   });
 });

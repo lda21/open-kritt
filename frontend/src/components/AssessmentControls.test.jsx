@@ -1,7 +1,14 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router-dom';
 import { describe, expect, it } from 'vitest';
-import { ControlBar, LaunchPanel, MemberScans, ToolImport } from './AssessmentControls.jsx';
+import {
+  ControlBar,
+  LaunchPanel,
+  MemberScans,
+  RelaunchButton,
+  RelaunchSummary,
+  ToolImport,
+} from './AssessmentControls.jsx';
 
 const SHA = 'b'.repeat(40);
 const noop = () => {};
@@ -103,5 +110,31 @@ describe('assessment controls', () => {
     );
     expect(closed).toContain('semgrep');
     expect(closed).toContain('can only be added before');
+  });
+});
+
+describe('relaunch', () => {
+  it('shows the Relaunch button only for launched assessments in a final or stopped state', () => {
+    expect(html(<RelaunchButton assessment={assessment({ status: 'stopped' })} />)).toContain('Relaunch');
+    expect(html(<RelaunchButton assessment={assessment({ status: 'waiting_for_scans' })} />)).toBe('');
+    expect(html(<RelaunchButton assessment={assessment({ status: 'completed', configuration: {} })} />)).toBe('');
+  });
+
+  it('confirms the name, revision, workflow count, model and access program', () => {
+    const markup = html(
+      <RelaunchSummary
+        plan={{
+          name: 'Orders (relaunch)',
+          revision: 'main',
+          shortCommit: SHA.slice(0, 12),
+          workflowCount: 4,
+          model: 'gpt-x',
+          codexAccessProgram: 'daybreak_blue',
+        }}
+      />
+    );
+    for (const text of ['Orders (relaunch)', `main @ ${SHA.slice(0, 12)}`, '>4<', 'gpt-x', 'Daybreak Blue']) {
+      expect(markup).toContain(text);
+    }
   });
 });

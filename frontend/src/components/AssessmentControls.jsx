@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { api, apiErrorMessages } from '../api/client.js';
 import { Button, StatusBadge } from './ui.jsx';
 import { Field, FieldError, Input } from './formControls.jsx';
@@ -9,8 +9,12 @@ import {
   assessmentControls,
   assessmentPhase,
   confirmationFor,
+  canRelaunch,
   isCancelled,
+  relaunchPlan,
 } from '../lib/assessmentLaunch.js';
+import { codexAccessProgramLabel, selectableCodexAccessPrograms } from '../lib/codexAccessPrograms.js';
+import { configuredModelCatalog } from '../lib/modelProviders.js';
 
 const MAX_TOOL_FILE_BYTES = 10 * 1024 * 1024;
 const PHASES = [
@@ -132,6 +136,101 @@ export function useAssessmentAction(assessment, onChanged) {
     <ConfirmDialog confirmation={pending.confirmation} busy={busy} error={error} onConfirm={confirm} onClose={close} />
   ) : null;
   return { ask, dialog };
+}
+
+/** Body of the relaunch confirmation: what the new assessment will use. */
+export function RelaunchSummary({ plan }) {
+  const rows = [
+    ['Name', plan.name],
+    ['Revision', plan.shortCommit ? `${plan.revision} @ ${plan.shortCommit}` : plan.revision],
+    ['Workflows', String(plan.workflowCount)],
+    ['Model', plan.model],
+    ['Access program', codexAccessProgramLabel(plan.codexAccessProgram)],
+  ];
+  return (
+    <>
+      <div style={{ marginBottom: 10 }}>
+        A new assessment with new member scans on the same commit, workflows and settings. This assessment is not
+        changed.
+      </div>
+      <dl style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '4px 12px', margin: 0 }}>
+        {rows.map(([label, value]) => (
+          <div key={label} style={{ display: 'contents' }}>
+            <dt style={{ color: 'var(--text-3)' }}>{label}</dt>
+            <dd className={label === 'Revision' ? 'mono' : undefined} style={{ margin: 0, overflowWrap: 'anywhere' }}>
+              {value}
+            </dd>
+          </div>
+        ))}
+      </dl>
+    </>
+  );
+}
+
+/** "Relaunch": confirm, create a new assessment from this one's stored launch, open it. */
+export function RelaunchButton({ assessment }) {
+  const navigate = useNavigate();
+  const [plan, setPlan] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  if (!canRelaunch(assessment)) return null;
+
+  const open = async () => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    let selectable = [];
+    try {
+      const catalog = configuredModelCatalog(await api.modelCatalog());
+      selectable = selectableCodexAccessPrograms(catalog, {
+        model: assessment.model,
+        model_provider: assessment.modelProvider,
+        harness: assessment.harness,
+      });
+    } catch {
+      // Without the catalog the summary shows the stored program; the server still applies its default.
+    }
+    setPlan(relaunchPlan(assessment, selectable));
+    setBusy(false);
+  };
+  const close = () => {
+    if (!busy) setPlan(null);
+  };
+  const confirm = async () => {
+    if (!plan || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      // Send the program shown so the new assessment uses exactly what was confirmed.
+      const created = await api.relaunchAssessment(assessment.id, { codex_access_program: plan.codexAccessProgram });
+      setPlan(null);
+      navigate(`/assessments/${encodeURIComponent(created.id)}`);
+    } catch (failure) {
+      setError(apiErrorMessages(failure).join(' '));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <Button variant="ghost" disabled={busy && !plan} onClick={open}>
+        Relaunch
+      </Button>
+      {plan && (
+        <ConfirmDialog
+          confirmation={{
+            title: 'Relaunch this assessment?',
+            body: <RelaunchSummary plan={plan} />,
+            confirm: 'Relaunch',
+          }}
+          busy={busy}
+          error={error}
+          onConfirm={confirm}
+          onClose={close}
+        />
+      )}
+    </>
+  );
 }
 
 export function PhaseSteps({ assessment }) {

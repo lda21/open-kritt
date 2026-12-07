@@ -361,3 +361,32 @@ export function confirmationFor(action, assessment, scan = null) {
       return { title: 'Confirm', body: '', confirm: 'Confirm' };
   }
 }
+
+// Assessments that can be relaunched: launched with their scans and no longer running.
+export const RELAUNCHABLE_STATUSES = ['stopped', 'failed', 'completed', 'needs_decision'];
+
+export function canRelaunch(assessment) {
+  return Boolean(assessment?.configuration?.launch) && RELAUNCHABLE_STATUSES.includes(assessment?.status);
+}
+
+export const RELAUNCH_SUFFIX = ' (relaunch)';
+
+/**
+ * What a relaunch will use, mirroring POST /api/assessments/:id/relaunch. The access
+ * program is the original's, else Daybreak Blue when the catalog offers it for the
+ * model, else standard (''). Returns { name, revision, shortCommit, workflowCount,
+ * model, codexAccessProgram }.
+ */
+export function relaunchPlan(assessment, selectablePrograms = []) {
+  const launch = assessment?.configuration?.launch || {};
+  const revision = launch.revision || {};
+  const stored = assessment?.configuration?.codexAccessProgram || '';
+  return {
+    name: `${assessment?.name || `Assessment #${assessment?.id}`}${RELAUNCH_SUFFIX}`,
+    revision: revision.kind === 'local' ? 'local folder (new snapshot)' : revision.ref || 'pinned commit',
+    shortCommit: revision.kind === 'local' ? null : (revision.commit || '').slice(0, 12) || null,
+    workflowCount: (launch.workflows || []).length,
+    model: assessment?.model || '—',
+    codexAccessProgram: stored || (selectablePrograms.includes('daybreak_blue') ? 'daybreak_blue' : ''),
+  };
+}
