@@ -37,6 +37,9 @@ A few keys are meaningful to the engine itself:
   sequential; after the first run, a task sees only its own earlier output for the same
   step and input, then returns new records to append. The accumulated task output feeds
   the next depth. Start with `1`; use `2` or `3` when the extra model cost is worthwhile.
+- **`source_revision`** - `{ "commit", "tree"?, "origin"? }`: the commit a local snapshot was
+  exported from. The API validates it and the engine shows the declared commit to agents; see
+  [snapshot a checkout from any Git host](/scans/local-vs-remote#snapshot-a-checkout-from-any-git-host).
 - **`job_limit_action`** - what happens when the scan's `jobLimit` is used up while analysis
   jobs are still waiting. Omitted (the default), the scan is `stopped` so you can raise the
   limit and resume it. `"complete"` lists the jobs that were not started in

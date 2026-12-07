@@ -436,3 +436,26 @@ def test_copy_cache_tree_refuses_to_publish_incomplete_source(monkeypatch, tmp_p
     workspace_module._copy_cache_tree(source, target)
 
     assert not target.exists()
+
+
+def test_local_snapshot_prompts_show_the_declared_source_revision():
+    from open_kritt_engine.prompting import declared_source_revision, prompt_revision, scan_context
+
+    sha = "3f2a9c1d0b7e5a4c2d1e0f9a8b7c6d5e4f3a2b1c"
+    local = {
+        "repo_full": "orders@3f2a9c1d0b7e",
+        "repo_kind": "local",
+        "commit_sha": "LOCAL_SNAPSHOT",
+        "repo_scope": "full",
+        "configuration": {"source_revision": {"commit": sha.upper(), "origin": "https://git.example.invalid/o/r"}},
+    }
+    assert declared_source_revision(local) == sha
+    assert (
+        scan_context(local)["commit_sha"]
+        == f"LOCAL_SNAPSHOT of commit {sha} (declared in configuration.source_revision)"
+    )
+
+    for configuration in ({}, {"source_revision": {"commit": "not a sha"}}, {"source_revision": "abc1234"}):
+        assert prompt_revision({**local, "configuration": configuration}) == "LOCAL_SNAPSHOT"
+    remote = {**local, "repo_kind": "remote", "commit_sha": "main"}
+    assert prompt_revision(remote) == "main", "remote scans keep their checked-out revision"

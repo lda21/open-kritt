@@ -499,3 +499,35 @@ test('scan serialization exposes the incomplete-unit list only when the engine r
   ]);
   assert.equal(incomplete.analysis_complete, false);
 });
+
+test('scan serialization exposes a declared local source revision', () => {
+  const base = {
+    id: 60n,
+    workflowId: 2n,
+    postScriptId: 4n,
+    repoFull: 'orders@3f2a9c1d0b7e',
+    repoKind: 'local',
+    commitSha: 'LOCAL_SNAPSHOT',
+    repoScope: 'full',
+    dependencies: [],
+    model: 'm',
+    harness: 'codex',
+    status: 'completed',
+    agentSkillIds: [],
+    insertedAt: new Date(),
+    updatedAt: new Date(),
+  };
+  const sha = '3F2A9C1D0B7E5A4C2D1E0F9A8B7C6D5E4F3A2B1C';
+  const serialized = serializeScan({
+    ...base,
+    configuration: { source_revision: { commit: sha, origin: 'https://git.example.invalid/o/r' } },
+  });
+  assert.deepEqual(serialized.sourceRevision, {
+    commit: sha.toLowerCase(),
+    commitShort: '3f2a9c1d0b7e',
+    tree: null,
+    origin: 'https://git.example.invalid/o/r',
+  });
+  assert.equal(serializeScan({ ...base, configuration: {} }).sourceRevision, null);
+  assert.equal(serializeScan({ ...base, configuration: { source_revision: { commit: 'x' } } }).sourceRevision, null);
+});

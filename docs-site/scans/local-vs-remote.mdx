@@ -83,6 +83,52 @@ that point have not been counted or checked for snapshot compatibility.
   targets require a narrowly scoped `GITHUB_TOKEN`.
 </Note>
 
+### Snapshot a checkout from any Git host
+
+Remote targets are GitHub only. For a repository on another host (for example Azure DevOps,
+GitLab or a self-hosted server), clone it yourself on a trusted host with your own
+credentials, then export one commit as a clean, immutable snapshot folder:
+
+```bash
+git clone <your repository URL> /work/orders-service
+git -C /work/orders-service fetch origin <commit-or-branch>
+node scripts/snapshot-local-repo.mjs \
+  --repo /work/orders-service --commit <commit-or-branch> --out ./local_repos
+```
+
+The script needs only Git and Node.js, never contacts a remote and does not handle
+credentials. It:
+
+- resolves the revision to a full commit SHA and exports exactly the files tracked at that
+  commit with `git archive`, so untracked and ignored files (build output such as `bin/` and
+  `obj/`, dependency folders, local settings overrides) and `.git` are never copied;
+- creates `./local_repos/<name>@<first 12 characters of the SHA>` and refuses to overwrite an
+  existing snapshot, so each folder always means one commit;
+- writes `<name>@<sha12>.snapshot.json` next to the folder (outside it, so agents do not
+  read it) with the full commit SHA, the tree hash, the `origin` URL with any credentials
+  removed, the file count and the SHA-256 of the archive;
+- warns when the commit declares submodules (their contents are not exported) or uses Git
+  LFS (LFS files are exported as pointer files).
+
+Select the folder as a local target and copy the printed `source_revision` block into the
+scan's [configuration](/scans/configuration):
+
+```json
+{
+  "source_revision": {
+    "commit": "3f2a9c1d0b7e5a4c2d1e0f9a8b7c6d5e4f3a2b1c",
+    "tree": "9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d0c",
+    "origin": "https://git.example.com/org/project/_git/orders-service"
+  }
+}
+```
+
+The API rejects a `source_revision` whose `commit` is not a hexadecimal SHA or whose `origin`
+contains credentials. The engine cannot verify the declared commit, because a local snapshot
+has no Git metadata; it shows it to agents as `LOCAL_SNAPSHOT of commit <sha> (declared in
+configuration.source_revision)`, and the scan page and API (`sourceRevision`) show it next
+to the local snapshot. The stored `commit_sha` of a local scan stays `LOCAL_SNAPSHOT`.
+
 ## repo_scope
 
 Either way, set **repo_scope** to a short description of what the scan should focus on

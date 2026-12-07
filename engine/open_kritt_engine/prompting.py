@@ -53,10 +53,38 @@ def render_prompt(template: str, context: dict[str, Any]) -> str:
     return REF_RE.sub(repl, template or "")
 
 
+_DECLARED_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+
+
+def declared_source_revision(scan: dict[str, Any]) -> str | None:
+    """The commit a local snapshot was exported from, as declared in ``configuration.source_revision``.
+
+    Local snapshots carry no ``.git``, so the engine cannot verify this value; it is shown to
+    agents as declared by the operator.
+    """
+
+    configuration = scan.get("configuration")
+    source = configuration.get("source_revision") if isinstance(configuration, dict) else None
+    commit = source.get("commit") if isinstance(source, dict) else None
+    if isinstance(commit, str) and _DECLARED_COMMIT_RE.fullmatch(commit.strip()):
+        return commit.strip().lower()
+    return None
+
+
+def prompt_revision(scan: dict[str, Any]) -> str:
+    """Revision text for prompts: the scanned revision, plus the declared source commit of a local snapshot."""
+
+    revision = scan_revision(scan)
+    declared = declared_source_revision(scan) if revision == LOCAL_SNAPSHOT_REVISION else None
+    if declared:
+        return f"{revision} of commit {declared} (declared in configuration.source_revision)"
+    return revision
+
+
 def scan_context(scan: dict[str, Any]) -> dict[str, Any]:
     return {
         "repo_full": scan["repo_full"],
-        "commit_sha": scan_revision(scan),
+        "commit_sha": prompt_revision(scan),
         "repo_scope": scan["repo_scope"],
         "dependencies": scan.get("dependencies") or [],
         "configuration": scan.get("configuration") or {},

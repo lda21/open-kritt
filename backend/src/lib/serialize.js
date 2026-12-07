@@ -292,6 +292,20 @@ const INCOMPLETE_UNIT_STATUSES = new Set(['failed', 'not_started', 'refused']);
 // started at the job limit), recorded in scan.reasoning when workflow analysis ends. Both keys
 // are omitted when the engine has not recorded them (older scans, or a run still in progress):
 // absence means "unknown", not "complete".
+// The commit a local snapshot was exported from, as declared in configuration.source_revision.
+export function scanSourceRevision(configuration) {
+  const source = configuration?.source_revision;
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return null;
+  const commit = typeof source.commit === 'string' ? source.commit.trim().toLowerCase() : '';
+  if (!/^[0-9a-f]{7,64}$/.test(commit)) return null;
+  return {
+    commit,
+    commitShort: commit.slice(0, 12),
+    tree: typeof source.tree === 'string' ? source.tree : null,
+    origin: typeof source.origin === 'string' ? source.origin : null,
+  };
+}
+
 export function scanAnalysisOutcome(reasoning) {
   if (!reasoning || typeof reasoning !== 'object' || !Array.isArray(reasoning.incomplete_units)) return {};
   const units = reasoning.incomplete_units
@@ -402,6 +416,7 @@ export function serializeScan(
     scopes: scan.scopes || {},
     reasoning: scan.reasoning ?? null,
     ...scanAnalysisOutcome(scan.reasoning),
+    sourceRevision: scanSourceRevision(configuration),
     jobLimit: scan.jobLimit ?? null,
     jobsStarted: scan.jobsStarted ?? 0,
     lastResumedAt: scan.lastResumedAt ?? null,

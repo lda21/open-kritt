@@ -78,6 +78,12 @@ export async function loadModelReferences(fetchProviders, fetchCatalog) {
   };
 }
 
+// Local snapshots have no Git metadata; show the commit the operator declared in
+// configuration.source_revision when there is one.
+function localRevisionLabel(scan) {
+  return scan.sourceRevision?.commitShort ? `local snapshot of ${scan.sourceRevision.commitShort}` : 'local snapshot';
+}
+
 export default function ScanDetail() {
   const { id } = useParams();
   const navigate = useNavigate();
@@ -298,7 +304,7 @@ export default function ScanDetail() {
               {Object.keys(scan.modelOverrides || {}).length
                 ? ` · ${Object.keys(scan.modelOverrides).length} depth overrides`
                 : ''}{' '}
-              · {scan.repoKind === 'local' ? 'local snapshot' : `@${scan.commitShort}`}
+              · {scan.repoKind === 'local' ? localRevisionLabel(scan) : `@${scan.commitShort}`}
             </div>
           </div>
           <div className="scan-detail-actions" style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
@@ -478,7 +484,7 @@ export default function ScanDetail() {
           <ScanStat label="Agent skills" value={scan.agentSkillCount || 0} />
           <ScanStat
             label={scan.repoKind === 'local' ? 'Revision' : 'Commit'}
-            value={scan.repoKind === 'local' ? 'local snapshot' : scan.commitShort}
+            value={scan.repoKind === 'local' ? localRevisionLabel(scan) : scan.commitShort}
           />
         </div>
 
