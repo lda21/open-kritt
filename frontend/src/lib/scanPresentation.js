@@ -57,3 +57,10 @@ export function postOutputSummary(vulnerability) {
     ? { label: 'post-script', value: `${sources.length} output${sources.length === 1 ? '' : 's'}` }
     : null;
 }
+
+// Where a scan's code came from: "Azure DevOps", "GitHub" or "local snapshot".
+export function repoSourceLabel(scan) {
+  if (scan?.repoKind === 'local' || scan?.repoProvider === 'local') return 'local snapshot';
+  if (scan?.repoProvider === 'azure-devops') return 'Azure DevOps';
+  return 'GitHub';
+}

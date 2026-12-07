@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 
 import { api, apiErrorMessages } from '../api/client.js';
+import AzureDevOpsSettings from '../components/AzureDevOpsSettings.jsx';
 import { Button, ErrorState, Spinner } from '../components/ui.jsx';
 import { usePageChrome } from '../context/ui.jsx';
 import { runtimeSettingsDraft, runtimeSettingsIssues, runtimeSettingsPatch } from '../lib/runtimeSettings.js';
@@ -257,6 +258,19 @@ export default function Settings() {
             </div>
 
             <RuntimeSettingsFields data={data} draft={draft} issues={issues} saving={saving} onChange={set} />
+          </section>
+
+          <section className="settings-section" id="azure-devops">
+            <div className="settings-section-heading">
+              <div>
+                <h2>Azure DevOps</h2>
+                <p>
+                  Read-only access to Azure Repos for remote scans. The server fetches the selected commit directly from
+                  dev.azure.com; scan runners never receive the token.
+                </p>
+              </div>
+            </div>
+            <AzureDevOpsSettings />
           </section>
 
           <section className="settings-section">

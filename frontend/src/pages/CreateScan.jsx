@@ -5,6 +5,9 @@ import { usePageChrome } from '../context/ui.jsx';
 import { Spinner, ErrorState, Button } from '../components/ui.jsx';
 import Markdown from '../components/Markdown.jsx';
 import SearchSelect from '../components/SearchSelect.jsx';
+// Azure DevOps intake (see AzureDevOpsRevisionPicker): ADO URL support, ref picker, resolved commit.
+import AzureDevOpsRevisionPicker from '../components/AzureDevOpsRevisionPicker.jsx';
+import { looksLikeAzureDevOpsUrl, parseAzureDevOpsUrl } from '../lib/azureDevOps.js';
 import WorkflowModelConfiguration, {
   workflowModelConfigurationForCatalog,
   workflowModelConfigurationIsValid,
@@ -50,12 +53,28 @@ function normalizeGithubRepo(input) {
   }
 }
 
-function isValidRemoteRepo(input) {
+export function isValidRemoteRepo(input) {
+  // Azure DevOps intake: an Azure DevOps URL is valid when it passes the strict URL rules.
+  if (looksLikeAzureDevOpsUrl(input)) return parseAzureDevOpsUrl(input).ok;
   return GITHUB_REPO_RE.test(normalizeGithubRepo(input));
 }
 
+// The repository value sent to the API: canonical Azure DevOps URL or GitHub owner/repo.
+export function normalizeRemoteRepo(input) {
+  if (looksLikeAzureDevOpsUrl(input)) {
+    const parsed = parseAzureDevOpsUrl(input);
+    return parsed.ok ? parsed.canonicalUrl : `${input ?? ''}`.trim();
+  }
+  return normalizeGithubRepo(input);
+}
+
 function formatRemoteRepoInput(input) {
-  return isValidRemoteRepo(input) ? normalizeGithubRepo(input) : input;
+  return isValidRemoteRepo(input) ? normalizeRemoteRepo(input) : input;
+}
+
+export function remoteRepoError(input) {
+  if (looksLikeAzureDevOpsUrl(input)) return parseAzureDevOpsUrl(input).message;
+  return 'Use owner/repo, a GitHub URL or an Azure DevOps URL.';
 }
 
 const blankDependency = () => ({ kind: 'remote', repo_full: '', commit_sha: '' });
@@ -116,6 +135,8 @@ export default function CreateScan() {
     rankerMode: DEFAULT_RANKER_MODE, // used when only custom rules are selected
     jobLimit: '',
   });
+  // Azure DevOps intake: the commit resolved by the revision picker ({ commit, ref, kind } or null).
+  const [azureRevision, setAzureRevision] = useState(null);
   const [saving, setSaving] = useState(false);
   const [pendingScan, setPendingScan] = useState(null);
   const [serverErrors, setServerErrors] = useState([]);
@@ -434,7 +455,17 @@ export default function CreateScan() {
   };
 
   const repoUrlValid = isValidRemoteRepo(form.repoUrl.trim());
-  const targetValid = form.repoKind === 'remote' ? repoUrlValid : !!form.repoLocal;
+  // Azure DevOps intake: the target must be pinned to a resolved 40-hex commit.
+  const azureTarget = form.repoKind === 'remote' && looksLikeAzureDevOpsUrl(form.repoUrl);
+  const azureRepository = azureTarget && repoUrlValid ? normalizeRemoteRepo(form.repoUrl) : '';
+  const azureCommit =
+    azureRepository &&
+    azureRevision?.repository === azureRepository &&
+    /^[0-9a-f]{40}$/.test(azureRevision?.commit || '')
+      ? azureRevision.commit
+      : '';
+  const targetValid =
+    form.repoKind === 'remote' ? repoUrlValid && (!azureTarget || Boolean(azureCommit)) : !!form.repoLocal;
 
   const dependencyEmpty = (dep) => {
     if ((dep.kind || 'remote') === 'local') return !dep.repo_full;
@@ -455,7 +486,7 @@ export default function CreateScan() {
         (dep.kind || 'remote') === 'remote'
           ? {
               kind: 'remote',
-              repo_full: normalizeGithubRepo(dep.repo_full),
+              repo_full: normalizeRemoteRepo(dep.repo_full),
               commit_sha: `${dep.commit_sha || ''}`.trim() || 'HEAD',
             }
           : { kind: 'local', repo_full: dep.repo_full, commit_sha: null }
@@ -533,8 +564,9 @@ export default function CreateScan() {
       postScriptId: selectedPostScriptIds[0],
       agentSkillIds: form.agentSkillIds,
       repo_kind: form.repoKind,
-      repo_full: form.repoKind === 'remote' ? normalizeGithubRepo(form.repoUrl) : form.repoLocal,
-      commit_sha: form.repoKind === 'remote' ? form.commit_sha.trim() || 'HEAD' : undefined,
+      repo_full: form.repoKind === 'remote' ? normalizeRemoteRepo(form.repoUrl) : form.repoLocal,
+      commit_sha:
+        form.repoKind === 'remote' ? (azureTarget ? azureCommit : form.commit_sha.trim() || 'HEAD') : undefined,
       repo_scope: form.repo_scope,
       dependencies: normalizedDependencies(),
       configuration,
@@ -705,20 +737,36 @@ export default function CreateScan() {
                   value={form.repoUrl}
                   onChange={(e) => set({ repoUrl: e.target.value })}
                   onBlur={() => set({ repoUrl: formatRemoteRepoInput(form.repoUrl) })}
-                  placeholder="https://github.com/org/repo"
+                  placeholder="https://github.com/org/repo or https://dev.azure.com/org/project/_git/repo"
                   mono
                   style={{ borderColor: form.repoUrl && !repoUrlValid ? 'var(--fail)' : 'var(--border)' }}
                 />
-                {form.repoUrl && !repoUrlValid && <FieldError>Use owner/repo or a GitHub URL.</FieldError>}
+                {form.repoUrl && !repoUrlValid && <FieldError>{remoteRepoError(form.repoUrl)}</FieldError>}
               </Field>
-              <Field label="commit_sha">
-                <Input
-                  value={form.commit_sha}
-                  onChange={(e) => set({ commit_sha: e.target.value })}
-                  placeholder="HEAD"
-                  mono
-                />
-              </Field>
+              {azureTarget ? (
+                <Field label="revision (Azure DevOps)">
+                  {azureRepository ? (
+                    <AzureDevOpsRevisionPicker
+                      key={azureRepository}
+                      repository={azureRepository}
+                      onResolved={(revision) =>
+                        setAzureRevision(revision ? { ...revision, repository: azureRepository } : null)
+                      }
+                    />
+                  ) : (
+                    <span style={{ fontSize: 12, color: 'var(--text-3)' }}>Enter a valid Azure DevOps URL first.</span>
+                  )}
+                </Field>
+              ) : (
+                <Field label="commit_sha">
+                  <Input
+                    value={form.commit_sha}
+                    onChange={(e) => set({ commit_sha: e.target.value })}
+                    placeholder="HEAD"
+                    mono
+                  />
+                </Field>
+              )}
             </div>
           ) : (
             <div style={{ marginBottom: 12 }}>
@@ -854,7 +902,7 @@ export default function CreateScan() {
                         }}
                       />
                       {dep.repo_full && !isValidRemoteRepo(dep.repo_full) && (
-                        <FieldError>Use owner/repo or a GitHub URL.</FieldError>
+                        <FieldError>{remoteRepoError(dep.repo_full)}</FieldError>
                       )}
                     </Field>
                     <Field label="commit_sha" small>

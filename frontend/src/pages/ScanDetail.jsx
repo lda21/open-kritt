@@ -292,7 +292,7 @@ export default function ScanDetail() {
                   background: scan.repoKind === 'local' ? 'var(--accent-subtle)' : 'var(--run-bg)',
                 }}
               >
-                {(scan.repoKind || 'remote').toUpperCase()}
+                {scan.repoProvider === 'azure-devops' ? 'AZURE DEVOPS' : (scan.repoKind || 'remote').toUpperCase()}
               </span>
               <StatusBadge status={scan.status} reasoning={scan.reasoning} size="sm" />
             </div>
@@ -485,6 +485,7 @@ export default function ScanDetail() {
           <ScanStat
             label={scan.repoKind === 'local' ? 'Revision' : 'Commit'}
             value={scan.repoKind === 'local' ? localRevisionLabel(scan) : scan.commitShort}
+            title={scan.repoKind === 'local' ? undefined : scan.commitSha}
           />
         </div>
 
@@ -2143,7 +2144,7 @@ function interestingDot(intr) {
   };
 }
 
-function ScanStat({ label, value, color = 'var(--text)' }) {
+function ScanStat({ label, value, color = 'var(--text)', title }) {
   return (
     <div
       style={{
@@ -2164,7 +2165,9 @@ function ScanStat({ label, value, color = 'var(--text)' }) {
       >
         {label}
       </div>
-      <div style={{ fontSize: 22, fontWeight: 600, marginTop: 6, color }}>{value}</div>
+      <div title={title} style={{ fontSize: 22, fontWeight: 600, marginTop: 6, color }}>
+        {value}
+      </div>
     </div>
   );
 }

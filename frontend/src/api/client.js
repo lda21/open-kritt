@@ -126,6 +126,9 @@ async function download(path, fallbackFilename) {
   };
 }
 
+export const listRepositoryRefs = (repository) => api.listRepositoryRefs(repository);
+export const resolveRepositoryRef = (repository, ref) => api.resolveRepositoryRef(repository, ref);
+
 export const api = {
   // overview
   overview: () => request('/overview'),
@@ -202,6 +205,16 @@ export const api = {
   // vulnerabilities
   vulnerability: (id) => request(`/vulnerabilities/${id}`),
   updateVulnerability: (id, body) => request(`/vulnerabilities/${id}`, { method: 'PATCH', body }),
+  // remote repository refs (branches/tags) and ref → commit resolution
+  listRepositoryRefs: (repository) => request('/repositories/refs', { method: 'POST', body: { repository } }),
+  resolveRepositoryRef: (repository, ref) =>
+    request('/repositories/resolve-ref', { method: 'POST', body: { repository, ref } }),
+  testRepositoryConnection: (repository) =>
+    request('/repositories/test-connection', { method: 'POST', body: { repository } }),
+  // Azure DevOps token (write-only) and repository allowlist
+  azureDevOpsSettings: () => request('/settings/azure-devops', { cache: 'no-store' }),
+  saveAzureDevOpsSettings: (body) => request('/settings/azure-devops', { method: 'PUT', body }),
+  removeAzureDevOpsCredential: () => request('/settings/azure-devops', { method: 'DELETE' }),
   // local repos available to scan
   localRepos: () => request('/local-repos'),
   localRepoStats: (name, options) => request(`/local-repos/${encodeURIComponent(name)}/stats`, options),

@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 
-import { defaultRankerIds, defaultWorkflowId, isScanDeletable, postOutputSummary } from './scanPresentation.js';
+import {
+  defaultRankerIds,
+  defaultWorkflowId,
+  isScanDeletable,
+  postOutputSummary,
+  repoSourceLabel,
+} from './scanPresentation.js';
 
 describe('defaultWorkflowId', () => {
   const workflows = [
@@ -86,5 +92,13 @@ describe('isScanDeletable', () => {
     expect(
       ['queued', 'pending', 'prewarming_cache', 'running', 'rate_limited', 'post_processing'].some(isScanDeletable)
     ).toBe(false);
+  });
+});
+
+describe('repo source label', () => {
+  it('names the provider of a scan source', () => {
+    expect(repoSourceLabel({ repoKind: 'remote', repoProvider: 'azure-devops' })).toBe('Azure DevOps');
+    expect(repoSourceLabel({ repoKind: 'remote', repoProvider: 'github' })).toBe('GitHub');
+    expect(repoSourceLabel({ repoKind: 'local' })).toBe('local snapshot');
   });
 });
