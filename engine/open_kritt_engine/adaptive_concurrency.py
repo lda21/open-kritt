@@ -1,18 +1,24 @@
 """Resource-aware adaptive concurrency for scan jobs and assessment workers.
 
-A :class:`ConcurrencyController` decides how many units of one pool (scan jobs,
-assessment jobs) may run at the same time, between a configured minimum and the
-pool's configured maximum:
+A :class:`ConcurrencyController` decides how many units of one pool may run at
+the same time, between a configured minimum and the pool's configured maximum.
+The engine uses one host-wide ``runners`` controller that every scan job,
+post-processing job and assessment job passes through (one budget for the whole
+host, not per scan), plus an ``assessment`` controller that only sub-caps the
+assessment share:
 
 * **fixed** mode (the default) never limits anything: the target is the
   configured maximum, exactly as before this module existed.
-* **adaptive** mode starts between minimum and maximum and, once per interval,
+* **adaptive** mode starts at the minimum (slow start; ``ENGINE_ADAPTIVE_INITIAL_WORKERS``
+  can start higher) and, once per interval,
 
-  - lowers the target by one while the host is under pressure (CPU busy,
-    little available memory, memory or I/O stall pressure from PSI),
+  - lowers the target by one while the host or the engine container is under
+    pressure (CPU busy, little available memory, memory or I/O stall pressure
+    from PSI, the engine container's own CPU or memory stall or memory use
+    close to its limit),
   - holds it while a provider throttle backoff is active, the CPU has little
-    headroom, recent job latency has degraded, or free disk is close to the
-    configured floor,
+    headroom, recent job latency has degraded, free disk is close to the
+    configured floor, or database connections are close to their limit,
   - raises it by one when work is waiting for a slot and none of the above
     applies (additive increase),
   - halves it (multiplicative decrease) on a provider rate-limit, usage-limit
@@ -79,13 +85,14 @@ LATENCY_FAST_ALPHA = 0.3
 LATENCY_SLOW_ALPHA = 0.05
 LATENCY_RATIO_LIMIT = 1.5
 DISK_HEADROOM_FACTOR = 1.5
+ENGINE_MEMORY_HIGH_FRACTION = 0.90
 
 
 @dataclass(frozen=True)
 class AdaptiveSettings:
     mode: str = MODE_FIXED
-    minimum: int = 1
-    initial: int = 0  # 0: start halfway between minimum and maximum
+    minimum: int = 2
+    initial: int = 0  # 0: start at the minimum (slow start)
     interval_seconds: float = 30.0
     cpu_high: float = 0.90
     cpu_low: float = 0.75
@@ -108,7 +115,7 @@ def concurrency_mode(data_dir: str | None) -> str:
 def load_adaptive_settings(
     data_dir: str | None,
     *,
-    pool: str = "scan",
+    pool: str = "runners",
     disk_floor_bytes: int = 0,
 ) -> AdaptiveSettings:
     """Read the live settings; invalid values fall back to their defaults."""
@@ -119,9 +126,13 @@ def load_adaptive_settings(
     cpu_low = runtime_float(CPU_LOW_SETTING, 75.0, data_dir=data_dir, minimum=0.0, maximum=100.0) / 100.0
     return AdaptiveSettings(
         mode=concurrency_mode(data_dir),
-        minimum=runtime_int(minimum_setting, 1, data_dir=data_dir, minimum=1, maximum=128),
+        minimum=runtime_int(
+            minimum_setting, 1 if pool == "assessment" else 2, data_dir=data_dir, minimum=1, maximum=128
+        ),
         initial=(
-            runtime_int(SCAN_INITIAL_SETTING, 0, data_dir=data_dir, minimum=0, maximum=128) if pool == "scan" else 0
+            runtime_int(SCAN_INITIAL_SETTING, 0, data_dir=data_dir, minimum=0, maximum=128)
+            if pool != "assessment"
+            else 0
         ),
         interval_seconds=runtime_float(INTERVAL_SETTING, 30.0, data_dir=data_dir, minimum=1.0, maximum=3600.0),
         cpu_high=cpu_high,
@@ -152,8 +163,10 @@ class ConcurrencyController:
         maximum_provider: Callable[[], int],
         sampler: HostMetricsSampler | None = None,
         clock: Callable[[], float] = time.monotonic,
+        growth_blockers: Callable[[], list[str]] | None = None,
     ):
         self.name = name
+        self.external_growth_blockers = growth_blockers
         self.settings_provider = settings_provider
         self.maximum_provider = maximum_provider
         self.sampler = sampler
@@ -310,7 +323,7 @@ class ConcurrencyController:
 
         starting = self._adaptive_target is None
         if starting:
-            initial = settings.initial or int(math.ceil((self._minimum + maximum) / 2))
+            initial = settings.initial or self._minimum
             self._adaptive_target = initial
         current = min(max(self._adaptive_target, self._minimum), maximum)
         in_backoff = now < self._cooldown_until
@@ -359,10 +372,17 @@ class ConcurrencyController:
         if memory is not None and memory < settings.memory_low_fraction:
             reasons.append(f"memory available {memory:.0%} < {settings.memory_low_fraction:.0%}")
         if settings.pressure_high > 0:
-            if metrics.memory_pressure is not None and metrics.memory_pressure >= settings.pressure_high:
-                reasons.append(f"memory stall {metrics.memory_pressure:.1f}%")
-            if metrics.io_pressure is not None and metrics.io_pressure >= settings.pressure_high:
-                reasons.append(f"io stall {metrics.io_pressure:.1f}%")
+            for label, value in (
+                ("memory stall", metrics.memory_pressure),
+                ("io stall", metrics.io_pressure),
+                ("engine container cpu stall", metrics.engine_cpu_pressure),
+                ("engine container memory stall", metrics.engine_memory_pressure),
+            ):
+                if value is not None and value >= settings.pressure_high:
+                    reasons.append(f"{label} {value:.1f}%")
+        engine_memory = metrics.engine_memory_used_fraction
+        if engine_memory is not None and engine_memory >= ENGINE_MEMORY_HIGH_FRACTION:
+            reasons.append(f"engine container memory {engine_memory:.0%} of its limit")
         return reasons
 
     def _growth_blockers(self, metrics: HostMetrics, settings: AdaptiveSettings) -> list[str]:
@@ -378,6 +398,11 @@ class ConcurrencyController:
             and metrics.disk_free_bytes < settings.disk_floor_bytes * DISK_HEADROOM_FACTOR
         ):
             blockers.append("free disk close to the configured floor")
+        if self.external_growth_blockers is not None:
+            try:
+                blockers.extend(self.external_growth_blockers())
+            except Exception:  # noqa: BLE001 - an unreadable signal never blocks
+                pass
         return blockers
 
     def _latency_degraded(self) -> bool:

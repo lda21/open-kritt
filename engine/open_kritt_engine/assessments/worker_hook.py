@@ -124,19 +124,12 @@ class AssessmentScheduler:
         started = self.concurrency.assessment.clock()
         did_work = False
         try:
-            if not worker._memory_allows_new_runner() or not self._storage_allows():
-                return False
-            with self.store.connect() as conn:
-                candidates = self.store.next_assessment_ids(conn, exclude=set(), limit=CANDIDATES_PER_PASS)
-                conn.commit()
-            for assessment_id in candidates:
-                with self.concurrency.assessment_unit(assessment_id):
-                    did_work = bool(
-                        self.processor.process_once({"id": assessment_id}, worker._harness_for_model_selection)
-                    )
-                if did_work:
-                    return True
-            return False
+            # Assessment units share the host-wide runner budget with scan units.
+            with SlotGuard(self.concurrency.runners) as runner_slot:
+                if not runner_slot.acquired:
+                    return False
+                did_work = runner_slot.did_work = self._run_assessment_unit()
+                return did_work
         except Exception:  # noqa: BLE001 - assessment problems must never stop scan work
             now = time.monotonic()
             if now - self._last_error_log >= ERROR_LOG_INTERVAL_SECONDS:
@@ -146,10 +139,23 @@ class AssessmentScheduler:
         finally:
             self._release(did_work=did_work, duration_seconds=self.concurrency.assessment.clock() - started)
 
-    def run_scan_once(self, worker_id: int) -> bool:
-        """One scan unit, admitted by the scan concurrency controller."""
+    def _run_assessment_unit(self) -> bool:
+        worker = self.worker
+        if not worker._memory_allows_new_runner() or not self._storage_allows():
+            return False
+        with self.store.connect() as conn:
+            candidates = self.store.next_assessment_ids(conn, exclude=set(), limit=CANDIDATES_PER_PASS)
+            conn.commit()
+        for assessment_id in candidates:
+            with self.concurrency.assessment_unit(assessment_id):
+                if self.processor.process_once({"id": assessment_id}, worker._harness_for_model_selection):
+                    return True
+        return False
 
-        with SlotGuard(self.concurrency.scan) as slot:
+    def run_scan_once(self, worker_id: int) -> bool:
+        """One scan unit, admitted by the host-wide runner budget."""
+
+        with SlotGuard(self.concurrency.runners) as slot:
             if not slot.acquired:
                 return False
             slot.did_work = bool(self.worker.run_scan_once(worker_id=worker_id))

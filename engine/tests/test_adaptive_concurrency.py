@@ -424,6 +424,8 @@ def test_read_pressure_handles_missing_and_malformed_files(tmp_path):
 
 
 class FakeConnection:
+    open_connections = 12
+
     def __init__(self):
         self.queries = []
 
@@ -435,6 +437,8 @@ class FakeConnection:
             rows = [{"scan_id": 7, "n": 4}]
         elif "post_process_metadata" in sql:
             rows = []
+        elif "pg_stat_activity" in sql:
+            return SimpleNamespace(fetchone=lambda: {"n": self.open_connections, "max": 100})
         else:
             rows = [
                 {"assessment_id": 3, "stage": "validation", "status": "pending", "n": 10},
@@ -483,7 +487,7 @@ def test_engine_concurrency_emits_structured_metrics_and_status_file(tmp_path, c
         caplog.set_level("INFO", logger="open_kritt_engine.concurrency")
         payload = engine.emit()
     assert payload["mode"] == "fixed"
-    assert payload["pools"]["scan"]["target"] == 6
+    assert payload["pools"]["runners"]["target"] == 6
     assert payload["pools"]["assessment"]["target"] == 2
     assert payload["engine_running_units"] == {"scans": {"7": 2}, "assessments": {"3": 1}}
     assert payload["queue"]["scans_by_status"] == {"running": 2, "queued": 3}
@@ -491,7 +495,7 @@ def test_engine_concurrency_emits_structured_metrics_and_status_file(tmp_path, c
     assert payload["queue"]["assessment_jobs"] == {"3": {"stage": "validation", "pending": 10, "running": 2}}
     assert payload["host"]["cpu_utilization"] == 0.4
     status = json.loads((tmp_path / "concurrency-status.json").read_text())
-    assert status["pools"]["scan"]["pool"] == "scan"
+    assert status["pools"]["runners"]["pool"] == "runners"
     assert any(record.message.startswith("concurrency_metrics {") for record in caplog.records)
 
 
@@ -549,7 +553,7 @@ def hook_scheduler(tmp_path, worker, settings, *, assessment_maximum=4):
     engine = EngineConcurrency(
         worker, assessment_maximum=lambda: assessment_maximum, sampler=FakeSampler(cpu_busy_fraction=0.2)
     )
-    engine.scan.settings_provider = lambda: settings
+    engine.runners.settings_provider = lambda: settings
     engine.assessment.settings_provider = lambda: settings
 
     class Store:
@@ -572,13 +576,13 @@ def test_fixed_mode_hook_runs_every_scan_unit(tmp_path):
     hook = hook_scheduler(tmp_path, worker, AdaptiveSettings(mode="fixed"))
     assert [hook.run_scan_once(1) for _ in range(3)] == [True, True, True]
     assert worker.scan_calls == 3
-    assert hook.concurrency.scan.snapshot()["completed_total"] == 3
+    assert hook.concurrency.runners.snapshot()["completed_total"] == 3
 
 
 def test_adaptive_hook_refuses_scan_units_above_the_target(tmp_path):
     worker = HookWorker(tmp_path, [True])
     hook = hook_scheduler(tmp_path, worker, adaptive(initial=1, minimum=1))
-    controller = hook.concurrency.scan
+    controller = hook.concurrency.runners
     assert controller.target() == 1
     assert controller.try_acquire()  # another thread holds the only slot
     assert hook.run_scan_once(2) is False
@@ -608,3 +612,75 @@ def test_assessment_capacity_zero_stays_disabled_in_adaptive_mode(tmp_path, monk
     hook = hook_scheduler(tmp_path, HookWorker(tmp_path, []), adaptive(), assessment_maximum=0)
     assert hook.capacity() == 0
     assert hook.run_once(1) is False
+
+
+def test_default_settings_slow_start_at_the_minimum_and_ramp_one_step_at_a_time():
+    ctl, _holder, clock = controller(adaptive(initial=0, minimum=2), maximum=40)
+    assert ctl.target() == 2
+    targets = []
+    for _ in range(5):
+        busy = saturate(ctl)
+        targets.append(step(ctl, clock))
+        drain(ctl, busy)
+    assert targets == [3, 4, 5, 6, 7]
+    defaults = AdaptiveSettings()
+    assert (defaults.mode, defaults.minimum, defaults.initial) == ("fixed", 2, 0)
+
+
+def test_engine_container_pressure_lowers_the_target():
+    for values in (
+        {"cpu_busy_fraction": 0.1, "engine_cpu_pressure": 40.0},
+        {"cpu_busy_fraction": 0.1, "engine_memory_used_fraction": 0.95},
+    ):
+        ctl, _holder, clock = controller(sampler=FakeSampler(**values))
+        ctl.target()
+        assert step(ctl, clock) == 3
+        assert any("engine container" in reason for reason in ctl.snapshot()["reasons"])
+
+
+def test_sampler_reads_the_engine_cgroup(tmp_path):
+    proc = tmp_path / "proc"
+    write_proc(proc, stat="cpu  1 1 1 1 0 0 0 0\n")
+    cgroup = tmp_path / "cg"
+    cgroup.mkdir()
+    (cgroup / "memory.max").write_text("1000\n")
+    (cgroup / "memory.current").write_text("900\n")
+    (cgroup / "cpu.pressure").write_text("some avg10=33.00 avg60=0 avg300=0 total=0\n")
+    metrics = HostMetricsSampler(proc_root=proc, cgroup_root=cgroup, cpu_count=1).sample()
+    assert metrics.engine_cpu_pressure == 33.0
+    assert metrics.engine_memory_used_fraction == pytest.approx(0.9)
+    assert metrics.engine_memory_pressure is None
+
+
+def test_database_connections_near_the_limit_block_growth(tmp_path):
+    worker = FakeWorker(tmp_path)
+    engine = EngineConcurrency(worker, assessment_maximum=lambda: 1, sampler=FakeSampler(cpu_busy_fraction=0.1))
+    engine.runners.settings_provider = lambda: adaptive(initial=2, minimum=1)
+    clock = Clock()
+    engine.runners.clock = clock
+    FakeConnection.open_connections = 90
+    try:
+        assert engine.runners.target() == 2
+        saturate(engine.runners)
+        clock.advance(10)
+        engine.runners.update()
+        assert engine.runners.target() == 2
+        assert any("database connections 90/100" in r for r in engine.runners.snapshot()["reasons"])
+    finally:
+        FakeConnection.open_connections = 12
+    assert engine.collect()["database_connections"] == {"open": 90, "max": 100}
+
+
+def test_scan_and_assessment_units_share_one_host_wide_budget(tmp_path, monkeypatch):
+    monkeypatch.setenv("ENGINE_ASSESSMENT_WORKERS", "4")
+    worker = HookWorker(tmp_path, [True])
+    hook = hook_scheduler(tmp_path, worker, adaptive(initial=2, minimum=1))
+    runners = hook.concurrency.runners
+    assert runners.target() == 2
+    assert runners.try_acquire() and runners.try_acquire()  # two scan units are running
+    assert hook.run_once(1) is False  # the assessment unit waits for the shared budget
+    assert hook._in_use == 0
+    assert hook.concurrency.assessment.snapshot()["running"] == 0
+    runners.release(did_work=False)
+    assert hook.run_once(1) is True
+    assert runners.snapshot()["running"] == 1

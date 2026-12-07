@@ -33,6 +33,12 @@ class HostMetrics:
     cpu_pressure: float | None = None
     memory_pressure: float | None = None
     io_pressure: float | None = None
+    # The engine container's own cgroup (v2): stall pressure and memory use
+    # against its limit. These show when the engine process, not the host, is
+    # the bottleneck (for example a small CPU or memory cap on the container).
+    engine_cpu_pressure: float | None = None
+    engine_memory_pressure: float | None = None
+    engine_memory_used_fraction: float | None = None
 
     @property
     def memory_available_fraction(self) -> float | None:
@@ -143,7 +149,16 @@ def read_loadavg(proc_root: Path) -> float | None:
 def read_pressure(proc_root: Path, resource: str) -> float | None:
     """Return the PSI ``some avg10`` percentage, or ``None`` when PSI is unavailable."""
 
-    text = _read_text(proc_root / "pressure" / resource)
+    return _parse_pressure(_read_text(proc_root / "pressure" / resource))
+
+
+def read_cgroup_pressure(cgroup_root: Path, resource: str) -> float | None:
+    """The same figure for one cgroup v2 (``cpu.pressure``, ``memory.pressure``)."""
+
+    return _parse_pressure(_read_text(cgroup_root / f"{resource}.pressure"))
+
+
+def _parse_pressure(text: str | None) -> float | None:
     if not text:
         return None
     for line in text.splitlines():
@@ -228,6 +243,11 @@ class HostMetricsSampler:
             except OSError:
                 disk_free = None
 
+        limit, cgroup_available = read_cgroup_memory(self.cgroup_root)
+        engine_memory = (
+            max(0.0, min(1.0, 1 - cgroup_available / limit)) if limit and cgroup_available is not None else None
+        )
+
         return HostMetrics(
             sampled_at=now,
             cpu_count=cpus,
@@ -239,4 +259,7 @@ class HostMetricsSampler:
             cpu_pressure=read_pressure(self.proc_root, "cpu"),
             memory_pressure=read_pressure(self.proc_root, "memory"),
             io_pressure=read_pressure(self.proc_root, "io"),
+            engine_cpu_pressure=read_cgroup_pressure(self.cgroup_root, "cpu"),
+            engine_memory_pressure=read_cgroup_pressure(self.cgroup_root, "memory"),
+            engine_memory_used_fraction=engine_memory,
         )

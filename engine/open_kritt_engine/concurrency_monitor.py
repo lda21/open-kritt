@@ -1,8 +1,13 @@
 """Engine wiring for adaptive concurrency, plus periodic structured metrics.
 
-:class:`EngineConcurrency` owns one host-metrics sampler and two controllers
-(``scan`` for workflow and post-processing jobs, ``assessment`` for assessment
-jobs). The assessment worker hook gates each unit through them.
+:class:`EngineConcurrency` owns one host-metrics sampler and two controllers:
+``runners`` is the single host-wide budget that every unit (workflow,
+post-processing and assessment job, of every scan) passes through, and
+``assessment`` only sub-caps how many of those units are assessment jobs. The
+assessment worker hook gates each unit through them. The ``runners`` maximum is
+the engine's existing worker capacity: ``ENGINE_WORKER_COUNT`` limited by the
+memory budget (``ENGINE_MEMORY_RESERVE_GB`` and
+``ENGINE_SCAN_RUNNER_MEMORY_RESERVATION_MB``), both live settings.
 
 Every ``ENGINE_CONCURRENCY_METRICS_INTERVAL_SECONDS`` (default 60, ``0``
 disables) a daemon thread logs one ``concurrency_metrics {json}`` line and
@@ -34,6 +39,8 @@ LOGGER = logging.getLogger("open_kritt_engine.concurrency")
 METRICS_INTERVAL_SETTING = "ENGINE_CONCURRENCY_METRICS_INTERVAL_SECONDS"
 DEFAULT_METRICS_INTERVAL_SECONDS = 60.0
 STATUS_FILENAME = "concurrency-status.json"
+DB_CONNECTIONS_HIGH_SETTING = "ENGINE_ADAPTIVE_DB_CONNECTIONS_HIGH_PERCENT"
+DB_CHECK_INTERVAL_SECONDS = 30.0
 QUEUE_STATUSES = ("pending", "queued", "rate_limited", "prewarming_cache", "running", "post_processing")
 
 
@@ -51,6 +58,22 @@ def write_status_file(path: Path, payload: dict[str, Any]) -> None:
     tmp_path = path.with_suffix(path.suffix + ".tmp")
     tmp_path.write_text(json.dumps(payload, sort_keys=True, default=str) + "\n", encoding="utf-8")
     os.replace(tmp_path, path)
+
+
+def database_connections(db) -> dict[str, int] | None:
+    """Open server connections and ``max_connections``; ``None`` when unknown."""
+
+    connect = getattr(db, "connect", None)
+    if not callable(connect):
+        return None
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT count(*) AS n, current_setting('max_connections')::int AS max FROM pg_stat_activity"
+        ).fetchone()
+        conn.commit()
+    if not row or not row.get("max"):
+        return None
+    return {"open": int(row["n"]), "max": int(row["max"])}
 
 
 def queue_counts(db) -> dict[str, Any]:
@@ -120,14 +143,19 @@ class EngineConcurrency:
         config = getattr(worker, "config", None)
         self.data_dir = getattr(config, "data_dir", None)
         self.sampler = sampler or HostMetricsSampler(disk_path=self.data_dir)
-        self.scan = ConcurrencyController(
-            "scan",
+        self.clock = clock
+        self._db_lock = threading.Lock()
+        self._db_checked_at = -DB_CHECK_INTERVAL_SECONDS
+        self._db_connections: dict[str, int] | None = None
+        self.runners = ConcurrencyController(
+            "runners",
             settings_provider=lambda: load_adaptive_settings(
-                self.data_dir, pool="scan", disk_floor_bytes=self._disk_floor()
+                self.data_dir, pool="runners", disk_floor_bytes=self._disk_floor()
             ),
-            maximum_provider=self._scan_maximum,
+            maximum_provider=self._runner_maximum,
             sampler=self.sampler,
             clock=clock,
+            growth_blockers=self._database_blockers,
         )
         self.assessment = ConcurrencyController(
             "assessment",
@@ -143,12 +171,38 @@ class EngineConcurrency:
         self._monitor: threading.Thread | None = None
         self._monitor_stop = threading.Event()
 
-    def _scan_maximum(self) -> int:
+    def _runner_maximum(self) -> int:
         capacity = getattr(self.worker, "runtime_memory_capacity", None)
         if callable(capacity):
             return int(capacity().effective_workers)
         count = getattr(self.worker, "runtime_worker_count", None)
         return int(count()) if callable(count) else 1
+
+    def database_connections(self) -> dict[str, int] | None:
+        """Cached connection figures (one cheap query per check interval at most)."""
+
+        now = self.clock()
+        with self._db_lock:
+            if now - self._db_checked_at < DB_CHECK_INTERVAL_SECONDS:
+                return self._db_connections
+            self._db_checked_at = now
+        try:
+            connections = database_connections(getattr(self.worker, "db", None))
+        except Exception:  # noqa: BLE001 - unknown is not a blocker
+            connections = None
+        with self._db_lock:
+            self._db_connections = connections
+        return connections
+
+    def _database_blockers(self) -> list[str]:
+        threshold = runtime_float(DB_CONNECTIONS_HIGH_SETTING, 80.0, data_dir=self.data_dir, minimum=1.0, maximum=100.0)
+        connections = self.database_connections()
+        if not connections:
+            return []
+        used = connections["open"] / connections["max"]
+        if used * 100.0 >= threshold:
+            return [f"database connections {connections['open']}/{connections['max']}"]
+        return []
 
     def _disk_floor(self) -> int:
         reader = getattr(self.worker, "runtime_min_free_storage_bytes", None)
@@ -180,7 +234,7 @@ class EngineConcurrency:
         return {str(scan_id): int(count) for scan_id, count in sorted(allocations.items()) if count > 0}
 
     def collect(self, *, include_queue: bool = True) -> dict[str, Any]:
-        self.scan.update()
+        self.runners.update()
         self.assessment.update()
         metrics = self.sampler.sample()
         with self._assessments_lock:
@@ -189,7 +243,8 @@ class EngineConcurrency:
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "mode": concurrency_mode(self.data_dir),
             "host": metrics.as_dict(),
-            "pools": {"scan": self.scan.snapshot(), "assessment": self.assessment.snapshot()},
+            "pools": {"runners": self.runners.snapshot(), "assessment": self.assessment.snapshot()},
+            "database_connections": self.database_connections(),
             "engine_running_units": {"scans": self._scan_allocations(), "assessments": assessments},
         }
         if include_queue:
