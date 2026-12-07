@@ -311,3 +311,19 @@ def test_dry_run_prints_the_plan_and_changes_nothing(tmp_path):
     assert plan["per_level_settings"]["4"]["ENGINE_WORKER_COUNT"] == 4
     assert runtime.read_text() == ORIGINAL
     assert lines[-1] == "dry run: nothing was changed"
+
+
+def test_level_above_the_memory_budget_is_measured_at_the_cap(tmp_path):
+    # 64 GiB host, 2 GiB reserve, 8 GiB reservation per runner: the engine allows 7 runners.
+    original = ORIGINAL + "ENGINE_SCAN_RUNNER_MEMORY_RESERVATION_MB=8192\n"
+    orch, world, runtime, *_ = build(tmp_path, levels=(8,), original=original)
+
+    def capped(sample):
+        sample["running_units"] = min(sample["running_units"], 7)
+
+    for tick in range(1, 40):
+        world.inject[tick] = capped
+    assert orch.run() == 0
+    assert orch.levels[0]["reach"].startswith("reached the memory-budget cap of 7")
+    assert orch.levels[0]["memory_budget_capacity"] == 7
+    assert runtime.read_text() == original

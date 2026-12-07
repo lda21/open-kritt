@@ -272,8 +272,12 @@ class Orchestrator:
             work_left = remaining_work(items) if items else True
             queued = any(i.get("has_queued_work") for i in items.values())
             if reached_at is None:
+                capacity = memory_capacity(self.original, (sample.get("host") or {}).get("mem_total"), level)
+                reachable = level if capacity is None else max(1, min(level, capacity))
                 if running >= level:
                     reached_at, reach_note = now, "reached"
+                elif running >= reachable:
+                    reached_at, reach_note = now, f"reached the memory-budget cap of {reachable} runners"
                 elif items and not queued:
                     reached_at, reach_note = now, f"work-limited: no queued work (running {running})"
                 elif now - start >= cfg.reach_timeout_seconds:

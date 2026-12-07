@@ -235,7 +235,7 @@ class DockerRuntimeFile:
     def write(self, text: str) -> None:
         script = (
             'set -e; tmp="$(dirname "$1")/.$(basename "$1").loadtest.tmp"; umask 077; cat > "$tmp"; '
-            'if [ -f "$1" ]; then chmod --reference="$1" "$tmp" 2>/dev/null || true; fi; mv -f "$tmp" "$1"'
+            'if [ -f "$1" ]; then chmod --reference="$1" "$tmp" 2>/dev/null || true; chown --reference="$1" "$tmp" 2>/dev/null || true; fi; mv -f "$tmp" "$1"'
         )
         result = self.runner.run(
             ["docker", "exec", "-i", self.container, "sh", "-c", script, "sh", self.path], input_text=text, timeout=30
