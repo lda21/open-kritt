@@ -10,7 +10,7 @@ import threading
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import azure_devops
+from . import azure_devops, tree_ops
 
 REPO_FULL_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
@@ -341,10 +341,76 @@ def copy_local_snapshot(src_dir: str, dest_dir: str) -> tuple[str, str]:
     destination.parent.mkdir(parents=True, exist_ok=True)
     source_fd = _open_pinned_directory(source, f"local snapshot source {src_dir}")
     try:
-        _copy_local_tree_from_fd(source_fd, destination, source)
+        if not (
+            tree_ops.subprocess_tree_ops_enabled() and _copy_snapshot_tree_with_tools(source_fd, destination, source)
+        ):
+            _copy_local_tree_from_fd(source_fd, destination, source)
     finally:
         os.close(source_fd)
     return str(destination), LOCAL_SNAPSHOT_REVISION
+
+
+def _copy_snapshot_tree_with_tools(source_fd: int, destination: Path, source_label: Path) -> bool:
+    """Same result as ``_copy_local_tree_from_fd`` for an engine-owned snapshot, done by cp/find.
+
+    Used for the per-job copy out of the checkout cache. It applies the same
+    rules (no ``.git`` at any depth, no special files, only relative symbolic
+    links that stay inside the tree, modes 0755/0644) and publishes the tree
+    atomically. Returns False when the tools are unusable so the caller falls
+    back to the Python copy; rule violations raise ``RepoError`` as before.
+    """
+
+    source_stat = os.fstat(source_fd)
+    try:
+        _git_entries, source_links, source_specials = tree_ops.scan_tree(
+            tree_ops.fd_path(source_fd), pass_fds=(source_fd,)
+        )
+    except tree_ops.TreeOpUnavailable as exc:
+        LOGGER.info("subprocess snapshot copy unavailable; using the Python copy: %s", exc)
+        return False
+    # Fail before copying anything that the Python copy would refuse to create.
+    if source_specials:
+        raise RepoError(f"local repository contains an unsupported special file: {source_label / source_specials[0]}")
+    for relative, target in source_links:
+        if os.path.isabs(target):
+            raise RepoError(f"local repository contains an absolute symbolic link: {source_label / relative}")
+
+    staging = Path(tempfile.mkdtemp(prefix=f".{destination.name}.snapshot-", dir=destination.parent))
+    try:
+        try:
+            tree_ops.copy_tree_contents(source_fd, staging)
+            git_entries, links, specials = tree_ops.scan_tree(str(staging))
+        except tree_ops.TreeOpUnavailable as exc:
+            LOGGER.info("subprocess snapshot copy failed; using the Python copy: %s", exc)
+            _remove_path(staging)
+            return False
+        if _directory_changed(source_stat, os.fstat(source_fd)):
+            raise RepoError(f"local repository {source_label} changed while it was being snapshotted")
+        for relative in git_entries:
+            _remove_path(staging / relative)
+        if specials:
+            raise RepoError(f"local repository contains an unsupported special file: {source_label / specials[0]}")
+        staging_resolved = staging.resolve()
+        for relative, target in links:
+            path = staging_resolved / relative
+            if os.path.isabs(target):
+                raise RepoError(f"local repository contains an absolute symbolic link: {source_label / relative}")
+            try:
+                (path.parent / target).resolve(strict=False).relative_to(staging_resolved)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise RepoError(f"local repository contains a symbolic link outside its root: {path}") from exc
+        try:
+            tree_ops.normalize_snapshot_modes(staging)
+        except tree_ops.TreeOpUnavailable as exc:
+            LOGGER.info("subprocess mode normalization failed; using the Python walk: %s", exc)
+            _make_snapshot_readable(staging)
+        if destination.exists() or destination.is_symlink():
+            _remove_path(destination)
+        os.replace(staging, destination)
+        return True
+    except Exception:
+        _remove_path(staging)
+        raise
 
 
 def _open_local_repository(source_root: Path, name: str) -> int:

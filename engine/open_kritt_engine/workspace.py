@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import azure_devops
+from . import azure_devops, tree_ops
 from .claude_auth import CLAUDE_OAUTH_EXPIRY_ENV, prepare_claude_job_credentials
 from .provider_credentials import job_environment
 from .repository import (
@@ -246,6 +246,8 @@ def _secure_job_tree(root: Path, uid: int, gid: int):
         pass
     if not hasattr(os, "geteuid") or os.geteuid() != 0:
         return
+    if tree_ops.chown_tree(root, uid, gid):
+        return
     paths = [root]
     for current_root, dirs, files in os.walk(root, followlinks=False):
         paths.extend(Path(current_root) / name for name in [*dirs, *files])
@@ -326,11 +328,11 @@ def _prepare_claude_writable_workspace(repo_dir: Path):
 
 def cleanup_job_workspace(data_dir: str, metadata_id: int):
     root = Path(data_dir) / "jobs" / f"metadata-{metadata_id}"
-    shutil.rmtree(root, ignore_errors=True)
+    tree_ops.remove_tree(root)
 
 
 def cleanup_workspace(workspace: JobWorkspace):
-    shutil.rmtree(workspace.root_dir, ignore_errors=True)
+    tree_ops.remove_tree(workspace.root_dir)
 
 
 def prepare_dependency_workspace(
