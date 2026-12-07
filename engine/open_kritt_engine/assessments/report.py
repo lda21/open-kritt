@@ -19,6 +19,7 @@ from typing import Any
 
 from ..repository import LOCAL_SNAPSHOT_REVISION
 from .catalog import AsvsCatalog
+from .completeness import apply_completeness_to_assurance, completeness_section, render_completeness_markdown
 from .evidence import verified_count
 from .normalize import bounded_text
 from .requirements import NOT_TESTED_REASONS, REQUIREMENT_STATUSES
@@ -314,6 +315,7 @@ def build_report(
     technology_profile: dict[str, Any] | None,
     evidence_available: bool,
     generated_at: str,
+    completeness: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     level = int(assessment.get("asvs_level") or 2)
     revision = report_revision(assessment.get("commit_sha"), surface)
@@ -331,6 +333,7 @@ def build_report(
         )
     canonical = canonical_findings_section(findings, tool_runs)
     verdicts = Counter(item["verdict"] for item in canonical)
+    analysis_completeness = completeness_section(completeness)
     return {
         "report_version": REPORT_VERSION,
         "generated_at": generated_at,
@@ -372,9 +375,13 @@ def build_report(
             for run in tool_runs
         ],
         "technology_profile": technology_profile,
-        "assurance": assurance_statement(
-            requirement_rows, level=level, evidence_available=evidence_available, revision=revision
+        "assurance": apply_completeness_to_assurance(
+            assurance_statement(
+                requirement_rows, level=level, evidence_available=evidence_available, revision=revision
+            ),
+            analysis_completeness,
         ),
+        "analysis_completeness": analysis_completeness,
         "requirement_counts": {
             "total": len(requirement_rows),
             "mapping_conflicts": sum(1 for row in requirement_rows if row.get("mapping_conflicts")),
@@ -467,7 +474,13 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.extend(f"- {item}" for item in report.get("limitations") or [])
     lines.append("")
 
+    completeness = report.get("analysis_completeness")
+    if completeness:
+        lines.extend(render_completeness_markdown(completeness, table=_table))
+
     lines.extend(["## Requirement status", ""])
+    if completeness and completeness.get("requirement_caveat"):
+        lines.extend([f"> **Caveat:** {completeness['requirement_caveat']}", ""])
     lines.extend(
         _table(
             ["Total", "Pass", "Fail", "Not applicable", "Not tested", "Needs runtime", "Needs human"],

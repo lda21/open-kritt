@@ -37,6 +37,9 @@ class InMemoryAssessmentStore:
         self.jobs: list[dict[str, Any]] = []
         self.requirements: dict[int, list[dict[str, Any]]] = {}
         self.rankers: list[dict[str, Any]] = []
+        # Analysis-completeness inputs: step units that never completed, per scan, and workflow names.
+        self.analysis_gaps: dict[int, list[dict[str, Any]]] = {}
+        self.workflow_names: dict[int, str] = {}
         self._ids = itertools.count(1)
         self.connections = 0
 
@@ -128,6 +131,12 @@ class InMemoryAssessmentStore:
     def iter_member_finding_answers(self, conn, scan_id):
         for row in self.vulnerabilities.get(scan_id, []):
             yield copy.deepcopy(row.get("json_answer"))
+
+    def load_member_analysis_gaps(self, conn, scan_id, *, limit=1000):
+        return copy.deepcopy(self.analysis_gaps.get(scan_id, []))[:limit]
+
+    def load_workflow_names(self, conn, workflow_ids):
+        return {int(item): self.workflow_names[int(item)] for item in workflow_ids if int(item) in self.workflow_names}
 
     # tool runs
     def load_tool_runs(self, conn, assessment_id, *, with_raw=False):

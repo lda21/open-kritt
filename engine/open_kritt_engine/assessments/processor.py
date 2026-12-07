@@ -57,6 +57,7 @@ from ..workspace import (
     workspace_prompt_context,
 )
 from .catalog import AsvsCatalog, known_cwes, load_catalog
+from .completeness import assessment_completeness, scan_completeness
 from .dedupe import (
     CONFIDENCE_ORDER,
     build_dedupe_prompt,
@@ -908,10 +909,29 @@ class AssessmentProcessor:
                     records.append(_fingerprinted(record))
                     count += 1
                 per_scan[str(scan["id"])] = count
+            completeness = self._member_completeness(conn, scans)
             self.store.delete_findings(conn, assessment_id, source_kind="scan_finding")
             self.store.insert_findings(conn, assessment_id, records)
-            self._complete_job(conn, job, {"collected": len(records), "per_scan": per_scan})
+            self._complete_job(
+                conn, job, {"collected": len(records), "per_scan": per_scan, "completeness": completeness}
+            )
             conn.commit()
+
+    def _member_completeness(self, conn, scans: list[dict[str, Any]]) -> dict[str, Any]:
+        """Per member scan: complete, incomplete or unknown, with the units that were not analysed."""
+
+        workflow_ids = [int(scan["workflow_id"]) for scan in scans if scan.get("workflow_id") is not None]
+        names = self.store.load_workflow_names(conn, workflow_ids) if workflow_ids else {}
+        return assessment_completeness(
+            [
+                scan_completeness(
+                    scan,
+                    workflow_name=names.get(int(scan["workflow_id"])) if scan.get("workflow_id") is not None else None,
+                    step_gaps=self.store.load_member_analysis_gaps(conn, int(scan["id"])),
+                )
+                for scan in scans
+            ]
+        )
 
     def _run_tool_normalize(self, assessment: dict[str, Any], job: dict[str, Any]) -> None:
         assessment_id = int(assessment["id"])
@@ -1015,10 +1035,13 @@ class AssessmentProcessor:
             requirements = self.store.load_requirements(conn, assessment_id)
             jobs = self.store.load_jobs(conn, assessment_id)
             surface = None
+            completeness = None
             stage_notes: dict[str, Any] = {}
             evidence_available = True
             for item in jobs:
                 output = item.get("output_json") if isinstance(item.get("output_json"), dict) else {}
+                if item["stage"] == "collect" and item.get("kind") == "deterministic" and item["status"] == "completed":
+                    completeness = output.get("completeness")
                 if item["stage"] == "surface" and item.get("kind") == "deterministic" and item["status"] == "completed":
                     surface = output.get("surface")
                 if item.get("kind") == "plan":
@@ -1071,6 +1094,7 @@ class AssessmentProcessor:
                 technology_profile=self._technology_profile(conn, assessment_id),
                 evidence_available=evidence_available,
                 generated_at=self.clock().isoformat(),
+                completeness=completeness if completeness is not None else self._member_completeness(conn, scans),
             )
             markdown = render_markdown(report)
             self.store.store_report(conn, assessment_id, report, markdown)

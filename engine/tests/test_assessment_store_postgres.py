@@ -217,3 +217,36 @@ def test_artifact_retention_keeps_active_and_recently_stopped_assessments(conn, 
     retained_scan_ids = {int(scan["id"]) for scan in scans}
     assert kept_scan in retained_scan_ids
     assert dropped_scan not in retained_scan_ids
+
+
+def test_member_analysis_gaps_list_steps_that_never_completed(conn, store):
+    scan_id = create_scan(conn, "e" * 40)
+    step_id = int(
+        conn.execute(
+            """
+            INSERT INTO public.steps (content, output_format, name, depth, multi_output, is_last_step)
+            VALUES ('prompt', '{}', 'Analyse unit', 1, false, true) RETURNING id
+            """
+        ).fetchone()["id"]
+    )
+    rows = [
+        (10, "failed", "step failed after 2 attempts: attempt 1: boom | attempt 2: blocked", "step"),
+        (10, "failed", "attempt 1: boom", "step"),
+        (10, "failed", "attempt 2: blocked. Diagnostic: cyber_safety_blocked.", "step"),
+        (11, "failed", "attempt 1: boom", "step"),
+        (11, "completed", None, "step"),
+        (12, "failed", "post-processing failed", "post_script"),
+    ]
+    for prev_id, status, error, kind in rows:
+        conn.execute(
+            """
+            INSERT INTO workflows.step_metadata (scan_id, step_id, prev_id, prev_table, status, error, kind)
+            VALUES (%s, %s, %s, 'workflows.step_results', %s, %s, %s)
+            """,
+            (scan_id, step_id, prev_id, status, error, kind),
+        )
+    gaps = store.load_member_analysis_gaps(conn, scan_id)
+    assert [(row["prev_id"], row["attempts"], row["refused"]) for row in gaps] == [(10, 2, True)]
+    assert gaps[0]["error"].startswith("step failed after 2 attempts")
+    assert gaps[0]["step_name"] == "Analyse unit" and gaps[0]["input_answer"] is None
+    assert store.load_workflow_names(conn, [-1]) == {}
