@@ -39,6 +39,7 @@ except ImportError:  # deploy backport: engines without per-account active switc
         pass
 
 
+from ..adaptive_concurrency import report_throttle
 from ..claude_auth import ClaudeCredentialRateLimited
 from ..db import QUOTA_RETRY_MAX_SECONDS, RATE_LIMIT_RETRY_MAX_SECONDS, rate_limit_retry_delay
 from ..harnesses import (
@@ -508,6 +509,7 @@ class AssessmentProcessor:
         self.store.fail_assessment(conn, assessment_id, sanitize_error(error))
 
     def _defer_job(self, job: dict[str, Any], exc: _JobRateLimited) -> None:
+        report_throttle(exc.limit_kind, source="assessment")  # adaptive concurrency hook
         if exc.limit_kind not in CAPACITY_RATE_LIMIT_FAILURES:
             mark_provider_account_rate_limited(exc.provider, exc.account_home)
         deferrals = int(job.get("rate_limit_deferrals") or 0) + 1

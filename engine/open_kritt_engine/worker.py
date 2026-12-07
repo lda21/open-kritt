@@ -7,6 +7,7 @@ import unicodedata
 from datetime import timedelta
 from typing import Any
 
+from .adaptive_concurrency import report_throttle
 from .artifact_cleanup import (
     ArtifactCleanupResult,
     cleanup_checkout_caches,
@@ -873,6 +874,7 @@ class Worker:
                 provider = getattr(exc, "provider", None)
                 account_home = getattr(exc, "account_home", None)
                 limit_kind = getattr(exc, "limit_kind", "rate_limited")
+                report_throttle(limit_kind, source="scan")  # adaptive concurrency hook
                 if limit_kind not in CAPACITY_RATE_LIMIT_FAILURES:
                     mark_provider_account_rate_limited(provider, account_home)
                     if account_home and not provider_accounts_all_rate_limited(
