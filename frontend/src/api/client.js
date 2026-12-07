@@ -126,6 +126,15 @@ async function download(path, fallbackFilename) {
   };
 }
 
+// Query string for the audit-event endpoints; empty values are left out.
+export function auditQuery({ event, cursor, limit, order } = {}) {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries({ event, cursor, limit, order })) {
+    if (value !== undefined && value !== null && value !== '') params.set(key, String(value));
+  }
+  return params.toString();
+}
+
 export const api = {
   // overview
   overview: () => request('/overview'),
@@ -175,6 +184,10 @@ export const api = {
     request(`/assessments?${new URLSearchParams({ page: String(page), pageSize: String(pageSize) })}`),
   assessment: (id) => request(`/assessments/${encodeURIComponent(id)}`),
   assessmentReport: (id) => request(`/assessments/${encodeURIComponent(id)}/report`),
+  // engine job audit trail (read-only, keyset-paginated): { items, nextCursor }
+  assessmentAuditEvents: (id, params = {}) =>
+    request(`/assessments/${encodeURIComponent(id)}/audit-events?${auditQuery(params)}`),
+  scanAuditEvents: (id, params = {}) => request(`/scans/${encodeURIComponent(id)}/audit-events?${auditQuery(params)}`),
   downloadAssessmentReportMarkdown: (id) =>
     download(`/assessments/${encodeURIComponent(id)}/report?format=markdown`, `assessment-${id}-report.md`),
   updateScan: (id, body) => request(`/scans/${id}`, { method: 'PATCH', body }),

@@ -8,6 +8,7 @@ import { saveBrowserDownload } from '../lib/download.js';
 import { isAssessmentActive, isReportNotReady, stageLabel } from '../lib/assessments.js';
 import { CoverageTab, FindingsTab, RequirementsTab, RunProgress, SummaryTab } from '../components/AssessmentReport.jsx';
 import { LaunchPanel, RelaunchButton, ToolImport } from '../components/AssessmentControls.jsx';
+import AssessmentProgress from '../components/AssessmentProgress.jsx';
 
 const TABS = [
   ['summary', 'Summary'],
@@ -53,7 +54,16 @@ export function TabBar({ tab, onChange }) {
 export function ReportTabs({ report, assessment, tab }) {
   if (tab === 'findings') return <FindingsTab findings={report.findings} />;
   if (tab === 'requirements') return <RequirementsTab requirements={report.requirements} />;
-  if (tab === 'coverage') return <CoverageTab report={report} />;
+  if (tab === 'coverage') {
+    return (
+      <>
+        <CoverageTab report={report} />
+        <div style={{ marginTop: 16 }}>
+          <AssessmentProgress assessment={assessment} />
+        </div>
+      </>
+    );
+  }
   return <SummaryTab report={report} assessment={assessment} />;
 }
 
@@ -174,6 +184,7 @@ export default function AssessmentDetail() {
       )}
 
       {!hasReport && <LaunchPanel assessment={assessment} onChanged={reload} />}
+      {!hasReport && <AssessmentProgress assessment={assessment} />}
       {!hasReport && <ToolImport assessment={assessment} onImported={reload} />}
       {!hasReport && <RunProgress assessment={assessment} />}
       {hasReport && reportLoading && !report && <Spinner label="Loading report…" />}
