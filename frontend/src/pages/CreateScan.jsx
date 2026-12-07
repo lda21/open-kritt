@@ -978,7 +978,8 @@ export default function CreateScan() {
                   style={{ borderColor: jobLimitValid ? 'var(--border)' : 'var(--fail)' }}
                 />
                 <div style={{ fontSize: 11, lineHeight: 1.45, color: 'var(--text-3)', marginTop: 6 }}>
-                  Exact cap across workflow and post-processing jobs. Internal retries do not consume extra jobs.
+                  Exact cap on workflow analysis jobs; deduplication, ranking and post-scripts are not counted. Internal
+                  retries do not consume extra jobs.
                 </div>
                 {!jobLimitValid && <FieldError>Enter a whole number from 1 to 1,000,000.</FieldError>}
               </Field>

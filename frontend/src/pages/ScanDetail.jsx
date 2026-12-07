@@ -1127,7 +1127,8 @@ function ScanRunSettings({
                 lineHeight: 1.4,
               }}
             >
-              {scan.jobsStarted || 0} logical jobs started. Internal retries do not consume extra jobs.
+              {scan.jobsStarted || 0} analysis jobs started. Internal retries and post-processing jobs do not consume
+              extra jobs.
             </span>
           </label>
           {error && (

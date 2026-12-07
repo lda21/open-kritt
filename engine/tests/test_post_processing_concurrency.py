@@ -176,3 +176,21 @@ def test_ranker_claim_rejects_targets_ranked_after_the_worker_loaded_them():
     )
     assert "dedupe_is_canonical = true AND bounty_rank IS NULL" in eligibility_query
     assert not any("INSERT INTO workflows.post_process_metadata" in query for query, _params in connection.queries)
+
+
+def test_post_processing_claims_are_exempt_from_the_scan_job_limit():
+    class LimitReachedConnection(RankerClaimConnection):
+        def execute(self, query, params):
+            if "FROM public.scans" in query and "FOR UPDATE" in query:
+                self.queries.append((query, params))
+                return QueryResult({"id": 146, "status": "post_processing", "job_limit": 2, "jobs_started": 2})
+            if "INSERT INTO workflows.post_process_metadata" in query:
+                self.queries.append((query, params))
+                return QueryResult({"id": 991})
+            return super().execute(query, params)
+
+    connection = LimitReachedConnection()
+
+    assert claim_ranker(Database(""), connection) == 991
+    assert not any("jobs_started = jobs_started + 1" in query for query, _params in connection.queries)
+    assert not any("status = 'stopped'" in query for query, _params in connection.queries)

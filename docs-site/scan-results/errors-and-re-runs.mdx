@@ -86,6 +86,22 @@ jobs are listed as `not_started`. By default the scan is then `stopped`, so you 
 limit and resume it. Set `configuration.job_limit_action` to `"complete"` to continue to
 post-processing instead and finish `completed` with the list.
 
+## Job limit and post-processing
+
+A scan's `jobLimit` counts **workflow analysis jobs only**: one per logical workflow task
+(each inventory, completeness, unit or flow job, per repeat run). Internal retries of a job
+do not count. Post-processing jobs - deduplication batches, ranking batches and one job per
+canonical finding and selected post-script - are **not counted and never blocked** by the
+limit, so analysis can never use up the budget that ranking and enrichment need.
+
+Post-processing is bounded by what analysis produced: about `ceil(findings / 50)` dedupe
+batches, a similar number of ranking batches, and `canonical findings x post-scripts`
+post-script jobs. Budget for that on top of `jobLimit` when you estimate cost.
+
+Before this rule, post-processing jobs shared the limit, so a scan could stop between
+analysis and ranking. Scans created earlier keep their `jobs_started` count; jobs counted
+toward it under the old rule are not refunded.
+
 ## Resuming a scan
 
 You can **pause** a running scan and **resume** it later. Failed, paused, and stopped scans

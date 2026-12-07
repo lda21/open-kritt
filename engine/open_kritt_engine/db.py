@@ -1159,27 +1159,9 @@ class Database:
             ).fetchone()
             if int(eligible["count"]) != len(expected_target_ids):
                 return None
-        previous = conn.execute(
-            """
-            SELECT id
-            FROM workflows.post_process_metadata
-            WHERE scan_id = %s
-              AND kind = %s
-              AND (
-                  (%s = 'post_script' AND vulnerability_id = %s AND post_script_id = %s)
-                  OR (%s <> 'post_script' AND batch_index = %s)
-              )
-            LIMIT 1
-            """,
-            (scan_id, kind, kind, vulnerability_id, post_script_id, kind, batch_index),
-        ).fetchone()
-        if not self.claim_logical_job_slot(
-            conn,
-            scan=scan,
-            scan_id=scan_id,
-            already_started=previous is not None,
-        ):
-            return None
+        # Post-processing (dedupe, ranking, post-scripts) is exempt from the scan's job
+        # limit, which caps workflow analysis jobs only. Its size is bounded by the
+        # findings the analysis produced, so analysis can never starve it.
         row = conn.execute(
             """
             INSERT INTO workflows.post_process_metadata (
