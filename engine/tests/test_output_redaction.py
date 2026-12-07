@@ -179,3 +179,37 @@ def test_post_script_output_is_redacted_before_it_is_stored(monkeypatch):
 
     assert stored["result"] == {"note": f"Pwd={REDACTED}"}
     assert FAKE_PASSWORD not in json.dumps(stored["output_json"])
+
+
+def test_every_step_and_post_script_prompt_carries_the_no_secrets_rule():
+    from open_kritt_engine.prompting import NO_SECRETS_RULE, harness_prompt
+
+    for multi_output in (True, False):
+        prompt = harness_prompt("Investigate the flow.", multi_output=multi_output, schema={"type": "object"})
+        assert prompt.startswith("Investigate the flow.")
+        assert NO_SECRETS_RULE in prompt
+    assert "key or setting name only" in NO_SECRETS_RULE
+
+
+def test_dedupe_and_ranker_prompts_carry_the_no_secrets_rule(monkeypatch, tmp_path):
+    from test_job_audit import ScriptedHarness, post_processor, scan_row
+
+    from open_kritt_engine.prompting import NO_SECRETS_RULE
+
+    runtime = tmp_path / "engine-runtime.env"
+    runtime.write_text("ENGINE_RETRY_COUNT=0\nENGINE_CYBER_SAFETY_RETRY_COUNT=0\n", encoding="utf-8")
+    monkeypatch.setenv("ENGINE_RUNTIME_CONFIG_PATH", str(runtime))
+    processor, _db = post_processor(monkeypatch, tmp_path)
+    harness = ScriptedHarness([{"clusters": []}])
+
+    processor._run_harness_with_retries(
+        metadata_id=9,
+        scan=scan_row(),
+        harness=harness,
+        prompt="Cluster findings.",
+        schema={},
+        validator=lambda _payload: None,
+        kind="dedupe",
+    )
+
+    assert NO_SECRETS_RULE in harness.calls[0]["prompt"]

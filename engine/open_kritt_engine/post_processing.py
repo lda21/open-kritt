@@ -19,6 +19,7 @@ from .model_output_artifacts import record_model_error_output
 from .models import post_processing_model_selection
 from .neutral_ranker import neutral_ranker_batch_for_scan, ranker_batch_size_for_scan
 from .prompting import (
+    NO_SECRETS_RULE,
     append_schema_prompt,
     harness_prompt,
     native_agent_skills_prompt,
@@ -575,7 +576,7 @@ class PostProcessor:
                 rendered = render_prompt(prompt_template, context)
                 prompt_body = harness_prompt(rendered, multi_output=multi_output, schema=schema)
             else:
-                prompt_body = append_schema_prompt(prompt, schema)
+                prompt_body = append_schema_prompt(f"{prompt.rstrip()}\n\n{NO_SECRETS_RULE}", schema)
             prompt_parts = [
                 native_agent_skills_prompt(agent_skills, normalize_harness_name(selection.harness)),
                 workspace_prompt_context(prepared.layout, prepared.manifest_json),

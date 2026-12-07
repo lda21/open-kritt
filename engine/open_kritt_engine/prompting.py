@@ -685,6 +685,15 @@ def append_schema_prompt(prompt: str, schema: dict[str, Any] | None) -> str:
     return f"{prompt.rstrip()}\n\n{schema_prompt_block(schema)}"
 
 
+# Appended to every workflow step and post-script prompt, whatever the workflow's own text says.
+NO_SECRETS_RULE = (
+    "Never copy a secret value (password, API key, token, private key, connection-string credential, "
+    "signing key or similar) from the repository, its configuration or the environment into any output "
+    "field. Cite where it is (file and line) and the key or setting name only; describe the value by its "
+    "type if that matters."
+)
+
+
 def harness_prompt(filled_prompt: str, *, multi_output: bool, schema: dict[str, Any] | None = None) -> str:
     output_cardinality = (
         "This is a multi-output step: return every application record in results."
@@ -703,6 +712,7 @@ def harness_prompt(filled_prompt: str, *, multi_output: bool, schema: dict[str, 
         "using `stub`. If you found one or more results, set `stub` to false, set `stub_explanation` "
         "to an empty string, and place at least one application record in `results`. Never return "
         "`stub: false` with an empty `results` array; that is invalid and fails the attempt. "
-        f"{output_cardinality}"
+        f"{output_cardinality}\n\n"
+        f"{NO_SECRETS_RULE}"
     )
     return append_schema_prompt(prompt, schema)
