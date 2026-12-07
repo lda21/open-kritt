@@ -738,13 +738,16 @@ def restore_persistent_scan_checkout_cache(
         source = persisted_cache_dir / cache_base.name
         if not source.is_dir() or _read_ready_cache_checkout(cache_base) is not None:
             continue
-        if cache_base.exists():
-            shutil.rmtree(cache_base)
-        _copy_cache_tree(source, cache_base)
-        if _read_ready_cache_checkout(cache_base) is not None:
-            restored.append(cache_base.name)
-        else:
-            shutil.rmtree(cache_base, ignore_errors=True)
+        with _checkout_cache_entry_lock(cache_base):
+            if _read_ready_cache_checkout(cache_base) is not None:
+                continue
+            if cache_base.exists():
+                shutil.rmtree(cache_base)
+            _copy_cache_tree(source, cache_base)
+            if _read_ready_cache_checkout(cache_base) is not None:
+                restored.append(cache_base.name)
+            else:
+                shutil.rmtree(cache_base, ignore_errors=True)
     return restored
 
 
@@ -1171,7 +1174,48 @@ def _checkout_scan_repo_to_cache(
     ready = _read_ready_cache_checkout(cache_base)
     if ready is not None:
         return ready
+    with _checkout_cache_entry_lock(cache_base):
+        # Another worker may have finished this entry while we waited.
+        ready = _read_ready_cache_checkout(cache_base)
+        if ready is not None:
+            return ready
+        return _checkout_scan_repo_to_cache_locked(
+            cache_base=cache_base,
+            kind=kind,
+            repo_full=repo_full,
+            commit_sha=commit_sha,
+            github_token=github_token,
+        )
 
+
+@contextmanager
+def _checkout_cache_entry_lock(cache_base: Path):
+    """Serialize (re)building one checkout-cache entry across threads and processes.
+
+    The lock file lives in ``<cache_dir>/.locks`` (never inside ``cache_base``,
+    which is removed and rebuilt under the lock). Cache cleanup skips ``.locks``.
+    """
+
+    lock_dir = cache_base.parent / ".locks"
+    lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_path = lock_dir / f"{cache_base.name}.lock"
+    with _shared_workspace_thread_lock(lock_path):
+        with open(lock_path, "a") as lock_file:
+            fcntl.flock(lock_file, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_file, fcntl.LOCK_UN)
+
+
+def _checkout_scan_repo_to_cache_locked(
+    *,
+    cache_base: Path,
+    kind: str,
+    repo_full: str,
+    commit_sha: str,
+    github_token: str | None,
+) -> tuple[str, str]:
     if cache_base.exists():
         shutil.rmtree(cache_base)
 
