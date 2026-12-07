@@ -29,6 +29,7 @@ describe('new assessment form', () => {
     expect(form.attackerModel).toMatch(/unauthenticated remote attacker/);
     expect(form.scanJobLimit).toBe('400');
     expect(form.asvsLevel).toBe('2');
+    expect(form.codex_access_program).toBeNull();
   });
 
   it('blocks submitting until the revision is resolved and everything required is set', () => {

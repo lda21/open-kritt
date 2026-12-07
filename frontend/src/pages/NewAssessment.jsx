@@ -10,7 +10,11 @@ import ModelConfiguration, {
 import CodexAccessProgramSelect from '../components/CodexAccessProgramSelect.jsx';
 import RepositoryRevisionInput, { IDLE_REVISION, pinnedCommit } from '../components/RepositoryRevisionInput.jsx';
 import { Field, FieldError, Input, Label, Pills } from '../components/formControls.jsx';
-import { reconcileCodexAccessProgram, selectableCodexAccessPrograms } from '../lib/codexAccessPrograms.js';
+import {
+  codexAccessProgramLabel,
+  defaultedCodexAccessProgram,
+  selectableCodexAccessPrograms,
+} from '../lib/codexAccessPrograms.js';
 import { configuredModelCatalog, configuredModelProviders } from '../lib/modelProviders.js';
 import { requiredScanExtraKeys } from '../lib/scanExtras.js';
 import { isValidRemoteRepo } from '../lib/repositoryInput.js';
@@ -80,7 +84,7 @@ export function initialAssessmentForm(source = 'new') {
     model_provider: '',
     harness: '',
     thinking_effort: 'medium',
-    codex_access_program: '',
+    codex_access_program: null, // null: not chosen yet, preselect the preferred program
     workflowIds: null,
     neutralPreset: true,
     postScriptId: '',
@@ -213,7 +217,7 @@ export default function NewAssessment() {
   const missingExtra = expectedExtra.filter((key) => !(form.extra[key] || '').trim());
   const modelForm = { ...form, post_processing_model_override: false, model_overrides: {} };
   const selectablePrograms = selectableCodexAccessPrograms(refData.modelCatalog, modelForm);
-  const codexAccessProgram = reconcileCodexAccessProgram(form.codex_access_program, selectablePrograms);
+  const codexAccessProgram = defaultedCodexAccessProgram(form.codex_access_program, selectablePrograms);
   const modelValid = modelConfigurationIsValid(form, refData.modelProviders, refData.modelCatalog);
   const blocker = launchBlocker(form, refData, { modelValid, missingExtra });
   const portfolioIds = portfolioWorkflowIds(refData.workflows);
@@ -618,14 +622,16 @@ export default function NewAssessment() {
                 <li key={message}>{message}</li>
               ))}
             </ul>
-          ) : form.source === 'new' ? (
-            `${selectedWorkflows.length} scan${selectedWorkflows.length === 1 ? '' : 's'} on ${
-              form.repoKind === 'remote'
-                ? (pinnedCommit(form) || '').slice(0, 12) || 'an unresolved revision'
-                : 'a folder snapshot'
-            }`
           ) : (
-            `${form.existingScanIds.length} scan${form.existingScanIds.length === 1 ? '' : 's'} selected`
+            `${
+              form.source === 'new'
+                ? `${selectedWorkflows.length} scan${selectedWorkflows.length === 1 ? '' : 's'} on ${
+                    form.repoKind === 'remote'
+                      ? (pinnedCommit(form) || '').slice(0, 12) || 'an unresolved revision'
+                      : 'a folder snapshot'
+                  }`
+                : `${form.existingScanIds.length} scan${form.existingScanIds.length === 1 ? '' : 's'} selected`
+            }${selectablePrograms.length ? ` · access program: ${codexAccessProgramLabel(codexAccessProgram)}` : ''}`
           )}
         </div>
         <div style={{ display: 'flex', gap: 9 }}>

@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { configuredModelCatalog } from './modelProviders.js';
 import {
   codexAccessProgramLabel,
+  defaultedCodexAccessProgram,
+  preferredCodexAccessProgram,
   reconcileCodexAccessProgram,
   selectableCodexAccessPrograms,
 } from './codexAccessPrograms.js';
@@ -72,5 +74,16 @@ describe('codex access programs', () => {
     expect(reconcileCodexAccessProgram('', [])).toBe('');
     expect(codexAccessProgramLabel('')).toBe('Standard');
     expect(codexAccessProgramLabel('daybreak_blue')).toBe('Daybreak Blue');
+  });
+
+  it('preselects Daybreak Blue until the user chooses, then keeps the choice', () => {
+    expect(preferredCodexAccessProgram(['daybreak_blue', 'daybreak_red'])).toBe('daybreak_blue');
+    expect(preferredCodexAccessProgram(['daybreak_red'])).toBe('');
+    expect(defaultedCodexAccessProgram(null, ['daybreak_blue'])).toBe('daybreak_blue');
+    expect(defaultedCodexAccessProgram(undefined, ['daybreak_blue'])).toBe('daybreak_blue');
+    expect(defaultedCodexAccessProgram(null, [])).toBe('');
+    expect(defaultedCodexAccessProgram('', ['daybreak_blue'])).toBe('');
+    expect(defaultedCodexAccessProgram('daybreak_red', ['daybreak_blue', 'daybreak_red'])).toBe('daybreak_red');
+    expect(defaultedCodexAccessProgram('daybreak_red', ['daybreak_blue'])).toBe('');
   });
 });

@@ -64,6 +64,24 @@ export function reconcileCodexAccessProgram(program, selectable) {
   return program && selectable.includes(program) ? program : '';
 }
 
+/**
+ * The program a form preselects before the user chooses one: Daybreak Blue when
+ * it is selectable, otherwise '' (standard).
+ */
+export function preferredCodexAccessProgram(selectable) {
+  return selectable.includes('daybreak_blue') ? 'daybreak_blue' : '';
+}
+
+/**
+ * Like reconcileCodexAccessProgram, but a program of null or undefined means the
+ * user has not chosen yet and yields the preferred program. An explicit choice,
+ * including '' (standard), is kept.
+ */
+export function defaultedCodexAccessProgram(program, selectable) {
+  if (program === null || program === undefined) return preferredCodexAccessProgram(selectable);
+  return reconcileCodexAccessProgram(program, selectable);
+}
+
 export function codexAccessProgramLabel(program) {
   return CODEX_ACCESS_PROGRAM_LABELS[program] || program || CODEX_ACCESS_PROGRAM_LABELS.standard;
 }
