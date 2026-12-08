@@ -9,10 +9,11 @@ from types import SimpleNamespace
 
 import pytest
 
+from open_kritt_engine import harnesses as harnesses_module
 from open_kritt_engine import job_audit
 from open_kritt_engine import post_processing as post_processing_module
 from open_kritt_engine import worker as worker_module
-from open_kritt_engine.harnesses import HarnessError, HarnessOutput, HarnessResult
+from open_kritt_engine.harnesses import CodexHarness, HarnessError, HarnessOutput, HarnessResult
 from open_kritt_engine.job_audit import (
     JobAuditTrail,
     normalize_url,
@@ -783,6 +784,37 @@ def test_rate_limit_gets_no_feedback_and_finishes_interrupted(monkeypatch, tmp_p
     assert db.audit_events[1]["payload"]["outcome"] == "rate_limited"
     assert db.audit_events[1]["payload"]["feedback_eligible"] is False
     assert db.audit_events[2]["payload"]["status"] == "interrupted"
+
+
+def test_unknown_access_program_defers_the_step_and_is_audited(monkeypatch, tmp_path, runtime_config):
+    # A real Codex harness whose catalog state is "unknown" for the selected program.
+    monkeypatch.setattr(harnesses_module, "_run_process", lambda *a, **k: pytest.fail("Codex must not be started"))
+    marked = []
+    monkeypatch.setattr(worker_module, "mark_provider_account_rate_limited", lambda *args: marked.append(args))
+    harness = CodexHarness(
+        60,
+        model_provider="codex",
+        cyber_access_program="daybreak_blue",
+        allowed_access_programs=[],
+        unknown_access_programs=["standard", "daybreak_blue"],
+    )
+    db = StepDb()
+
+    with pytest.raises(RateLimitExhausted) as error:
+        run_step(monkeypatch, tmp_path, harness, db=db)
+
+    # The scan is deferred and retried (not failed), no login is blamed, and one attempt is recorded.
+    assert error.value.limit_kind == "access_program_unknown"
+    assert error.value.retry_after_seconds > 0
+    assert marked == []
+    assert events(db) == [("attempt_started", 1), ("attempt_finished", 1), ("job_finished", None)]
+    attempt = db.audit_events[1]["payload"]
+    assert attempt["outcome"] == "deferred"
+    assert attempt["error_code"] == "access_program_unknown"
+    assert attempt["retryable"] is True
+    assert attempt["feedback_eligible"] is False
+    assert db.audit_events[2]["payload"]["status"] == "interrupted"
+    assert db.metadata[0]["status"] == "interrupted"
 
 
 def test_exhausted_validation_failures_finish_failed(monkeypatch, tmp_path, runtime_config):

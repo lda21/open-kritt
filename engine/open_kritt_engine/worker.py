@@ -21,13 +21,14 @@ from .artifact_cleanup import (
 )
 from .assessments.worker_hook import retain_assessment_artifacts, run_pool_iteration
 from .claude_auth import ClaudeCredentialRateLimited
-from .codex_access import allowed_programs_for_model
+from .codex_access import ACCESS_PROGRAM_STALE_ENV, allowed_programs_for_model, unknown_programs_for_model
 from .codex_updater import CodexCliGate, CodexUpdater
 from .config import EngineConfig
 from .db import QUOTA_RETRY_MAX_SECONDS, Database, now_utc
 from .generation import GenerationRunner, GenerationValidationError
 from .harnesses import (
     CAPACITY_RATE_LIMIT_FAILURES,
+    CATALOG_PENDING_FAILURES,
     RETRYABLE_RATE_LIMIT_FAILURES,
     HarnessError,
     cleanup_stale_scan_sandboxes,
@@ -378,6 +379,14 @@ class Worker:
             )
             if configured_codex_home:
                 env["ENGINE_CODEX_HOME"] = configured_codex_home
+            # Read for every refresh, so a changed value applies without an engine restart.
+            stale_seconds = runtime_value(
+                ACCESS_PROGRAM_STALE_ENV,
+                env.get(ACCESS_PROGRAM_STALE_ENV),
+                data_dir=getattr(self.config, "data_dir", None),
+            )
+            if stale_seconds is not None:
+                env[ACCESS_PROGRAM_STALE_ENV] = stale_seconds
             self.model_catalog_refresher.refresh(env=env)
         except Exception:
             # Catalog refresh must never interrupt scan workers. The refresher
@@ -541,6 +550,7 @@ class Worker:
         )
 
     def _harness_for_model_selection(self, selection: ModelSelection):
+        allowed, unknown = self._access_program_state(selection)
         return harness_for(
             normalize_harness_name(selection.harness),
             timeout_seconds=self.runtime_harness_timeout_seconds(),
@@ -551,28 +561,37 @@ class Worker:
             runner_memory_mb=self.runtime_scan_runner_memory_mb(),
             runner_memory_reservation_mb=self.runtime_scan_runner_memory_reservation_mb(),
             cyber_access_program=selection.access_program,
-            allowed_access_programs=self._allowed_access_programs(selection),
+            allowed_access_programs=allowed,
+            unknown_access_programs=unknown,
         )
 
     def _allowed_access_programs(self, selection: ModelSelection) -> list[str] | None:
-        """Programs the latest Codex catalog lists for this model on every login.
+        """Programs the latest Codex catalog lists for this model on every login."""
+
+        return self._access_program_state(selection)[0]
+
+    def _access_program_state(self, selection: ModelSelection) -> tuple[list[str] | None, list[str] | None]:
+        """Programs the latest Codex catalog allows for this model, and those it left undecided.
 
         Read for each new job, so an entitlement withdrawn by the provider stops
-        further jobs at the next catalog refresh instead of being assumed.
+        further jobs at the next catalog refresh instead of being assumed. Only
+        the first list lets a job run. The second names programs whose state could
+        not be read: a job that needs one is deferred and retried, never run.
         """
 
         if selection.access_program is None:
-            return None
+            return None, None
         loader = getattr(self.db, "load_model_catalog_models", None)
         if loader is None:
-            return []
+            return [], None
         try:
             with self.db.connect() as conn:
                 models = loader(conn, provider="codex")
         except Exception:
-            LOGGER.warning("could not read the Codex model catalog; refusing the cyber access program")
-            return []
-        return allowed_programs_for_model(models, selection.model)
+            # The stored catalog could not be read, which says nothing about entitlement.
+            LOGGER.warning("could not read the Codex model catalog; holding the job that needs a cyber access program")
+            return [], [selection.access_program]
+        return allowed_programs_for_model(models, selection.model), unknown_programs_for_model(models, selection.model)
 
     def recover_orphaned_metadata(self, engine_started_at):
         with self.db.connect() as conn:
@@ -889,7 +908,9 @@ class Worker:
                 provider = getattr(exc, "provider", None)
                 account_home = getattr(exc, "account_home", None)
                 limit_kind = getattr(exc, "limit_kind", "rate_limited")
-                report_throttle(limit_kind, source="scan")  # adaptive concurrency hook
+                catalog_pending = limit_kind in CATALOG_PENDING_FAILURES
+                if not catalog_pending:
+                    report_throttle(limit_kind, source="scan")  # adaptive concurrency hook
                 if limit_kind not in CAPACITY_RATE_LIMIT_FAILURES:
                     mark_provider_account_rate_limited(provider, account_home)
                     if account_home and not provider_accounts_all_rate_limited(
@@ -905,6 +926,7 @@ class Worker:
                 retry_after_seconds = max(exc.retry_after_seconds, RATE_LIMIT_RESUME_DELAY_SECONDS)
                 autoscale_workers = (
                     limit_kind in CAPACITY_RATE_LIMIT_FAILURES
+                    and not catalog_pending
                     and self.runtime_autoscale_scan_workers_on_provider_capacity()
                 )
                 with self.db.connect() as conn:
@@ -924,6 +946,13 @@ class Worker:
                             "scan %s hit a provider or subagent capacity limit; applied its scan worker cap and "
                             "scheduled a retry",
                             scan["id"],
+                        )
+                    elif catalog_pending:
+                        LOGGER.warning(
+                            "scan %s is waiting for a readable model catalog (%s) and is scheduled for automatic "
+                            "retry; nothing was sent to the provider",
+                            scan["id"],
+                            limit_kind,
                         )
                     else:
                         LOGGER.warning("scan %s is rate limited and scheduled for automatic retry", scan["id"])

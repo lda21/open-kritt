@@ -22,10 +22,11 @@ from test_assessment_processor import (  # noqa: F401 - the autouse fixture appl
 from test_job_audit import VALID, ScriptedHarness, StepDb, scan_row
 from test_unit_outcomes import step
 
+from open_kritt_engine import harnesses as harnesses_module
 from open_kritt_engine import worker as worker_module
 from open_kritt_engine.adaptive_concurrency import ConcurrencyController, concurrency_mode, load_adaptive_settings
 from open_kritt_engine.assessments import processor as processor_module
-from open_kritt_engine.harnesses import HarnessError
+from open_kritt_engine.harnesses import CodexHarness, HarnessError
 from open_kritt_engine.models import Job, State
 from open_kritt_engine.unit_outcomes import UNIT_FAILED_PHASE, UNIT_REFUSED_PHASE
 from open_kritt_engine.worker import Worker
@@ -169,3 +170,46 @@ def test_default_mode_is_fixed_and_never_refuses_units(monkeypatch, tmp_path):
     assert all(controller.try_acquire() for _ in range(10)), "fixed mode never refuses a unit"
     controller.record_throttle("rate_limited", source="test")
     assert controller.try_acquire() is True, "a throttle does not limit units in fixed mode"
+
+
+def _codex_program_harness(*, allowed, unknown):
+    return CodexHarness(
+        60,
+        model_provider="codex",
+        cyber_access_program="daybreak_blue",
+        allowed_access_programs=allowed,
+        unknown_access_programs=unknown,
+    )
+
+
+def test_unknown_access_program_defers_the_scan_without_failing_or_throttling(
+    monkeypatch, tmp_path, runtime_config, throttles
+):
+    monkeypatch.setattr(harnesses_module, "_run_process", lambda *a, **k: pytest.fail("Codex must not be started"))
+    harness = _codex_program_harness(allowed=[], unknown=["standard", "daybreak_blue"])
+
+    did_work, db = run_scan_unit(monkeypatch, tmp_path, harness)
+
+    assert did_work is True
+    assert throttles == [], "an unreadable catalog is not provider throttling"
+    assert db.metadata[0]["status"] == "interrupted", "the unit is re-run later, not failed or given up"
+    assert len(db.deferred) == 1
+    scan_id, deferral = db.deferred[0]
+    assert deferral["limit_kind"] == "access_program_unknown"
+    assert deferral["autoscale_workers"] is False
+    assert deferral["retry_after_seconds"] >= 60
+    assert [change for change in db.status_changes if change[1] == "failed"] == [], "the scan is not failed"
+
+
+def test_known_unavailable_access_program_still_fails_the_scan(monkeypatch, tmp_path, runtime_config, throttles):
+    monkeypatch.setattr(harnesses_module, "_run_process", lambda *a, **k: pytest.fail("Codex must not be started"))
+    harness = _codex_program_harness(allowed=["standard"], unknown=[])
+
+    did_work, db = run_scan_unit(monkeypatch, tmp_path, harness)
+
+    assert did_work is True
+    assert db.deferred == [], "a program the catalog does not list is never retried"
+    assert db.metadata[0]["status"] == "failed"
+    assert [change[1] for change in db.status_changes] == ["failed"]
+    assert db.audit_events[1]["payload"]["error_code"] == "access_program_unavailable"
+    assert db.audit_events[1]["payload"]["retryable"] is False
