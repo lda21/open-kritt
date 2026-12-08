@@ -610,6 +610,40 @@ def test_capacity_throttle_defers_only_the_job(repo, tmp_path):
     assert first["available_at"] > second["available_at"]
 
 
+def test_unknown_access_program_defers_the_assessment_instead_of_failing_it(repo, tmp_path, monkeypatch):
+    marked, throttles = [], []
+    monkeypatch.setattr(processor_module, "mark_provider_account_rate_limited", lambda *args: marked.append(args))
+    monkeypatch.setattr(processor_module, "report_throttle", lambda *args, **kwargs: throttles.append(args))
+    store = make_store()
+    processor, _ = make_processor(store, repo, tmp_path)
+    harness = default_harness()
+    harness.responders["dedupe"] = [
+        HarnessError("catalog unreadable", code="access_program_unknown", retry_after_seconds=60)
+    ]
+    run_until_idle(processor, store, harness)
+    job = next(job for job in store.jobs if job["stage"] == "dedupe" and job["kind"] == "model")
+    assert job["status"] == "pending"
+    assert job["rate_limit_deferrals"] == 1
+    assert job["available_at"] > datetime.now(timezone.utc)
+    assert "waiting for the model catalog" in job["error"]
+    assert "access_program_unknown" in job["error"]
+    assert store.assessments[1]["status"] == "running"
+    assert marked == [], "no login is marked rate limited"
+    assert throttles == [], "an unreadable catalog is not provider throttling"
+
+
+def test_unknown_access_program_holds_every_pending_model_job(repo, tmp_path):
+    store = make_store()
+    processor, _ = make_processor(store, repo, tmp_path)
+    first, second = _pending_model_jobs(store, 2)
+    pending = _JobRateLimited(
+        "catalog", retry_after_seconds=60, provider="codex", account_home=None, limit_kind="access_program_unknown"
+    )
+    processor._defer_job(dict(first), pending)
+    assert second["available_at"] == first["available_at"]
+    assert second["rate_limit_deferrals"] == 0
+
+
 def test_rate_limit_gives_up_after_the_deferral_cap(repo, tmp_path):
     store = make_store()
     processor, _ = make_processor(store, repo, tmp_path)

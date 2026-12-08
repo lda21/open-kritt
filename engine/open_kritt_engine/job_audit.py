@@ -1001,6 +1001,9 @@ def _error_usage(error: BaseException | None) -> Any:
 def _failure_outcome(code: str | None) -> str:
     if code in {"rate_limited", "account_quota_limited", "provider_throttled", "subagent_limited"}:
         return "rate_limited"
+    if code == "access_program_unknown":
+        # Held before anything was sent: the access-program catalog could not be read.
+        return "deferred"
     if code == "cyber_safety_blocked":
         return "blocked"
     if code in {"output_validation_error", "invalid_json", "invalid_output"}:

@@ -35,6 +35,12 @@ ACCESS_PROGRAM_LABELS = {
     "daybreak_red": "Daybreak Red",
 }
 ACCESS_PROGRAMS_ENABLED_ENV = "ENGINE_CODEX_ACCESS_PROGRAMS"
+# A login whose programs cannot be read keeps its last successful answer this long.
+ACCESS_PROGRAM_STALE_ENV = "ENGINE_CODEX_ACCESS_PROGRAM_STALE_SECONDS"
+DEFAULT_ACCESS_PROGRAM_STALE_SECONDS = 30 * 60.0
+MAX_ACCESS_PROGRAM_STALE_SECONDS = 24 * 60 * 60.0
+# Catalog marker: programs of this model that a failed read left undecided.
+ACCESS_PROGRAMS_UNKNOWN_KEY = "accessProgramsUnknown"
 CONFIGURATION_KEY = "codex_access_program"
 CONFIGURATION_CAMEL_KEY = "codexAccessProgram"
 MAX_SESSION_FILES = 16
@@ -108,6 +114,39 @@ def scan_access_program(scan: Mapping[str, Any]) -> str | None:
     if value is None or (isinstance(value, str) and not value.strip()):
         return None
     return normalize_access_program(value) or str(value)
+
+
+def access_program_stale_seconds(env: Mapping[str, str] | None = None) -> float:
+    """How long a login's last successfully read programs may stand in for a failed read."""
+
+    source = os.environ if env is None else env
+    raw = source.get(ACCESS_PROGRAM_STALE_ENV)
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return DEFAULT_ACCESS_PROGRAM_STALE_SECONDS
+    if value != value or value < 0 or value > MAX_ACCESS_PROGRAM_STALE_SECONDS:
+        return DEFAULT_ACCESS_PROGRAM_STALE_SECONDS
+    return value
+
+
+def unknown_programs_for_model(models: Any, model: str) -> list[str]:
+    """Programs the stored catalog could neither confirm nor rule out for one model.
+
+    Recorded by the catalog refresh when a login's programs could not be read and
+    no recent earlier answer exists. It never grants anything: these programs are
+    absent from ``accessPrograms``, so a job that needs one waits instead of running.
+    """
+
+    if not isinstance(models, list):
+        return []
+    for entry in models:
+        if isinstance(entry, Mapping) and entry.get("id") == model:
+            programs = entry.get(ACCESS_PROGRAMS_UNKNOWN_KEY)
+            if isinstance(programs, list):
+                return [program for program in ACCESS_PROGRAMS if program in programs]
+            return []
+    return []
 
 
 def allowed_programs_for_model(models: Any, model: str) -> list[str]:

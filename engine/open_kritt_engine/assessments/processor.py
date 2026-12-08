@@ -44,6 +44,7 @@ from ..claude_auth import ClaudeCredentialRateLimited
 from ..db import QUOTA_RETRY_MAX_SECONDS, RATE_LIMIT_RETRY_MAX_SECONDS, rate_limit_retry_delay
 from ..harnesses import (
     CAPACITY_RATE_LIMIT_FAILURES,
+    CATALOG_PENDING_FAILURES,
     RETRYABLE_RATE_LIMIT_FAILURES,
     HarnessError,
     harness_failure_retry_count,
@@ -524,7 +525,9 @@ class AssessmentProcessor:
         self.store.fail_assessment(conn, assessment_id, sanitize_error(error))
 
     def _defer_job(self, job: dict[str, Any], exc: _JobRateLimited) -> None:
-        report_throttle(exc.limit_kind, source="assessment")  # adaptive concurrency hook
+        catalog_pending = exc.limit_kind in CATALOG_PENDING_FAILURES
+        if not catalog_pending:
+            report_throttle(exc.limit_kind, source="assessment")  # adaptive concurrency hook
         if exc.limit_kind not in CAPACITY_RATE_LIMIT_FAILURES:
             mark_provider_account_rate_limited(exc.provider, exc.account_home)
         deferrals = int(job.get("rate_limit_deferrals") or 0) + 1
@@ -545,15 +548,20 @@ class AssessmentProcessor:
                     conn,
                     int(job["id"]),
                     status="pending",
-                    error=sanitize_error(f"rate limited; retry scheduled: {exc}"),
+                    error=sanitize_error(
+                        f"waiting for the model catalog; retry scheduled: {exc}"
+                        if catalog_pending
+                        else f"rate limited; retry scheduled: {exc}"
+                    ),
                     rate_limit_deferrals=deferrals,
                     available_at=available_at,
                 )
             paused = 0
-            if exc.limit_kind in ACCOUNT_RATE_LIMIT_FAILURES:
-                # The limit is on the account, so the other pending model jobs of
-                # this assessment would only be limited in turn. They wait too,
-                # without counting a deferral of their own.
+            if exc.limit_kind in ACCOUNT_RATE_LIMIT_FAILURES or catalog_pending:
+                # The limit is on the account (or the catalog every job of this
+                # assessment depends on is unreadable), so the other pending model
+                # jobs would only be deferred in turn. They wait too, without
+                # counting a deferral of their own.
                 paused = self.store.delay_pending_model_jobs(
                     conn, int(job["assessment_id"]), until=available_at, exclude_job_id=int(job["id"])
                 )

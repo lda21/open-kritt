@@ -26,7 +26,9 @@ Token usage is recorded for rejected attempts too, when the harness reports it, 
 cost of retries appears in the audit trail.
 
 Attempt outcomes are `succeeded`, `rejected` (output failed JSON parsing or schema
-validation), `blocked` (a provider safety block), `rate_limited`, or `failed`. A job is
+validation), `blocked` (a provider safety block), `rate_limited`, `deferred`, or `failed`.
+`deferred` carries `error_code: access_program_unknown`: the engine could not read which
+Codex cyber access programs are available, so it sent nothing and scheduled a retry. A job is
 `interrupted` when it stops because of a rate limit or is set aside for a later retry.
 
 ### Tool-use summary

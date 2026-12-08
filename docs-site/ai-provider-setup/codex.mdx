@@ -202,6 +202,22 @@ Tool-free calls (such as structured post-processing) run Codex with `--ephemeral
 writes no session log; their metadata says `"source": "unavailable"`. The program is
 still passed to those calls.
 
+### When the programs cannot be read
+
+The engine re-reads each login's programs with every model catalog refresh. A read that
+fails says nothing about entitlement, so it is handled separately from a read that
+succeeds and does not list the program:
+
+- The failing login keeps its last successful answer for
+  `ENGINE_CODEX_ACCESS_PROGRAM_STALE_SECONDS` (default `1800`, `0` disables), and the engine
+  log warns that stale data is in use. Other logins are not affected. The answers are held
+  in memory, so they do not survive an engine restart.
+- With no recent answer, the program is unknown. Jobs that need it are not started. They
+  wait and are retried (`access_program_unknown`, shown like a rate limit) until a read
+  succeeds. They never run with standard access or another program.
+- A successful read that does not list the program still fails the job at once with
+  `access_program_unavailable`.
+
 ### Turn the feature off
 
 Set `ENGINE_CODEX_ACCESS_PROGRAMS=false` and restart the engine. The catalog then stops

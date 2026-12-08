@@ -41,13 +41,22 @@ NON_RETRYABLE_HARNESS_FAILURES = frozenset(
         "start_failed",
     }
 )
-CAPACITY_RATE_LIMIT_FAILURES = frozenset({"provider_throttled", "subagent_limited"})
+# The engine could not establish a precondition from its own catalog (nothing was sent to the
+# provider). The job waits and is retried like a throttled one, but no account is marked as
+# limited and concurrency is not reduced.
+CATALOG_PENDING_FAILURES = frozenset({"access_program_unknown"})
+CATALOG_PENDING_RETRY_SECONDS = 60.0
+CAPACITY_RATE_LIMIT_FAILURES = frozenset({"provider_throttled", "subagent_limited", *CATALOG_PENDING_FAILURES})
 RETRYABLE_RATE_LIMIT_FAILURES = frozenset({"rate_limited", "account_quota_limited", *CAPACITY_RATE_LIMIT_FAILURES})
 
 HARNESS_FAILURE_MESSAGES = {
     "access_program_unavailable": (
         "The selected Codex cyber access program is not available for this model and account. "
         "Choose a program the model catalog lists for this model, or use standard access."
+    ),
+    "access_program_unknown": (
+        "The engine could not confirm which Codex cyber access programs are available right now, "
+        "so this job was not started. It waits and is retried once the model catalog can be read again."
     ),
     "access_program_unverified": (
         "Codex did not confirm that the selected cyber access program was used for this request, "
@@ -1604,12 +1613,14 @@ class CodexHarness:
         runner_memory_reservation_mb: int = 0,
         cyber_access_program: str | None = None,
         allowed_access_programs: list[str] | None = None,
+        unknown_access_programs: list[str] | None = None,
     ):
         self.timeout_seconds = timeout_seconds
         self.model_provider = model_provider
         self.codex_model_provider = codex_model_provider
         self.cyber_access_program = cyber_access_program
         self.allowed_access_programs = allowed_access_programs
+        self.unknown_access_programs = unknown_access_programs
         self.cli_gate = cli_gate
         self.max_subagents = max(1, min(int(max_subagents), 5))
         self.runner_memory_mb = max(0, int(runner_memory_mb))
@@ -1644,10 +1655,19 @@ class CodexHarness:
             reason = "Codex cyber access programs are disabled by ENGINE_CODEX_ACCESS_PROGRAMS"
         elif program not in ACCESS_PROGRAMS:
             reason = f"unsupported Codex cyber access program {program!r}"
-        elif self.allowed_access_programs is None or program not in self.allowed_access_programs:
-            reason = f"the model catalog does not list {program!r} for {model!r} on every configured Codex login"
-        else:
+        elif self.allowed_access_programs is not None and program in self.allowed_access_programs:
             return
+        elif self.unknown_access_programs and program in self.unknown_access_programs:
+            # Not known to be unavailable: the catalog could not be read. Do not run (never with
+            # other access), but let the job wait for a readable catalog instead of failing it.
+            raise HarnessError(
+                f"the model catalog could not establish whether {program!r} is available for {model!r}",
+                code="access_program_unknown",
+                harness="codex",
+                retry_after_seconds=CATALOG_PENDING_RETRY_SECONDS,
+            )
+        else:
+            reason = f"the model catalog does not list {program!r} for {model!r} on every configured Codex login"
         raise HarnessError(reason, code="access_program_unavailable", harness="codex")
 
     def _with_access_evidence(
@@ -2155,6 +2175,7 @@ def harness_for(
     runner_memory_reservation_mb: int = 0,
     cyber_access_program: str | None = None,
     allowed_access_programs: list[str] | None = None,
+    unknown_access_programs: list[str] | None = None,
 ):
     normalized = normalize_harness_name(name)
     if cyber_access_program is not None and normalized != "codex":
@@ -2175,6 +2196,7 @@ def harness_for(
             runner_memory_reservation_mb=runner_memory_reservation_mb,
             cyber_access_program=cyber_access_program,
             allowed_access_programs=allowed_access_programs,
+            unknown_access_programs=unknown_access_programs,
         )
     if normalized == "claude-code":
         return ClaudeHarness(

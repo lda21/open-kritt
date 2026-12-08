@@ -110,7 +110,8 @@ def test_programs_are_offered_only_when_every_login_allows_them(monkeypatch):
     assert by_id["gpt-6-luna"]["accessPrograms"] == ["standard"]
 
 
-def test_a_failed_login_lookup_withdraws_all_programs(monkeypatch):
+def test_a_failed_login_lookup_without_an_earlier_answer_offers_no_program(monkeypatch):
+    model_catalog._LOGIN_ACCESS_PROGRAMS.clear()
     _patch_logins(
         monkeypatch,
         {
@@ -120,7 +121,10 @@ def test_a_failed_login_lookup_withdraws_all_programs(monkeypatch):
     )
     models, _ = model_catalog.normalize_catalog_models([_entry("gpt-6-sol", ["standard", "daybreakBlue"])])
     result = model_catalog._apply_codex_access_programs(models, {"ENGINE_CODEX_HOME": "/a/.codex,/b/.codex"}, 5)
-    assert result == [{key: value for key, value in models[0].items() if key != "accessPrograms"}]
+    stripped = {key: value for key, value in models[0].items() if key != "accessPrograms"}
+    # Nothing is offered; the undecided programs are recorded so jobs wait instead of failing.
+    assert result == [{**stripped, "accessProgramsUnknown": ["standard", "daybreak_blue"]}]
+    assert codex_access.allowed_programs_for_model(result, "gpt-6-sol") == []
 
 
 def test_kill_switch_removes_programs_from_catalog():
@@ -409,9 +413,47 @@ def _allowed(db, selection):
     return worker_module.Worker._allowed_access_programs(engine, selection)
 
 
+def _state(db, selection):
+    engine = worker_module.Worker.__new__(worker_module.Worker)
+    engine.db = db
+    return worker_module.Worker._access_program_state(engine, selection)
+
+
 def test_worker_reads_programs_from_latest_catalog():
     selection = ModelSelection("gpt-6-sol", "codex", "codex", "high", access_program="daybreak_blue")
     db = _FakeDb([{"id": "gpt-6-sol", "accessPrograms": ["standard", "daybreak_blue"]}])
     assert _allowed(db, selection) == ["standard", "daybreak_blue"]
     assert _allowed(db, ModelSelection("gpt-6-sol", "codex", "codex", "high")) is None
     assert _allowed(_FakeDb(error=RuntimeError("db down")), selection) == []
+    assert _state(_FakeDb(error=RuntimeError("db down")), selection) == ([], ["daybreak_blue"])
+    assert _state(db, selection) == (["standard", "daybreak_blue"], [])
+    unknown = _FakeDb([{"id": "gpt-6-sol", "accessProgramsUnknown": ["standard", "daybreak_blue", "bogus"]}])
+    assert _state(unknown, selection) == ([], ["standard", "daybreak_blue"])
+
+
+def test_catalog_refresh_reads_the_stale_window_live_from_runtime_settings(monkeypatch, tmp_path):
+    import threading
+
+    runtime_path = tmp_path / "engine-runtime.env"
+    monkeypatch.setenv("ENGINE_RUNTIME_CONFIG_PATH", str(runtime_path))
+    monkeypatch.delenv("ENGINE_CODEX_ACCESS_PROGRAM_STALE_SECONDS", raising=False)
+    monkeypatch.setattr(worker_module, "provider_environment", lambda: {})
+    seen = []
+    engine = worker_module.Worker.__new__(worker_module.Worker)
+    engine.config = type("Config", (), {"data_dir": str(tmp_path)})()
+    engine.model_catalog_refresher = type("Refresher", (), {"refresh": lambda self, env: seen.append(dict(env))})()
+    engine._model_catalog_refresh_lock = threading.Lock()
+
+    def refresh():
+        engine._model_catalog_refresh_lock.acquire()
+        worker_module.Worker._refresh_model_catalogs(engine)
+        return seen[-1].get("ENGINE_CODEX_ACCESS_PROGRAM_STALE_SECONDS")
+
+    runtime_path.write_text("ENGINE_CODEX_HOME=/root/.codex\n", encoding="utf-8")
+    assert refresh() is None, "unset: the catalog applies its 30 minute default"
+    monkeypatch.setenv("ENGINE_CODEX_ACCESS_PROGRAM_STALE_SECONDS", "900")
+    assert refresh() == "900"
+    runtime_path.write_text(
+        "ENGINE_CODEX_HOME=/root/.codex\nENGINE_CODEX_ACCESS_PROGRAM_STALE_SECONDS=120\n", encoding="utf-8"
+    )
+    assert refresh() == "120", "the runtime settings file wins and applies without a restart"
