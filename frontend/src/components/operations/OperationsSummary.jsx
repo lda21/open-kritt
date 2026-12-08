@@ -1,5 +1,5 @@
 import { Link } from 'react-router-dom';
-import { itemSummary } from '../../lib/operations.js';
+import { bottleneckTone, itemSummary } from '../../lib/operations.js';
 import { useOperationsStatus } from '../../lib/useOperationsStatus.js';
 
 // Compact, reusable engine-status chip. Drop it into a scan or assessment page:
@@ -34,7 +34,7 @@ export function OperationsSummaryView({ response, scanId = null, assessmentId = 
     }
     if (model.bottleneck && !['no_queued_work', 'no_waiting_work', 'none'].includes(model.bottleneck.code)) {
       parts.push(model.bottleneck.summary);
-      tone = model.bottleneck.code === 'provider_throttling' ? 'pend' : 'run';
+      tone = bottleneckTone(model.bottleneck.code);
     }
     if (stale) {
       parts.unshift('Stale');

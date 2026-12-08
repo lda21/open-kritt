@@ -209,6 +209,9 @@ export const api = {
     request(`/accounts/${encodeURIComponent(provider)}/account/${encodeURIComponent(accountId)}`, {
       method: 'DELETE',
     }),
+  // switch a Codex/Claude login on or off for new jobs; answers with the overview
+  setProviderAccountEnabled: (provider, path, enabled) =>
+    request(`/accounts/${encodeURIComponent(provider)}/enabled`, { method: 'PATCH', body: { path, enabled } }),
   startCodexWeeklyUsage: (accountId) =>
     request(`/accounts/codex/account/${encodeURIComponent(accountId)}/start-weekly`, { method: 'POST' }),
   useCodexManualReset: (accountId) =>

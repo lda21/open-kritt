@@ -6,6 +6,14 @@ export const OPERATIONS_POLL_MS = 5000;
 const num = (value) => (typeof value === 'number' && Number.isFinite(value) ? value : null);
 const int = (value) => num(value) ?? 0;
 
+// Bottlenecks where work is waiting on the provider side: throttling, or no
+// account with the needed access program and usage left ("out of usage").
+const WAITING_BOTTLENECK_CODES = new Set(['provider_throttling', 'no_eligible_account']);
+
+export function bottleneckTone(code) {
+  return WAITING_BOTTLENECK_CODES.has(code) ? 'pend' : 'run';
+}
+
 export function formatDuration(seconds) {
   const value = num(seconds);
   if (value === null) return '—';

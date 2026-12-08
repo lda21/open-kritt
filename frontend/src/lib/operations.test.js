@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   backoffRemainingNow,
+  bottleneckTone,
   describeEstimate,
   formatDuration,
   levelFor,
@@ -80,5 +81,13 @@ describe('operations helpers', () => {
     expect(points[1]).toBe(null);
     expect(sparklinePath(points)).toMatch(/^M\S+ \S+M\S+ \S+L/);
     expect(sparklinePoints([5], { width: 10, height: 10 })).toEqual([]);
+  });
+});
+
+describe('bottleneckTone', () => {
+  it('marks out-of-usage waits like provider throttling', () => {
+    expect(bottleneckTone('no_eligible_account')).toBe('pend');
+    expect(bottleneckTone('provider_throttling')).toBe('pend');
+    expect(bottleneckTone('runner_slots')).toBe('run');
   });
 });

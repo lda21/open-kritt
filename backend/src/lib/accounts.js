@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
+import { accountIsEnabled, readDisabledHomes, readEngineAccountStatus } from './accountEnablement.js';
 import { renewClaudeCredential } from './claudeCredentials.js';
 import { providerCredentialStatuses } from './providerCredentials.js';
 import { CLAUDE_ACCOUNTS_ROOT, CLAUDE_HOME } from './providerLogins.js';
@@ -245,7 +246,24 @@ export async function fetchExecutorAccounts({
   return loaded.length ? { providers: loaded } : null;
 }
 
-export function buildAccountsOverview(statuses, executorAccounts) {
+function withEngineState(providerId, account, accountState) {
+  if (!['codex', 'claude'].includes(providerId)) return account;
+  const path = String(account.path || '').replace(/\/+$/, '');
+  return {
+    ...account,
+    enabled: accountIsEnabled(providerId, path, accountState?.disabledHomes),
+    engine: accountState?.engineStatus?.accounts?.get(`${providerId}:${path}`) || null,
+  };
+}
+
+export function readAccountState({ runtimeConfigPath, statusPath } = {}) {
+  return {
+    disabledHomes: readDisabledHomes(runtimeConfigPath ? { runtimeConfigPath } : undefined),
+    engineStatus: readEngineAccountStatus(statusPath ? { statusPath } : undefined),
+  };
+}
+
+export function buildAccountsOverview(statuses, executorAccounts, accountState = null) {
   const executorProviders = new Map(
     (Array.isArray(executorAccounts?.providers) ? executorAccounts.providers : [])
       .filter((provider) => provider && typeof provider.kind === 'string')
@@ -255,7 +273,10 @@ export function buildAccountsOverview(statuses, executorAccounts) {
   const providers = statuses.map((status) => {
     const executorProvider = executorProviders.get(status.id);
     const accounts = Array.isArray(executorProvider?.accounts)
-      ? executorProvider.accounts.map(safeAccount).filter(Boolean)
+      ? executorProvider.accounts
+          .map(safeAccount)
+          .filter(Boolean)
+          .map((account) => withEngineState(status.id, account, accountState))
       : [];
     const hasActiveAccount = accounts.some((account) => account.active);
     const configured = status.configured || hasActiveAccount;
@@ -266,6 +287,7 @@ export function buildAccountsOverview(statuses, executorAccounts) {
       total: accounts.length,
       limited: accounts.filter((account) => account.statusKind === 'limited').length,
       stale: accounts.filter((account) => account.statusKind === 'stale').length,
+      disabled: accounts.filter((account) => account.enabled === false).length,
       accounts,
     };
   });
@@ -280,24 +302,35 @@ export function buildAccountsOverview(statuses, executorAccounts) {
   };
 }
 
-export async function getAccountsOverview({ refresh = false, statusOptions, executorOptions } = {}) {
+export async function getAccountsOverview({
+  refresh = false,
+  statusOptions,
+  executorOptions,
+  accountStateOptions,
+} = {}) {
   const [statuses, executorAccounts] = await Promise.all([
     Promise.resolve(providerCredentialStatuses(statusOptions)),
     fetchExecutorAccounts({ refresh, ...executorOptions }),
   ]);
-  return buildAccountsOverview(statuses, executorAccounts);
+  return buildAccountsOverview(statuses, executorAccounts, readAccountState(accountStateOptions));
 }
 
 export function getAccountsSummary({ statusOptions } = {}) {
   return buildAccountsOverview(providerCredentialStatuses(statusOptions), null);
 }
 
-export async function getAccountProvider(providerId, { refresh = false, statusOptions, executorOptions } = {}) {
+export async function getAccountProvider(
+  providerId,
+  { refresh = false, statusOptions, executorOptions, accountStateOptions } = {}
+) {
   const status = providerCredentialStatuses(statusOptions).find((provider) => provider.id === providerId);
   if (!status) return null;
   const executorProvider = await fetchExecutorProvider(providerId, { refresh, ...executorOptions });
-  const provider = buildAccountsOverview([status], executorProvider ? { providers: [executorProvider] } : null)
-    .providers[0];
+  const provider = buildAccountsOverview(
+    [status],
+    executorProvider ? { providers: [executorProvider] } : null,
+    readAccountState(accountStateOptions)
+  ).providers[0];
   return {
     ...provider,
     loadError: executorProvider ? null : 'Account status is unavailable.',

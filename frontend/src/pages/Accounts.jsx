@@ -27,6 +27,7 @@ export default function Accounts() {
   const [error, setError] = useState(null);
   const [editing, setEditing] = useState(null);
   const [removingAccount, setRemovingAccount] = useState(null);
+  const [switchingAccount, setSwitchingAccount] = useState(null);
   const [startingUsage, setStartingUsage] = useState(() => new Set());
   const [resettingUsage, setResettingUsage] = useState(() => new Set());
   const [loadingProviders, setLoadingProviders] = useState(() => new Set());
@@ -135,6 +136,33 @@ export default function Accounts() {
     }
   };
 
+  const switchAccount = async (provider, account, enabled) => {
+    const label = account.email || account.label;
+    if (
+      !enabled &&
+      !window.confirm(
+        `Stop using ${label} for new jobs?\n\nIt stays signed in and running jobs finish. Jobs that need it wait for another eligible account.`
+      )
+    ) {
+      return;
+    }
+    const key = `${provider.id}:${account.path}`;
+    const previous = data;
+    setData(setAccountEnabledInOverview(data, provider.id, account.path, enabled));
+    try {
+      setError(null);
+      setSwitchingAccount(key);
+      const next = await api.setProviderAccountEnabled(provider.id, account.path, enabled);
+      const updated = next?.providers?.find((candidate) => candidate.id === provider.id);
+      setData((current) => (updated ? replaceAccountProvider(current, updated) : current));
+    } catch (nextError) {
+      setData(previous);
+      setError(nextError);
+    } finally {
+      setSwitchingAccount(null);
+    }
+  };
+
   const startWeeklyUsage = async (account) => {
     setError(null);
     setStartingUsage((current) => updatePendingAccounts(current, account.id, true));
@@ -198,6 +226,8 @@ export default function Accounts() {
                 onEdit={() => setEditing(provider)}
                 onRemove={() => remove(provider)}
                 onRemoveAccount={(account) => removeLoginAccount(provider, account)}
+                onSwitchAccount={(account, enabled) => switchAccount(provider, account, enabled)}
+                switchingAccount={switchingAccount}
                 onStartWeeklyUsage={startWeeklyUsage}
                 onUseManualReset={useManualReset}
                 removingAccount={removingAccount}
@@ -235,6 +265,8 @@ function ProviderCard({
   onEdit,
   onRemove,
   onRemoveAccount,
+  onSwitchAccount,
+  switchingAccount,
   onStartWeeklyUsage,
   onUseManualReset,
   removingAccount,
@@ -287,6 +319,7 @@ function ProviderCard({
       <div className="account-provider-meta">
         <span>{provider.active || 0} active</span>
         <span>{provider.total || 0} total</span>
+        {provider.disabled > 0 && <span>{provider.disabled} switched off</span>}
         {provider.source && <span>{SOURCE_LABELS[provider.source] || provider.source}</span>}
       </div>
 
@@ -307,6 +340,8 @@ function ProviderCard({
               providerId={provider.id}
               account={account}
               onRemove={() => onRemoveAccount(account)}
+              onSwitch={(enabled) => onSwitchAccount(account, enabled)}
+              switching={switchingAccount === `${provider.id}:${account.path}`}
               onStartWeeklyUsage={() => onStartWeeklyUsage(account)}
               onUseManualReset={() => onUseManualReset(account)}
               removing={removingAccount === `${provider.id}:${account.id}`}
@@ -435,6 +470,8 @@ function AccountDetail({
   providerId,
   account,
   onRemove,
+  onSwitch,
+  switching,
   onStartWeeklyUsage,
   onUseManualReset,
   removing,
@@ -461,6 +498,10 @@ function AccountDetail({
         </div>
         <span className={`account-kind account-kind-${account.statusKind}`}>{account.status}</span>
       </div>
+
+      {typeof account.enabled === 'boolean' && (
+        <AccountEngineStatus account={account} onSwitch={onSwitch} switching={switching} />
+      )}
 
       {account.plan && (
         <div style={{ fontSize: 12, color: 'var(--text-2)', marginTop: 10 }}>
@@ -510,6 +551,87 @@ function AccountDetail({
           </Button>
         </div>
       )}
+    </div>
+  );
+}
+
+const ENGINE_ERROR_LABELS = {
+  account_quota_limited: 'Out of usage',
+  quota_exceeded: 'Out of usage',
+  model_access_denied: 'Model access denied',
+  access_program_unavailable: 'Access program not available',
+  account_unavailable: 'No eligible account',
+  provider_rejected: 'Provider rejected the request',
+  rate_limited: 'Rate limited',
+  cyber_safety_blocked: 'Cyber-safety block',
+};
+
+/** Rows describing how the engine sees a login: switch, programs, usage, last error. */
+export function accountEngineRows(account, now = Date.now()) {
+  const engine = account?.engine || null;
+  const rows = [{ label: 'Use for new jobs', value: account?.enabled === false ? 'Off' : 'On' }];
+  if (engine?.entitledPrograms) {
+    rows.push({
+      label: 'Access programs',
+      value: engine.entitledPrograms.length ? engine.entitledPrograms.join(', ') : 'Standard only',
+    });
+  }
+  const exhaustedUntil = new Date(engine?.exhaustedUntil || '').getTime();
+  if (Number.isFinite(exhaustedUntil) && exhaustedUntil > now) {
+    rows.push({
+      label: 'Out of usage until',
+      value: new Date(exhaustedUntil).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
+    });
+  } else if (engine?.state === 'probing') {
+    rows.push({ label: 'Usage', value: 'Checking again on the next job' });
+  }
+  if (engine?.lastErrorClass) {
+    rows.push({
+      label: 'Last error',
+      value: ENGINE_ERROR_LABELS[engine.lastErrorClass] || engine.lastErrorClass.replace(/_/g, ' '),
+    });
+  }
+  return rows;
+}
+
+export function setAccountEnabledInOverview(overview, providerId, path, enabled) {
+  if (!overview) return overview;
+  return recalculateOverview(
+    overview,
+    overview.providers.map((provider) => {
+      if (provider.id !== providerId) return provider;
+      const accounts = provider.accounts.map((account) => (account.path === path ? { ...account, enabled } : account));
+      return { ...provider, accounts, disabled: accounts.filter((account) => account.enabled === false).length };
+    })
+  );
+}
+
+export function AccountEngineStatus({ account, onSwitch, switching = false }) {
+  const enabled = account.enabled !== false;
+  const label = account.email || account.label;
+  return (
+    <div className="account-engine-status" data-enabled={enabled ? 'true' : 'false'}>
+      <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, marginTop: 10 }}>
+        <input
+          type="checkbox"
+          role="switch"
+          checked={enabled}
+          disabled={switching || !onSwitch}
+          aria-label={`Use ${label} for new jobs`}
+          onChange={(event) => onSwitch?.(event.target.checked)}
+        />
+        {switching ? 'Saving…' : enabled ? 'Used for new jobs' : 'Switched off: no new jobs use this account'}
+      </label>
+      <div className="account-detail-grid">
+        {accountEngineRows(account)
+          .slice(1)
+          .map((row) => (
+            <div key={row.label}>
+              <div className="mono account-kicker">{row.label}</div>
+              <div style={{ fontSize: 11.5, marginTop: 3, overflowWrap: 'anywhere' }}>{row.value}</div>
+            </div>
+          ))}
+      </div>
     </div>
   );
 }
