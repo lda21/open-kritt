@@ -520,6 +520,25 @@ class PostgresAssessmentStore:
             (assessment_id, stage),
         ).fetchall()
 
+    def load_plan_rows(self, conn, assessment_id: int) -> list[dict[str, Any]]:
+        """The stage plans of an assessment: ``id``, ``stage`` and ``output_json``."""
+
+        return conn.execute(
+            """
+            SELECT id, stage, output_json FROM workflows.assessment_jobs
+            WHERE assessment_id = %s AND kind = 'plan'
+            ORDER BY id ASC
+            """,
+            (assessment_id,),
+        ).fetchall()
+
+    def count_ranked_findings(self, conn, assessment_id: int) -> int:
+        row = conn.execute(
+            "SELECT count(*) AS n FROM workflows.assessment_findings WHERE assessment_id = %s AND rank IS NOT NULL",
+            (assessment_id,),
+        ).fetchone()
+        return int(row["n"])
+
     def count_open_jobs(self, conn, assessment_id: int, stage: str) -> int:
         row = conn.execute(
             """

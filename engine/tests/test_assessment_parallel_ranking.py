@@ -456,10 +456,11 @@ def test_a_finding_that_cannot_be_ranked_is_isolated_and_reported_not_lost_silen
     assert store.assessments[1]["stage"] != "ranking"
 
 
-def test_job_limit_plan_is_not_extended(repo, tmp_path):
+def test_plan_cut_by_an_unchanged_job_limit_gets_no_replacement_jobs(repo, tmp_path):
     store, ids = ranking_store(60, planned=1)
     plan = next(job for job in store.jobs if job["kind"] == "plan")
     plan["output_json"].update(skipped=2, skipped_reason="job_limit")
+    store.assessments[1]["configuration"] = {"job_limit": 1, "stages": {"requirements": False}}
     processor, _ = make_processor(store, repo, tmp_path)
 
     run_ranking(processor, store, FakeHarness(responders={"ranking": evidence_responder}))

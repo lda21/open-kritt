@@ -172,6 +172,8 @@ MODEL_STAGES = ("dedupe", "validation", "ranking", "applicability", "requirement
 # its own targets and merges its result into the current order (see ``_ranking_spec``).
 # Only the first batch of an assessment runs alone, so the others have anchors.
 SERIAL_STAGES: frozenset[str] = frozenset()
+# Stages whose plan is extended when the job limit is raised after it cut the plan.
+EXTENDABLE_STAGES = ("validation", "ranking", "requirements")
 RANKING_GUARD_RETRIES_ENV = "ENGINE_ASSESSMENT_RANKING_GUARD_RETRIES"
 EVENT_RANKING_GUARDS_RESOLVED = "ranking_guards_resolved"
 # Stages whose model output carries evidence the engine must verify.
@@ -503,6 +505,11 @@ class AssessmentProcessor:
                 conn.commit()
                 return True
             try:
+                if self._extend_cut_plans(conn, current, stage):
+                    # The job limit was raised: units a plan had skipped for it are planned now.
+                    self.store.touch(conn, assessment_id)
+                    conn.commit()
+                    return True
                 if not self.store.plan_exists(conn, assessment_id, stage):
                     specs = self._plan_stage(conn, current, stage)
                     self.store.insert_jobs(conn, assessment_id, stage, specs)
@@ -791,6 +798,8 @@ class AssessmentProcessor:
                     dedupe_reason=fields["dedupe_reason"],
                     dedupe_details=fields["dedupe_details"],
                 )
+        elif stage == "validation":
+            self._reset_stale_ranks(conn, assessment_id)
         elif stage == "ranking":
             self._note_unranked(conn, assessment_id)
         elif stage == "requirements":
@@ -1388,8 +1397,11 @@ class AssessmentProcessor:
         return loader(conn, assessment_id, "ranking")
 
     def _ranking_needs_first_batch(self, conn, assessment: dict[str, Any]) -> bool:
-        """True until one ranking batch of the assessment is completed: the first batch runs alone."""
+        """True while no finding of the assessment is ranked: the first batch runs alone."""
 
+        counter = getattr(self.store, "count_ranked_findings", None)
+        if counter is not None:
+            return counter(conn, int(assessment["id"])) == 0
         return not any(
             job.get("kind") == "model" and job["status"] == "completed"
             for job in self._ranking_jobs(conn, int(assessment["id"]))
@@ -1440,6 +1452,11 @@ class AssessmentProcessor:
         missing = free_batches_needed(free, failures) - spare
         if missing <= 0:
             return 0
+        self._insert_ranking_jobs(conn, assessment_id, model_jobs, missing, {"replacement": True})
+        LOGGER.info("assessment %s: planned %s more ranking job(s) for unranked findings", assessment_id, missing)
+        return missing
+
+    def _insert_ranking_jobs(self, conn, assessment_id: int, model_jobs: list, count: int, marker: dict) -> None:
         indexes = [int((job.get("target") or {}).get("batch") or 0) for job in model_jobs]
         first = max([len(model_jobs), *indexes]) + 1
         self.store.insert_jobs(
@@ -1447,12 +1464,166 @@ class AssessmentProcessor:
             assessment_id,
             "ranking",
             [
-                {"target_key": f"batch-{index:04d}", "kind": "model", "target": {"batch": index, "replacement": True}}
-                for index in range(first, first + missing)
+                {"target_key": f"batch-{index:04d}", "kind": "model", "target": {"batch": index, **marker}}
+                for index in range(first, first + count)
             ],
         )
-        LOGGER.info("assessment %s: planned %s more ranking job(s) for unranked findings", assessment_id, missing)
-        return missing
+
+    # -- plans cut by the job limit ---------------------------------------------------------
+
+    def _plan_rows(self, conn, assessment_id: int) -> dict[str, dict[str, Any]]:
+        loader = getattr(self.store, "load_plan_rows", None)
+        rows = (
+            loader(conn, assessment_id)
+            if loader is not None
+            else [job for job in self.store.load_jobs(conn, assessment_id) if job.get("kind") == "plan"]
+        )
+        return {row["stage"]: row for row in rows}
+
+    def _stage_jobs(self, conn, assessment_id: int, stage: str) -> list[dict[str, Any]]:
+        loader = getattr(self.store, "load_job_targets", None) or self.store.load_jobs
+        return [job for job in loader(conn, assessment_id, stage) if job.get("kind") == "model"]
+
+    def _extend_cut_plans(self, conn, assessment: dict[str, Any], stage: str) -> bool:
+        """Plan the units a stage plan skipped for the job limit, once the limit allows them.
+
+        The limit is ``configuration.job_limit`` of the assessment and is read here each
+        time, so raising it on an assessment in flight is enough. The plan of the current
+        stage is extended in place. A validation plan is also extended while the assessment
+        is in its ranking stage: the assessment then returns to validation, the ranking
+        jobs wait, and findings ranked before they were validated are ranked again (see
+        ``_reset_stale_ranks``). Later stages build on validation and ranking, so nothing
+        is extended behind them. Dedupe results are never touched. Call with the row locked.
+        """
+
+        if stage not in EXTENDABLE_STAGES:
+            return False
+        plans = self._plan_rows(conn, int(assessment["id"]))
+        for candidate in EXTENDABLE_STAGES:
+            if candidate != stage and not (candidate == "validation" and stage == "ranking"):
+                continue
+            plan = plans.get(candidate)
+            output = plan.get("output_json") if plan and isinstance(plan.get("output_json"), dict) else {}
+            if output.get("skipped_reason") != "job_limit" or int(output.get("skipped") or 0) <= 0:
+                continue
+            added = self._extend_plan(conn, assessment, candidate, plan, dict(output))
+            if added:
+                LOGGER.info(
+                    "assessment %s: the job limit allows %s more %s job(s); the plan was extended",
+                    assessment["id"],
+                    added,
+                    candidate,
+                )
+                if candidate != stage:
+                    self.store.set_stage(conn, int(assessment["id"]), candidate)
+                return True
+        return False
+
+    def _extend_plan(self, conn, assessment: dict[str, Any], stage: str, plan: dict, output: dict[str, Any]) -> int:
+        assessment_id = int(assessment["id"])
+        findings = self.store.load_findings(conn, assessment_id)
+        canonical = [record for record in findings if record.get("is_canonical") is not False]
+        budget, remaining = self._budget(conn, assessment, stage, canonical_count=len(canonical))
+        if budget <= 0:
+            return 0
+        jobs = self._stage_jobs(conn, assessment_id, stage)
+        known = {job["target_key"] for job in jobs}
+        extension: dict[str, Any] = {}
+        if stage == "validation":
+            member_counts: dict[int, int] = {}
+            for record in findings:
+                if record.get("canonical_id") is not None:
+                    member_counts[int(record["canonical_id"])] = member_counts.get(int(record["canonical_id"]), 0) + 1
+            rows = [(unit, validation_job_row(unit)) for unit in validation_units(canonical, member_counts)]
+            missing = [(unit, row) for unit, row in rows if row["target_key"] not in known]
+            added = missing[:budget]
+            if not added:
+                return 0
+            self.store.insert_jobs(conn, assessment_id, stage, [row for _unit, row in added])
+            added_ids = sorted(int(record["id"]) for unit, _row in added for record in unit)
+            skipped_ids = [int(record["id"]) for unit, _row in missing[budget:] for record in unit]
+            skipped = len(skipped_ids)
+            output["planned_findings"] = int(output.get("planned_findings") or 0) + len(added_ids)
+            output["skipped_finding_ids"] = skipped_ids
+            # Findings ranked before this validation are ranked again once it is done.
+            output["rerank_finding_ids"] = sorted({*(output.get("rerank_finding_ids") or []), *added_ids})
+        elif stage == "ranking":
+            free, failures, _excluded = ranking_pool(findings, jobs, blocked_marker=CYBER_SAFETY_BLOCK_MARKER)
+            spare = sum(1 for job in jobs if job["status"] == "pending" and not job_target_ids(job))
+            needed = free_batches_needed(free, failures) - spare
+            added = list(range(max(0, min(needed, budget))))
+            skipped = max(0, needed - len(added))
+            if not added and skipped:
+                return 0
+            if added:
+                self._insert_ranking_jobs(conn, assessment_id, jobs, len(added), {"extension": True})
+            extension["note"] = "the pending jobs cover every unranked finding" if not added else None
+        else:
+            level = int(assessment.get("asvs_level") or 2)
+            sections = sections_to_assess(self.catalog, level, self._applicability_decisions(conn, assessment_id))
+            missing = [section for section in sections if f"section-{section['section_id']}" not in known]
+            added = missing[:budget]
+            if not added:
+                return 0
+            self.store.insert_jobs(
+                conn,
+                assessment_id,
+                stage,
+                [
+                    {
+                        "target_key": f"section-{section['section_id']}",
+                        "kind": "model",
+                        "target": {"section_id": section["section_id"]},
+                    }
+                    for section in added
+                ],
+            )
+            output["skipped_section_ids"] = [section["section_id"] for section in missing[budget:]]
+            skipped = len(output["skipped_section_ids"])
+        output.update(
+            planned=int(output.get("planned") or 0) + len(added),
+            skipped=skipped,
+            skipped_reason="job_limit" if skipped else None,
+            budget=budget,
+            remaining=remaining,
+        )
+        extensions = [*(output.get("extensions") or [])]
+        extensions.append(
+            {
+                "at": self.clock().isoformat(),
+                "job_limit": assessment_configuration(assessment)["job_limit"],
+                "added": len(added),
+                "still_skipped": skipped,
+                **{key: value for key, value in extension.items() if value},
+            }
+        )
+        output["extensions"] = extensions
+        self.store.update_job(conn, int(plan["id"]), output_json=output)
+        # At least one unit was added, or the ranking plan is no longer cut and its pending jobs suffice.
+        return max(1, len(added))
+
+    def _reset_stale_ranks(self, conn, assessment_id: int) -> None:
+        """After validation: drop ranks that no longer hold, so ranking covers those findings again.
+
+        That is a finding ranked before a validation planned later (``rerank_finding_ids``
+        of the plan: its severity was decided without its verdict and evidence), and a
+        ranked finding that is a false positive now (it is not ranked at all).
+        """
+
+        plan = self._plan_rows(conn, assessment_id).get("validation")
+        output = plan.get("output_json") if plan and isinstance(plan.get("output_json"), dict) else {}
+        rerank = {int(value) for value in output.get("rerank_finding_ids") or []}
+        reset: list[int] = []
+        for record in self.store.load_findings(conn, assessment_id):
+            if record.get("rank") is None:
+                continue
+            finding_id = int(record["id"])
+            if finding_id in rerank or record.get("validation_verdict") == "false_positive":
+                self.store.update_finding(conn, finding_id, rank=None, impact_level=None, severity=None)
+                reset.append(finding_id)
+        if reset and plan is not None:
+            self.store.update_job(conn, int(plan["id"]), output_json={**output, "ranks_reset_finding_ids": reset})
+            LOGGER.info("assessment %s: %s finding(s) are ranked again after validation", assessment_id, len(reset))
 
     def _note_unranked(self, conn, assessment_id: int) -> None:
         """Record on the ranking plan which findings end the stage unranked, and why."""
