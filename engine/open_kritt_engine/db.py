@@ -87,6 +87,20 @@ def _completed_scan_reasoning_sql() -> str:
     END"""
 
 
+def _error_reasoning_sql() -> str:
+    """Reasoning for a scan stopped, paused or failed with an error.
+
+    ``continuations`` (written by the backend "continue" action) is history and is kept,
+    as the job-limit and stop paths keep it.
+    """
+
+    return """CASE
+        WHEN jsonb_typeof(reasoning -> 'continuations') = 'array'
+        THEN jsonb_build_object('continuations', reasoning -> 'continuations')
+        ELSE '{}'::jsonb
+    END || %s::jsonb"""
+
+
 class Database:
     def __init__(self, database_url: str):
         self.database_url = database_url
@@ -667,7 +681,7 @@ class Database:
         *,
         error: str | None = None,
     ) -> bool:
-        reasoning_sql = ", reasoning = %s" if error else ""
+        reasoning_sql = ", reasoning = " + _error_reasoning_sql() if error else ""
         if not error and status == "completed":
             reasoning_sql = ", reasoning = " + _completed_scan_reasoning_sql()
         params: list[Any] = [status]
@@ -696,7 +710,7 @@ class Database:
         *,
         error: str | None = None,
     ) -> bool:
-        reasoning_sql = ", reasoning = %s" if error else ""
+        reasoning_sql = ", reasoning = " + _error_reasoning_sql() if error else ""
         params: list[Any] = [status]
         if error:
             params.append(_json({"error": error}))
