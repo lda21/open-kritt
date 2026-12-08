@@ -468,6 +468,9 @@ def not_validated_reasons(
         planned = True
         if job.get("kind") == "plan" and isinstance(job.get("output_json"), dict):
             skipped.update(int(value) for value in job["output_json"].get("skipped_finding_ids") or [])
+            for entry in job["output_json"].get("refreshes") or []:
+                if isinstance(entry, dict):
+                    skipped.update(int(value) for value in entry.get("skipped_finding_ids") or [])
     out: dict[int, str] = {}
     for item in items:
         if item["verdict"] != "not_validated":
@@ -483,6 +486,37 @@ def not_validated_reasons(
         else:
             out[item["id"]] = "pending: the validation stage has not run yet"
     return out
+
+
+def job_limit_summary(
+    analysis_completeness: dict[str, Any] | None,
+    stage_notes: dict[str, Any],
+    refreshes: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Where a job limit cut work: member scans with units not started, and assessment stage plans."""
+
+    scans = []
+    for row in (analysis_completeness or {}).get("scans") or []:
+        not_started = int(((row.get("unit_counts") or {}).get("not_started")) or 0)
+        if not_started:
+            scans.append({"scan_id": row.get("scan_id"), "workflow": row.get("workflow"), "not_started": not_started})
+    stages = [
+        {"stage": stage, "planned": int(note.get("planned") or 0), "skipped": int(note.get("skipped") or 0)}
+        for stage, note in stage_notes.items()
+        if note.get("skipped_reason") == "job_limit" and int(note.get("skipped") or 0) > 0
+    ]
+    for item in refreshes:
+        for stage, entry in (item.get("stages") or {}).items():
+            if entry.get("skipped_reason") == "job_limit" and int(entry.get("skipped") or 0) > 0:
+                stages.append(
+                    {
+                        "stage": stage,
+                        "refresh": item.get("round"),
+                        "planned": int(entry.get("planned") or 0),
+                        "skipped": int(entry.get("skipped") or 0),
+                    }
+                )
+    return {"cut": bool(scans or stages), "scans": scans, "assessment_stages": stages}
 
 
 def _chapter_counts(requirements: list[dict[str, Any]], catalog: AsvsCatalog, level: int) -> list[dict[str, Any]]:
@@ -514,8 +548,10 @@ def build_report(
     generated_at: str,
     completeness: dict[str, Any] | None = None,
     scans: list[dict[str, Any]] | None = None,
+    refreshes: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     level = int(assessment.get("asvs_level") or 2)
+    refreshes = list(refreshes or [])
     source_revision = member_source_revision(assessment.get("commit_sha"), scans)
     revision = report_revision(
         assessment.get("commit_sha"),
@@ -592,6 +628,8 @@ def build_report(
             source_revision,
         ),
         "analysis_completeness": analysis_completeness,
+        "job_limits": job_limit_summary(analysis_completeness, stage_notes, refreshes),
+        "refreshes": refreshes,
         "requirement_counts": {
             "total": len(requirement_rows),
             "mapping_conflicts": sum(1 for row in requirement_rows if row.get("mapping_conflicts")),
@@ -771,6 +809,63 @@ def _verdict_sections(items: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
+def render_job_limits_markdown(job_limits: dict[str, Any]) -> list[str]:
+    if not job_limits.get("cut"):
+        return []
+    lines = ["## Job limits", "", "**Work was cut by a job limit; the results below do not cover it.**", ""]
+    for row in job_limits.get("scans") or []:
+        lines.append(
+            f"- Member scan {md_cell(row.get('scan_id'))} ({md_cell(row.get('workflow'))}): "
+            f"{int(row.get('not_started') or 0)} analysis unit(s) not started at the scan's job limit."
+        )
+    for row in job_limits.get("assessment_stages") or []:
+        where = f"refresh {row['refresh']} " if row.get("refresh") is not None else ""
+        lines.append(
+            f"- Assessment {where}{md_cell(row.get('stage'))}: {int(row.get('planned') or 0)} job(s) planned, "
+            f"{int(row.get('skipped') or 0)} skipped at the assessment's job limit."
+        )
+    lines.append("")
+    return lines
+
+
+def render_refreshes_markdown(refreshes: list[dict[str, Any]]) -> list[str]:
+    if not refreshes:
+        return []
+    lines = ["## Refresh history", ""]
+    for item in refreshes:
+        stages = item.get("stages") or {}
+        collect = stages.get("collect") or {}
+        dedupe = stages.get("dedupe") or {}
+        validation = stages.get("validation") or {}
+        ranking = stages.get("ranking") or {}
+        requirements = stages.get("requirements") or {}
+        lines.append(
+            f"- Refresh {md_cell(item.get('round'))} (requested {md_cell(item.get('requested_at'))}, "
+            f"{md_cell(item.get('state'))}): {int(collect.get('collected') or 0)} new finding(s) collected; "
+            f"{int(dedupe.get('new_canonical') or 0)} new canonical, "
+            f"{int(dedupe.get('joined_existing') or 0)} joined existing findings; "
+            f"{int(validation.get('planned_findings') or 0)} validated "
+            f"({int(validation.get('skipped') or 0)} skipped); "
+            f"{int(ranking.get('ranked') or 0)} ranked; "
+            f"{int(requirements.get('planned') or 0)} ASVS section(s) re-assessed "
+            f"({md_cell(requirements.get('affected_section_ids') or [])}). "
+            "Earlier verdicts, ranks and section results were kept."
+        )
+        for stage, entry in stages.items():
+            unprocessed = [
+                *(entry.get("skipped_finding_ids") or []),
+                *(entry.get("not_compared_finding_ids") or []),
+                *(entry.get("unranked_finding_ids") or []),
+            ]
+            if unprocessed or entry.get("skipped_section_ids"):
+                lines.append(
+                    f"  - {md_cell(stage)} not processed: findings {md_cell(unprocessed or [])}; "
+                    f"sections {md_cell(entry.get('skipped_section_ids') or [])}"
+                )
+    lines.append("")
+    return lines
+
+
 def render_markdown(report: dict[str, Any]) -> str:
     assessment = report["assessment"]
     target = report["target"]
@@ -803,6 +898,8 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.extend(["Limitations:", ""])
     lines.extend(f"- {item}" for item in report.get("limitations") or [])
     lines.append("")
+    lines.extend(render_job_limits_markdown(report.get("job_limits") or {}))
+    lines.extend(render_refreshes_markdown(report.get("refreshes") or []))
 
     completeness = report.get("analysis_completeness")
     if completeness:

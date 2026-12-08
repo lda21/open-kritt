@@ -191,6 +191,18 @@ class PostgresAssessmentStore:
             (stage, assessment_id),
         )
 
+    def set_configuration_value(self, conn, assessment_id: int, key: str, value: Any) -> None:
+        """Set one top-level key of the assessment configuration, leaving the other keys as they are."""
+
+        conn.execute(
+            """
+            UPDATE public.security_assessments
+            SET configuration = jsonb_set(configuration, ARRAY[%s]::text[], %s::jsonb, true), updated_at = now()
+            WHERE id = %s
+            """,
+            (key, Jsonb(value), assessment_id),
+        )
+
     def touch(self, conn, assessment_id: int) -> None:
         conn.execute("UPDATE public.security_assessments SET updated_at = now() WHERE id = %s", (assessment_id,))
 

@@ -9,6 +9,7 @@ import { isAssessmentActive, isReportNotReady, stageLabel } from '../lib/assessm
 import { CoverageTab, FindingsTab, RequirementsTab, RunProgress, SummaryTab } from '../components/AssessmentReport.jsx';
 import { LaunchPanel, RelaunchButton, ToolImport } from '../components/AssessmentControls.jsx';
 import AssessmentProgress from '../components/AssessmentProgress.jsx';
+import { RefreshAssessmentButton } from '../components/JobLimitControls.jsx';
 
 const TABS = [
   ['summary', 'Summary'],
@@ -88,12 +89,19 @@ export default function AssessmentDetail() {
   }, [nextPollMs]);
 
   const hasReport = assessment?.hasReport === true;
+  // A refresh runs with the earlier report still stored: show its run controls and progress
+  // above that report until it completes (a failed refresh is resumed from those controls).
+  const refreshing = hasReport && assessment?.status !== 'completed';
   const {
     data: report,
     loading: reportLoading,
     error: reportError,
     reload: reloadReport,
-  } = useFetch(() => (hasReport ? api.assessmentReport(id) : Promise.resolve(null)), [id, hasReport]);
+  } = useFetch(
+    // Refetched when the status changes, so a refreshed report replaces the earlier one.
+    () => (hasReport ? api.assessmentReport(id) : Promise.resolve(null)),
+    [id, hasReport, assessment?.status]
+  );
 
   usePageChrome(
     [
@@ -169,6 +177,7 @@ export default function AssessmentDetail() {
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <RefreshAssessmentButton assessment={assessment} onRefreshed={reload} />
           <RelaunchButton assessment={assessment} />
           {hasReport && (
             <Button variant="ghost" disabled={downloading} onClick={downloadMarkdown}>
@@ -183,10 +192,10 @@ export default function AssessmentDetail() {
         </div>
       )}
 
-      {!hasReport && <LaunchPanel assessment={assessment} onChanged={reload} />}
-      {!hasReport && <AssessmentProgress assessment={assessment} />}
+      {(!hasReport || refreshing) && <LaunchPanel assessment={assessment} onChanged={reload} />}
+      {(!hasReport || refreshing) && <AssessmentProgress assessment={assessment} />}
       {!hasReport && <ToolImport assessment={assessment} onImported={reload} />}
-      {!hasReport && <RunProgress assessment={assessment} />}
+      {(!hasReport || refreshing) && <RunProgress assessment={assessment} />}
       {hasReport && reportLoading && !report && <Spinner label="Loading report…" />}
       {hasReport && reportError && !report && (
         <div style={{ fontSize: 13, color: 'var(--text-2)' }}>

@@ -163,6 +163,34 @@ Item lists (findings, requirements, jobs) default to 50 per page, at most 200, a
 `pending` or `running` to `stopped`, `stopped` to `pending`, and `failed` to `pending`
 (which retries the failed jobs of the current stage). Anything else returns `409`.
 
+### Refresh with new findings
+
+`POST /api/assessments/:id/refresh` with `{ "jobLimit": N }` (optional, 1 to 5000) folds the
+findings the member scans gained since the report (for example after a
+[continued scan](/scan-results/errors-and-re-runs#continuing-a-scan-cut-by-its-job-limit)) into a
+`completed` assessment. `GET /api/assessments/:id` returns `refresh: { available, newFindings,
+modelJobs, reason }`; `jobLimit` counts every model job the assessment has run, so it must be
+above `modelJobs`. Returns `409` when nothing is new, a member scan is not `completed` or is still
+de-duplicating, or the limit is too low. The model and access program are checked again and an
+unavailable one is refused.
+
+A refresh round:
+
+- collects only findings the assessment does not hold yet;
+- de-duplicates them against the existing canonical findings (exact matches join directly; model
+  dedupe jobs only for blocks that contain a new finding). Existing clusters are never merged or
+  re-pointed;
+- validates and ranks only new canonical findings. Ranks are merged: earlier findings keep their
+  relative order and new ones are placed among them;
+- re-assesses only the ASVS sections whose requirements the new findings map to; other decisions
+  are kept;
+- regenerates the report with a **Refresh history** section.
+
+Work the job limit leaves undone (findings not compared, validated or ranked, sections not
+re-assessed) is listed per round in the report's **Job limits** and **Refresh history**
+sections; nothing is dropped silently. Jobs the provider blocked are not retried. Rounds are
+recorded in `configuration.refreshes`.
+
 ### Import tool output
 
 `POST /api/assessments/:id/tool-runs` returns `201` with the tool run.

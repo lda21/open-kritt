@@ -196,6 +196,11 @@ def not_started_entry(job, *, workflow_name: str | None, reason: str) -> dict[st
         "status": STATUS_NOT_STARTED,
         "reason": reason,
         "attempts": 0,
+        # Which workflow step the unit was waiting for, so its continuation can be estimated
+        # (see the scan "continue" action); the unit itself is derived again from stored results.
+        "step_id": step.id,
+        "step_name": step.name,
+        "depth": step.depth,
     }
 
 

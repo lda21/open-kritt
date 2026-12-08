@@ -178,6 +178,9 @@ export const api = {
     }),
   relaunchAssessment: (id, body = {}) =>
     request(`/assessments/${encodeURIComponent(id)}/relaunch`, { method: 'POST', body }),
+  // fold the findings the member scans gained into a completed assessment: {jobLimit?}
+  refreshAssessment: (id, body = {}) =>
+    request(`/assessments/${encodeURIComponent(id)}/refresh`, { method: 'POST', body }),
   addAssessmentToolRun: (id, body) =>
     request(`/assessments/${encodeURIComponent(id)}/tool-runs`, { method: 'POST', body }),
   assessments: ({ page = 1, pageSize = 12 } = {}) =>
@@ -191,6 +194,10 @@ export const api = {
   downloadAssessmentReportMarkdown: (id) =>
     download(`/assessments/${encodeURIComponent(id)}/report?format=markdown`, `assessment-${id}-report.md`),
   updateScan: (id, body) => request(`/scans/${id}`, { method: 'PATCH', body }),
+  // scans cut by their job limit: estimate, then continue only the units never started
+  scanContinuation: (id) => request(`/scans/${encodeURIComponent(id)}/continuation`),
+  continueScan: (id, jobLimit) =>
+    request(`/scans/${encodeURIComponent(id)}/continue`, { method: 'POST', body: { jobLimit } }),
   // model providers currently configured for the engine
   modelProviders: () => request('/model-providers'),
   // configured providers and their selectable model catalogs

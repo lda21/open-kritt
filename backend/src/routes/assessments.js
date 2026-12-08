@@ -19,6 +19,7 @@ import {
   validateLaunchAction,
   validateLaunchRequest,
 } from '../lib/assessmentLaunch.js';
+import { planAssessmentRefresh, refreshAvailability, validateRefreshRequest } from '../lib/assessmentRefresh.js';
 import { modelCatalogEntry } from '../lib/modelCatalog.js';
 import { logger } from '../lib/logger.js';
 import { assembleScans } from '../lib/repo.js';
@@ -476,6 +477,82 @@ export async function applyLaunchAction(tx, id, { action, scanId }, { patchScan 
   return { kind: 'ok', assessment };
 }
 
+/** Member-scan findings the assessment does not hold yet, and findings their scans have not de-duplicated. */
+export async function memberFindingCounts(db, assessment) {
+  const scanIds = (assessment.scanIds || []).map((value) => BigInt(value));
+  if (!scanIds.length) return { newFindings: 0, undecided: 0 };
+  const [row] = await db.$queryRaw`
+    SELECT
+      count(*) FILTER (
+        WHERE v.dedupe_is_canonical IS NOT FALSE
+          AND NOT EXISTS (
+            SELECT 1 FROM workflows.assessment_findings f
+            WHERE f.assessment_id = ${assessment.id}
+              AND f.source_kind = 'scan_finding'
+              AND f.source_scan_id = v.scan_id
+              AND f.source_vulnerability_id = v.id
+          )
+      )::int AS new_findings,
+      count(*) FILTER (WHERE v.dedupe_is_canonical IS NULL)::int AS undecided
+    FROM workflows.vulnerabilities v
+    WHERE v.scan_id = ANY(${scanIds})`;
+  return { newFindings: Number(row?.new_findings ?? 0), undecided: Number(row?.undecided ?? 0) };
+}
+
+/** Whether a completed assessment can be refreshed now, and with how many new findings. */
+export async function assessmentRefreshAvailability(db, assessment) {
+  if (assessment.status !== 'completed') return refreshAvailability({ assessment });
+  const [memberScans, counts, modelJobs] = await Promise.all([
+    db.scan.findMany({ where: { id: { in: assessment.scanIds } }, select: { id: true, status: true } }),
+    memberFindingCounts(db, assessment),
+    db.assessmentJob.count({ where: { assessmentId: assessment.id, kind: 'model' } }),
+  ]);
+  // modelJobs: the jobs already counted against the job limit, so a refresh limit must exceed it.
+  return { ...refreshAvailability({ assessment, memberScans, ...counts }), modelJobs };
+}
+
+/**
+ * Refresh a completed assessment with the findings its member scans gained: only those are
+ * de-duplicated, validated, ranked and mapped; the report is regenerated. Model and access
+ * program are checked again (fail closed) because the refresh runs new model jobs.
+ */
+export async function refreshAssessment(
+  tx,
+  id,
+  body,
+  { assertAvailable = assertModelSelectionAvailable, availability = assessmentRefreshAvailability } = {}
+) {
+  const request = validateRefreshRequest(body);
+  const existing = await lockAssessment(tx, id);
+  if (!existing) return { kind: 'not-found' };
+  const [state, modelJobs] = await Promise.all([
+    availability(tx, existing),
+    tx.assessmentJob.count({ where: { assessmentId: id, kind: 'model' } }),
+  ]);
+  const plan = planAssessmentRefresh({
+    assessment: existing,
+    availability: state,
+    jobLimit: request.jobLimit,
+    modelJobs,
+  });
+  if (plan.kind !== 'ok') return plan;
+  const selection = {
+    model: existing.model,
+    modelProvider: existing.modelProvider,
+    harness: existing.harness,
+    thinkingEffort: existing.thinkingEffort,
+  };
+  const getCatalog = (provider) => tx.modelCatalog.findUnique({ where: { provider } });
+  await assertAvailable(selection, { getCatalog });
+  await assertCodexAccessProgramAvailable(
+    storedCodexAccessProgram(existing.configuration),
+    [{ field: '', selection }],
+    { getCatalog }
+  );
+  const assessment = await tx.securityAssessment.update({ where: { id }, data: plan.data });
+  return { kind: 'ok', assessment, round: plan.round };
+}
+
 // Member scans of an assessment with progress, plus the scans it proceeded without.
 async function assessmentMembers(row) {
   const launch = storedLaunch(row.configuration);
@@ -540,6 +617,21 @@ router.post('/:id/actions', async (req, res, next) => {
   }
 });
 
+// POST /api/assessments/:id/refresh — {jobLimit?}: fold the findings the member scans gained into a
+// completed assessment. Only new findings cost model jobs; earlier results are kept.
+router.post('/:id/refresh', async (req, res, next) => {
+  try {
+    const id = routeId(req, res);
+    if (id === null) return;
+    const result = await prisma.$transaction((tx) => refreshAssessment(tx, id, req.body), { timeout: 30_000 });
+    if (result.kind === 'not-found') return res.status(404).json({ error: 'Assessment not found.' });
+    if (result.kind === 'conflict') return res.status(409).json({ error: result.error });
+    res.json(serializeAssessment({ ...result.assessment, report: result.assessment.report ? {} : null }));
+  } catch (e) {
+    next(e);
+  }
+});
+
 // POST /api/assessments
 router.post('/', async (req, res, next) => {
   try {
@@ -583,7 +675,7 @@ router.get('/:id', async (req, res, next) => {
     if (id === null) return;
     const row = await prisma.securityAssessment.findUnique({ where: { id }, select: ASSESSMENT_LIST_SELECT });
     if (!row) return res.status(404).json({ error: 'Assessment not found.' });
-    const [withReport, findingGroups, requirementGroups, jobGroups, toolRuns, members] = await Promise.all([
+    const [withReport, findingGroups, requirementGroups, jobGroups, toolRuns, members, refresh] = await Promise.all([
       reportFlags([id]),
       prisma.assessmentFinding.groupBy({
         by: ['validationVerdict', 'isCanonical'],
@@ -603,6 +695,11 @@ router.get('/:id', async (req, res, next) => {
         select: TOOL_RUN_SELECT,
       }),
       assessmentMembers(row),
+      assessmentRefreshAvailability(prisma, row).catch((error) => {
+        // Auxiliary, like the member list: the assessment itself must still load.
+        logger.warn({ err: { name: error?.name } }, 'checking assessment refresh availability failed');
+        return null;
+      }),
     ]);
     res.json(
       serializeAssessment(
@@ -611,6 +708,7 @@ router.get('/:id', async (req, res, next) => {
           counts: assessmentCounts({ findingGroups, requirementGroups, jobGroups }),
           toolRuns: toolRuns.map(serializeToolRun),
           members,
+          refresh,
         }
       )
     );

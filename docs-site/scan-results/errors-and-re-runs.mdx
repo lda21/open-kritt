@@ -123,6 +123,28 @@ input to later depths; only failed or unfinished work is queued again.
   </Step>
 </Steps>
 
+## Continuing a scan cut by its job limit
+
+A scan that finished `completed` (with `job_limit_action: "complete"`) or `stopped` at its job
+limit lists the units it never started. The scan page shows the cut with the count per step and
+a **Continue scan (N not started)** button. From the API:
+
+| Request | Effect |
+| --- | --- |
+| `GET /api/scans/:id/continuation` | `{ outcome, estimate }`: the un-started units per step and an estimate of the analysis jobs a continuation starts. A flow-tracing unit fans out into one investigation per flow it finds, so the estimate multiplies by the results per job the scan has produced so far; `estimate.unknown` is `true` when a step has no history yet and the figure may be low. |
+| `POST /api/scans/:id/continue` with `{ "jobLimit": N }` | Raises the limit (it counts the jobs already started, so `N` must be above `jobsStarted`) and returns the scan to `pending`. Returns `409` if no limit cut the scan, it is not `completed` or `stopped`, or a job is still running. |
+
+A continuation runs only the un-started units and what they lead to. Completed units are not
+repeated, and units that failed or that the provider refused (including cyber-safety blocks)
+stay failed. The model and access program stored on the scan are checked again before it
+restarts and an unavailable one is refused. Each continuation is recorded in
+`reasoning.continuations` with the units it started from. If the new limit is reached again, the
+scan lists the remaining units again and can be continued again. Post-processing then handles
+only the new findings: existing duplicates, ranks and enrichments are kept.
+
+To fold the new findings into an assessment that already reported, use
+[refresh](/assessments/api-reference#refresh-with-new-findings).
+
 ## Multiple passes
 
 Because agents are non-deterministic, a second attempt sometimes finds what the first missed.

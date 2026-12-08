@@ -828,6 +828,7 @@ test('serializers return string ids, camelCase fields and safe defaults', () => 
     codexAccessProgram: null,
     attackerModel: '',
     launch: null,
+    refreshes: [],
   });
   assert.deepEqual(assessment.counts, { findings: {} });
   assert.equal(serializeAssessment({ id: 1n, report: {} }).hasReport, true);
@@ -839,6 +840,7 @@ test('serializers return string ids, camelCase fields and safe defaults', () => 
     codexAccessProgram: null,
     attackerModel: '',
     launch: null,
+    refreshes: [],
   });
   assert.equal(configurationView({ codex_access_program: 'daybreak_blue' }).codexAccessProgram, 'daybreak_blue');
 
