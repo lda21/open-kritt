@@ -1122,6 +1122,14 @@ test('changeAssessmentStatus locks the row, enforces transitions and requeues fa
   assert.equal(reset.data.status, 'pending');
   assert.equal(reset.data.error, null);
 
+  // Resuming a stopped (for example paused for an account) assessment makes deferred jobs due now.
+  const paused = fakeTx({ assessment: { id: 1n, status: 'stopped', stage: 'validation', error: 'Paused: ...' } });
+  assert.equal((await changeAssessmentStatus(paused, 1n, 'pending')).assessment.status, 'pending');
+  const [[, due]] = callsNamed(paused, 'assessmentJob.updateMany');
+  assert.equal(due.where.status, 'pending');
+  assert.ok(due.where.availableAt.gt instanceof Date);
+  assert.ok(due.data.availableAt instanceof Date);
+
   const running = fakeTx({ assessment: { id: 1n, status: 'running', stage: 'ranking' } });
   const stopped = await changeAssessmentStatus(running, 1n, 'stopped');
   assert.equal(stopped.assessment.status, 'stopped');

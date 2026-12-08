@@ -236,6 +236,16 @@ export async function changeAssessmentStatus(tx, id, requestedStatus) {
       data: { status: 'pending', availableAt: new Date(), error: null },
     });
   }
+  if (['stopped', 'failed'].includes(existing.status) && requested === 'pending') {
+    // Resuming is the operator's decision that the run can go on (for example after an account
+    // was enabled or its usage returned): jobs deferred for a rate limit or an account wait
+    // become due now instead of after their remaining backoff (up to 30 minutes).
+    const now = new Date();
+    await tx.assessmentJob.updateMany({
+      where: { assessmentId: id, status: 'pending', kind: { not: 'plan' }, availableAt: { gt: now } },
+      data: { availableAt: now },
+    });
+  }
   const assessment = await tx.securityAssessment.update({
     where: { id },
     data: {
