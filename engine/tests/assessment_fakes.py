@@ -297,6 +297,29 @@ class InMemoryAssessmentStore:
             if job["assessment_id"] == assessment_id and (stage is None or job["stage"] == stage)
         ]
 
+    def load_job_targets(self, conn, assessment_id, stage):
+        return [
+            {
+                **{key: copy.deepcopy(job.get(key)) for key in ("id", "assessment_id", "stage", "target_key", "kind")},
+                "target": copy.deepcopy(job.get("target")),
+                "status": job["status"],
+                "error": job.get("error"),
+                "plan_output": copy.deepcopy(job.get("output_json")) if job["kind"] == "plan" else None,
+            }
+            for job in self.jobs
+            if job["assessment_id"] == assessment_id and job["stage"] == stage
+        ]
+
+    def load_plan_rows(self, conn, assessment_id):
+        return [
+            {"id": job["id"], "stage": job["stage"], "output_json": copy.deepcopy(job.get("output_json"))}
+            for job in self.jobs
+            if job["assessment_id"] == assessment_id and job["kind"] == "plan"
+        ]
+
+    def count_ranked_findings(self, conn, assessment_id):
+        return sum(1 for row in self.findings if row["assessment_id"] == assessment_id and row["rank"] is not None)
+
     def update_job(self, conn, job_id, **fields):
         job = next(job for job in self.jobs if job["id"] == job_id)
         job.update(copy.deepcopy(fields))

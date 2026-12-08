@@ -12,6 +12,13 @@ completed. Every unit of work is a row in ``workflows.assessment_jobs``:
 * when a stage has no open job left it is finalized (under the lock) and the
   next stage starts.
 
+Ranking batches run in parallel (``ENGINE_ASSESSMENT_WORKERS``): a job reserves
+its targets on its job row when it is claimed, ranks them against the findings
+ranked at that moment and merges its result into the current order under the
+assessment row lock. The targets of a failed or split batch return to the pool
+and further jobs are planned for them, so a finding only ends unranked when
+its jobs failed repeatedly, and the stage plan then says so.
+
 A stopped assessment is noticed between jobs. Unrecoverable problems (member
 scans missing, systemic model configuration errors, deterministic stage
 errors) fail the assessment with a sanitized error. Model jobs follow the
@@ -24,6 +31,7 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import json
 import logging
 import threading
 from collections.abc import Callable
@@ -48,6 +56,17 @@ from ..harnesses import (
     HarnessError,
     harness_failure_retry_count,
     normalize_harness_name,
+)
+from ..input_budget import (
+    EVENT_INPUT_BUDGET_APPLIED,
+    INPUT_TOO_LARGE_CODE,
+    MAX_INPUT_CHARS_ENV,
+    PROMPT_WRAPPER_RESERVE_CHARS,
+    RETRY_FEEDBACK_RESERVE_CHARS,
+    FittedPrompt,
+    InputBudgetExceeded,
+    max_input_chars,
+    prompt_size,
 )
 from ..job_audit import JobAuditTrail
 from ..model_output_artifacts import record_model_error_output
@@ -89,10 +108,15 @@ from .evidence import EvidenceRoot, mask_secret_like_tokens
 from .normalize import bounded_text, is_collectable, normalize_scan_finding
 from .ranking import (
     RANKING_BATCH_SIZE,
-    build_ranking_prompt,
     check_ranking_output,
-    next_ranking_batch,
+    fit_ranking_prompt,
+    free_batches_needed,
+    job_target_ids,
+    merge_batch_into_current,
+    next_free_batch,
     ranking_batches_needed,
+    ranking_candidates,
+    ranking_pool,
     ranking_schema,
 )
 from .report import build_report, render_markdown
@@ -109,9 +133,9 @@ from .requirements import (
 )
 from .schemas import AssessmentOutputError
 from .severity import (
-    build_evidence_ranking_prompt,
     check_evidence_ranking_output,
     evidence_ranking_schema,
+    fit_evidence_ranking_prompt,
     is_evidence_scoring,
 )
 from .surface import build_surface, inventory_statistics, iter_strings, mentioned_paths
@@ -144,7 +168,14 @@ STAGES = (
 )
 COMPLETED_STAGE = "completed"
 MODEL_STAGES = ("dedupe", "validation", "ranking", "applicability", "requirements")
-SERIAL_STAGES = frozenset({"ranking"})
+# Stages whose jobs run one at a time. Ranking batches run in parallel: each job reserves
+# its own targets and merges its result into the current order (see ``_ranking_spec``).
+# Only the first batch of an assessment runs alone, so the others have anchors.
+SERIAL_STAGES: frozenset[str] = frozenset()
+# Stages whose plan is extended when the job limit is raised after it cut the plan.
+EXTENDABLE_STAGES = ("validation", "ranking", "requirements")
+RANKING_GUARD_RETRIES_ENV = "ENGINE_ASSESSMENT_RANKING_GUARD_RETRIES"
+EVENT_RANKING_GUARDS_RESOLVED = "ranking_guards_resolved"
 # Stages whose model output carries evidence the engine must verify.
 EVIDENCE_STAGES = frozenset({"validation", "ranking", "applicability", "requirements"})
 STAGE_TOGGLES = {
@@ -218,6 +249,12 @@ class ModelJobSpec:
     check: Callable[[Any, bool], dict[str, Any]]
     apply: Callable[[Any, dict[str, Any]], None]
     on_failure: Callable[[Any, str], None] | None = None
+    # Input budget. ``input_fit`` describes how the prompt was already reduced (``None``:
+    # unchanged). ``refit(body_budget)`` returns ``(prompt, report)`` for the same targets
+    # within a smaller budget; it is called when the parts added around the prompt once the
+    # job workspace exists make it too long.
+    input_fit: dict[str, Any] | None = None
+    refit: Callable[[int], tuple[str, dict[str, Any] | None]] | None = None
 
 
 @dataclass
@@ -468,17 +505,33 @@ class AssessmentProcessor:
                 conn.commit()
                 return True
             try:
+                if self._extend_cut_plans(conn, current, stage):
+                    # The job limit was raised: units a plan had skipped for it are planned now.
+                    self.store.touch(conn, assessment_id)
+                    conn.commit()
+                    return True
                 if not self.store.plan_exists(conn, assessment_id, stage):
                     specs = self._plan_stage(conn, current, stage)
                     self.store.insert_jobs(conn, assessment_id, stage, specs)
                     self.store.touch(conn, assessment_id)
                     conn.commit()
                     return True
-                job = self.store.claim_job(conn, assessment_id, stage, now=self.clock(), serial=stage in SERIAL_STAGES)
+                serial = stage in SERIAL_STAGES or (
+                    stage == "ranking" and self._ranking_needs_first_batch(conn, current)
+                )
+                job = self.store.claim_job(conn, assessment_id, stage, now=self.clock(), serial=serial)
+                if job is not None and stage == "ranking":
+                    # Still under the assessment row lock: no other job can reserve the same findings.
+                    job = self._reserve_ranking_targets(conn, assessment_id, job)
                 if job is None:
                     if self.store.count_open_jobs(conn, assessment_id, stage):
                         conn.commit()
                         return False
+                    if stage == "ranking" and self._ensure_ranking_jobs(conn, assessment_id):
+                        # Findings of failed or split batches are still unranked: more jobs were planned.
+                        self.store.touch(conn, assessment_id)
+                        conn.commit()
+                        return True
                     next_stage = self._finalize_stage(conn, current, stage, post_commit)
                     self.store.set_stage(conn, assessment_id, next_stage)
                     if next_stage == COMPLETED_STAGE:
@@ -745,6 +798,10 @@ class AssessmentProcessor:
                     dedupe_reason=fields["dedupe_reason"],
                     dedupe_details=fields["dedupe_details"],
                 )
+        elif stage == "validation":
+            self._reset_stale_ranks(conn, assessment_id)
+        elif stage == "ranking":
+            self._note_unranked(conn, assessment_id)
         elif stage == "requirements":
             self._consolidate(conn, assessment)
         index = STAGES.index(stage)
@@ -849,9 +906,14 @@ class AssessmentProcessor:
         except _JobFailed as exc:
             message = sanitize_error(exc)
             with self.store.connect() as conn:
+                if stage == "ranking":
+                    self.store.lock_assessment(conn, int(assessment["id"]))
                 if spec is not None and spec.on_failure is not None:
                     spec.on_failure(conn, message)
                 self.store.update_job(conn, int(job["id"]), status="failed", error=message, finished_at=self.clock())
+                if stage == "ranking":
+                    # The targets of the failed job return to the pool; plan the job that ranks them.
+                    self._ensure_ranking_jobs(conn, int(assessment["id"]))
                 conn.commit()
             return
         output = dict(outcome.output)
@@ -1317,48 +1379,406 @@ class AssessmentProcessor:
                 return ranker
         return self.store.load_severity_ranker(conn, None)
 
+    # -- ranking: parallel batches ------------------------------------------------------
+
+    def ranking_guard_retries(self) -> int:
+        """Whole-batch retries the per-target severity guards may cause (default: every retry).
+
+        ``ENGINE_ASSESSMENT_RANKING_GUARD_RETRIES``: unset or ``-1`` keeps the guards as retry
+        feedback until the last attempt. ``0`` lets the engine apply its guard decision to
+        the first answer; schema, coverage and placement errors are retried as before.
+        """
+
+        configured = runtime_int(RANKING_GUARD_RETRIES_ENV, -1, data_dir=self.data_dir or None, minimum=-1, maximum=10)
+        return self.retry_count() if configured < 0 else min(configured, self.retry_count())
+
+    def _ranking_jobs(self, conn, assessment_id: int) -> list[dict[str, Any]]:
+        loader = getattr(self.store, "load_job_targets", None) or self.store.load_jobs
+        return loader(conn, assessment_id, "ranking")
+
+    def _ranking_needs_first_batch(self, conn, assessment: dict[str, Any]) -> bool:
+        """True while no finding of the assessment is ranked: the first batch runs alone."""
+
+        counter = getattr(self.store, "count_ranked_findings", None)
+        if counter is not None:
+            return counter(conn, int(assessment["id"])) == 0
+        return not any(
+            job.get("kind") == "model" and job["status"] == "completed"
+            for job in self._ranking_jobs(conn, int(assessment["id"]))
+        )
+
+    def _reserve_ranking_targets(self, conn, assessment_id: int, job: dict[str, Any]) -> dict[str, Any]:
+        """Give a claimed ranking job its targets; the caller holds the assessment row lock.
+
+        A job keeps the findings it reserved earlier (it was requeued after an engine
+        restart, deferred by a rate limit or reset by a retry) as far as they are still
+        unranked and no other job holds them; otherwise it takes the next free findings.
+        Jobs planned before batches ran in parallel carry no reservation and get one here.
+        """
+
+        findings = self.store.load_findings(conn, assessment_id)
+        free, failures, _excluded = ranking_pool(
+            findings,
+            self._ranking_jobs(conn, assessment_id),
+            exclude_job_id=int(job["id"]),
+            blocked_marker=CYBER_SAFETY_BLOCK_MARKER,
+        )
+        free_ids = {int(record["id"]) for record in free}
+        kept = sorted(finding_id for finding_id in set(job_target_ids(job)) if finding_id in free_ids)
+        if not kept:
+            kept = [int(record["id"]) for record in next_free_batch(free, failures)]
+        target = {**(job.get("target") if isinstance(job.get("target"), dict) else {}), "finding_ids": kept}
+        self.store.update_job(conn, int(job["id"]), target=target)
+        return {**job, "target": target}
+
+    def _ensure_ranking_jobs(self, conn, assessment_id: int) -> int:
+        """Plan the ranking jobs still missing for free unranked findings; returns how many were added.
+
+        The plan has one job per full batch, so the findings of a failed or split batch
+        need a further job. Call with the assessment row locked. Nothing is added when the
+        stage is disabled or was cut by the job limit (the plan already says what was skipped).
+        """
+
+        jobs = self._ranking_jobs(conn, assessment_id)
+        plan = next((job for job in jobs if job.get("kind") == "plan"), None)
+        plan_output = (plan or {}).get("plan_output") or (plan or {}).get("output_json") or {}
+        if plan is None or plan_output.get("disabled") or int(plan_output.get("skipped") or 0) > 0:
+            return 0
+        model_jobs = [job for job in jobs if job.get("kind") == "model"]
+        free, failures, _excluded = ranking_pool(
+            self.store.load_findings(conn, assessment_id), model_jobs, blocked_marker=CYBER_SAFETY_BLOCK_MARKER
+        )
+        spare = sum(1 for job in model_jobs if job["status"] == "pending" and not job_target_ids(job))
+        missing = free_batches_needed(free, failures) - spare
+        if missing <= 0:
+            return 0
+        self._insert_ranking_jobs(conn, assessment_id, model_jobs, missing, {"replacement": True})
+        LOGGER.info("assessment %s: planned %s more ranking job(s) for unranked findings", assessment_id, missing)
+        return missing
+
+    def _insert_ranking_jobs(self, conn, assessment_id: int, model_jobs: list, count: int, marker: dict) -> None:
+        indexes = [int((job.get("target") or {}).get("batch") or 0) for job in model_jobs]
+        first = max([len(model_jobs), *indexes]) + 1
+        self.store.insert_jobs(
+            conn,
+            assessment_id,
+            "ranking",
+            [
+                {"target_key": f"batch-{index:04d}", "kind": "model", "target": {"batch": index, **marker}}
+                for index in range(first, first + count)
+            ],
+        )
+
+    # -- plans cut by the job limit ---------------------------------------------------------
+
+    def _plan_rows(self, conn, assessment_id: int) -> dict[str, dict[str, Any]]:
+        loader = getattr(self.store, "load_plan_rows", None)
+        rows = (
+            loader(conn, assessment_id)
+            if loader is not None
+            else [job for job in self.store.load_jobs(conn, assessment_id) if job.get("kind") == "plan"]
+        )
+        return {row["stage"]: row for row in rows}
+
+    def _stage_jobs(self, conn, assessment_id: int, stage: str) -> list[dict[str, Any]]:
+        loader = getattr(self.store, "load_job_targets", None) or self.store.load_jobs
+        return [job for job in loader(conn, assessment_id, stage) if job.get("kind") == "model"]
+
+    def _extend_cut_plans(self, conn, assessment: dict[str, Any], stage: str) -> bool:
+        """Plan the units a stage plan skipped for the job limit, once the limit allows them.
+
+        The limit is ``configuration.job_limit`` of the assessment and is read here each
+        time, so raising it on an assessment in flight is enough. The plan of the current
+        stage is extended in place. A validation plan is also extended while the assessment
+        is in its ranking stage: the assessment then returns to validation, the ranking
+        jobs wait, and findings ranked before they were validated are ranked again (see
+        ``_reset_stale_ranks``). Later stages build on validation and ranking, so nothing
+        is extended behind them. Dedupe results are never touched. Call with the row locked.
+        """
+
+        if stage not in EXTENDABLE_STAGES:
+            return False
+        plans = self._plan_rows(conn, int(assessment["id"]))
+        for candidate in EXTENDABLE_STAGES:
+            if candidate != stage and not (candidate == "validation" and stage == "ranking"):
+                continue
+            plan = plans.get(candidate)
+            output = plan.get("output_json") if plan and isinstance(plan.get("output_json"), dict) else {}
+            if output.get("skipped_reason") != "job_limit" or int(output.get("skipped") or 0) <= 0:
+                continue
+            added = self._extend_plan(conn, assessment, candidate, plan, dict(output))
+            if added:
+                LOGGER.info(
+                    "assessment %s: the job limit allows %s more %s job(s); the plan was extended",
+                    assessment["id"],
+                    added,
+                    candidate,
+                )
+                if candidate != stage:
+                    self.store.set_stage(conn, int(assessment["id"]), candidate)
+                return True
+        return False
+
+    def _extend_plan(self, conn, assessment: dict[str, Any], stage: str, plan: dict, output: dict[str, Any]) -> int:
+        assessment_id = int(assessment["id"])
+        findings = self.store.load_findings(conn, assessment_id)
+        canonical = [record for record in findings if record.get("is_canonical") is not False]
+        budget, remaining = self._budget(conn, assessment, stage, canonical_count=len(canonical))
+        if budget <= 0:
+            return 0
+        jobs = self._stage_jobs(conn, assessment_id, stage)
+        known = {job["target_key"] for job in jobs}
+        extension: dict[str, Any] = {}
+        if stage == "validation":
+            member_counts: dict[int, int] = {}
+            for record in findings:
+                if record.get("canonical_id") is not None:
+                    member_counts[int(record["canonical_id"])] = member_counts.get(int(record["canonical_id"]), 0) + 1
+            rows = [(unit, validation_job_row(unit)) for unit in validation_units(canonical, member_counts)]
+            missing = [(unit, row) for unit, row in rows if row["target_key"] not in known]
+            added = missing[:budget]
+            if not added:
+                return 0
+            self.store.insert_jobs(conn, assessment_id, stage, [row for _unit, row in added])
+            added_ids = sorted(int(record["id"]) for unit, _row in added for record in unit)
+            skipped_ids = [int(record["id"]) for unit, _row in missing[budget:] for record in unit]
+            skipped = len(skipped_ids)
+            output["planned_findings"] = int(output.get("planned_findings") or 0) + len(added_ids)
+            output["skipped_finding_ids"] = skipped_ids
+            # Findings ranked before this validation are ranked again once it is done.
+            output["rerank_finding_ids"] = sorted({*(output.get("rerank_finding_ids") or []), *added_ids})
+        elif stage == "ranking":
+            free, failures, _excluded = ranking_pool(findings, jobs, blocked_marker=CYBER_SAFETY_BLOCK_MARKER)
+            spare = sum(1 for job in jobs if job["status"] == "pending" and not job_target_ids(job))
+            needed = free_batches_needed(free, failures) - spare
+            added = list(range(max(0, min(needed, budget))))
+            skipped = max(0, needed - len(added))
+            if not added and skipped:
+                return 0
+            if added:
+                self._insert_ranking_jobs(conn, assessment_id, jobs, len(added), {"extension": True})
+            extension["note"] = "the pending jobs cover every unranked finding" if not added else None
+        else:
+            level = int(assessment.get("asvs_level") or 2)
+            sections = sections_to_assess(self.catalog, level, self._applicability_decisions(conn, assessment_id))
+            missing = [section for section in sections if f"section-{section['section_id']}" not in known]
+            added = missing[:budget]
+            if not added:
+                return 0
+            self.store.insert_jobs(
+                conn,
+                assessment_id,
+                stage,
+                [
+                    {
+                        "target_key": f"section-{section['section_id']}",
+                        "kind": "model",
+                        "target": {"section_id": section["section_id"]},
+                    }
+                    for section in added
+                ],
+            )
+            output["skipped_section_ids"] = [section["section_id"] for section in missing[budget:]]
+            skipped = len(output["skipped_section_ids"])
+        output.update(
+            planned=int(output.get("planned") or 0) + len(added),
+            skipped=skipped,
+            skipped_reason="job_limit" if skipped else None,
+            budget=budget,
+            remaining=remaining,
+        )
+        extensions = [*(output.get("extensions") or [])]
+        extensions.append(
+            {
+                "at": self.clock().isoformat(),
+                "job_limit": assessment_configuration(assessment)["job_limit"],
+                "added": len(added),
+                "still_skipped": skipped,
+                **{key: value for key, value in extension.items() if value},
+            }
+        )
+        output["extensions"] = extensions
+        self.store.update_job(conn, int(plan["id"]), output_json=output)
+        # At least one unit was added, or the ranking plan is no longer cut and its pending jobs suffice.
+        return max(1, len(added))
+
+    def _reset_stale_ranks(self, conn, assessment_id: int) -> None:
+        """After validation: drop ranks that no longer hold, so ranking covers those findings again.
+
+        That is a finding ranked before a validation planned later (``rerank_finding_ids``
+        of the plan: its severity was decided without its verdict and evidence), and a
+        ranked finding that is a false positive now (it is not ranked at all).
+        """
+
+        plan = self._plan_rows(conn, assessment_id).get("validation")
+        output = plan.get("output_json") if plan and isinstance(plan.get("output_json"), dict) else {}
+        rerank = {int(value) for value in output.get("rerank_finding_ids") or []}
+        reset: list[int] = []
+        for record in self.store.load_findings(conn, assessment_id):
+            if record.get("rank") is None:
+                continue
+            finding_id = int(record["id"])
+            if finding_id in rerank or record.get("validation_verdict") == "false_positive":
+                self.store.update_finding(conn, finding_id, rank=None, impact_level=None, severity=None)
+                reset.append(finding_id)
+        if reset and plan is not None:
+            self.store.update_job(conn, int(plan["id"]), output_json={**output, "ranks_reset_finding_ids": reset})
+            LOGGER.info("assessment %s: %s finding(s) are ranked again after validation", assessment_id, len(reset))
+
+    def _note_unranked(self, conn, assessment_id: int) -> None:
+        """Record on the ranking plan which findings end the stage unranked, and why."""
+
+        jobs = self._ranking_jobs(conn, assessment_id)
+        plan = next((job for job in jobs if job.get("kind") == "plan"), None)
+        if plan is None:
+            return
+        plan_output = dict(plan.get("plan_output") or plan.get("output_json") or {})
+        if plan_output.get("disabled"):
+            return
+        findings = self.store.load_findings(conn, assessment_id)
+        _free, _failures, excluded = ranking_pool(
+            findings, [job for job in jobs if job.get("kind") == "model"], blocked_marker=CYBER_SAFETY_BLOCK_MARKER
+        )
+        unranked = [int(record["id"]) for record in ranking_candidates(findings) if record.get("rank") is None]
+        if not unranked:
+            return
+        reasons = sorted({excluded.get(finding_id, "no ranking job was run for it") for finding_id in unranked})
+        plan_output["unranked_finding_ids"] = unranked
+        plan_output["note"] = f"{len(unranked)} finding(s) were not ranked: {'; '.join(reasons)}"
+        self.store.update_job(conn, int(plan["id"]), output_json=plan_output)
+        LOGGER.warning("assessment %s: %s", assessment_id, plan_output["note"])
+
     def _ranking_spec(self, assessment, job, evidence_root) -> ModelJobSpec | None:
         assessment_id = int(assessment["id"])
         config = assessment_configuration(assessment)
         with self.store.connect() as conn:
             findings = self.store.load_findings(conn, assessment_id)
             ranker = self._resolve_ranker(conn, assessment, config)
-        anchors, targets = next_ranking_batch(findings)
+        candidates = ranking_candidates(findings)
+        reserved = set(job_target_ids(job))
+        targets = [record for record in candidates if record.get("rank") is None and int(record["id"]) in reserved]
         if not targets:
             return None
+        # The anchor snapshot: everything ranked now. Batches that finish meanwhile are
+        # merged with this batch's result when it is applied.
+        anchors = sorted(
+            (record for record in candidates if record.get("rank") is not None),
+            key=lambda record: (int(record["rank"]), int(record["id"])),
+        )
+        snapshot_anchor_ids = [int(record["id"]) for record in anchors]
         ranker_info = (
             {"id": ranker.get("id"), "name": ranker.get("name"), "scoring": ranker.get("scoring") or "definitions"}
             if ranker
             else None
         )
 
+        evidence_scoring = is_evidence_scoring(ranker)
+        schema = evidence_ranking_schema() if evidence_scoring else ranking_schema()
+        ranker_text = str((ranker or {}).get("content") or "")
+        members_by_canonical: dict[int, list[dict[str, Any]]] = {}
+        for record in findings:
+            if record.get("is_canonical") is False and record.get("canonical_id") is not None:
+                members_by_canonical.setdefault(int(record["canonical_id"]), []).append(record)
+        context_present = bool(str(config["deployment_context"] or "").strip())
+        offered = len(targets)
+
+        # Input budget: every ranked finding is an anchor of the next batches, so the prompt
+        # grows with the assessment. The prompt is built when the job starts, so this also
+        # covers jobs planned before the budget existed. An oversized batch is split (the
+        # other targets return to the pool for another job) and anchors are shortened or
+        # sampled; no finding is dropped and every anchor keeps its place.
+        def fit(budget: int, *, batch_targets: list[dict[str, Any]], allow_split: bool) -> FittedPrompt:
+            if evidence_scoring:
+                return fit_evidence_ranking_prompt(
+                    target_context=target_context(assessment),
+                    ranker_text=ranker_text,
+                    anchors=anchors,
+                    targets=batch_targets,
+                    budget=budget,
+                    members_by_canonical=members_by_canonical,
+                    deployment_context=config["deployment_context"],
+                    attacker_model=attacker_model_text(config["attacker_model"]),
+                    allow_split=allow_split,
+                )
+            return fit_ranking_prompt(
+                target_context=target_context(assessment)
+                + "\n\n"
+                + operator_context_text(config["deployment_context"]),
+                ranker_text=ranker_text,
+                anchors=anchors,
+                targets=batch_targets,
+                budget=budget,
+                allow_split=allow_split,
+            )
+
+        try:
+            fitted = fit(self._prompt_body_budget(schema), batch_targets=targets, allow_split=True)
+        except InputBudgetExceeded as exc:
+            raise _JobFailed(self._input_too_large_message("ranking", exc)) from exc
+        targets = fitted.targets
+        if len(targets) < offered:
+            # The batch was split: release the other targets and plan the job that ranks them.
+            with self.store.connect() as conn:
+                self.store.lock_assessment(conn, assessment_id)
+                kept = {**(job.get("target") or {}), "finding_ids": [int(record["id"]) for record in targets]}
+                self.store.update_job(conn, int(job["id"]), target=kept)
+                self._ensure_ranking_jobs(conn, assessment_id)
+                conn.commit()
+        # ``shown`` is None while the model sees every anchor.
+        batch: dict[str, Any] = {"shown": fitted.anchors if fitted.report else None, "fit": fitted.report}
+
+        def refit(budget: int) -> tuple[str, dict[str, Any] | None]:
+            # Same targets, smaller budget: only anchors and field lengths may change.
+            again = fit(budget, batch_targets=targets, allow_split=False)
+            report = again.report
+            if report is not None:
+                report = {
+                    **report,
+                    "targets_offered": offered,
+                    "targets_left_for_later_batches": offered - len(targets),
+                }
+            batch.update(shown=again.anchors if again.report else None, fit=report or batch["fit"])
+            return again.prompt, report
+
         def apply(conn, output: dict[str, Any]) -> None:
-            for update in output["updates"]:
+            # Other batches may have been merged since the snapshot: merge into the order as
+            # it is now, under the assessment row lock, so no two batches interleave.
+            self.store.lock_assessment(conn, assessment_id)
+            stored = merge_batch_into_current(
+                self.store.load_findings(conn, assessment_id),
+                output["updates"],
+                snapshot_anchor_ids=snapshot_anchor_ids,
+                sort_by_level=evidence_scoring,
+            )
+            for update in stored:
                 fields = {"rank": update["rank"]}
                 if "impact_level" in update:
                     fields["impact_level"] = update["impact_level"]
                     fields["severity"] = update["severity"]
                 self.store.update_finding(conn, int(update["id"]), **fields)
+            # The job output keeps what was stored: the targets and every rank that moved.
+            output["updates"] = stored
+            output["anchors_in_snapshot"] = len(snapshot_anchor_ids)
 
-        if is_evidence_scoring(ranker):
-            members_by_canonical: dict[int, list[dict[str, Any]]] = {}
-            for record in findings:
-                if record.get("is_canonical") is False and record.get("canonical_id") is not None:
-                    members_by_canonical.setdefault(int(record["canonical_id"]), []).append(record)
-            context_present = bool(str(config["deployment_context"] or "").strip())
-            return ModelJobSpec(
-                prompt=build_evidence_ranking_prompt(
-                    target_context=target_context(assessment),
-                    ranker_text=str((ranker or {}).get("content") or ""),
-                    anchors=anchors,
-                    targets=targets,
-                    members_by_canonical=members_by_canonical,
-                    deployment_context=config["deployment_context"],
-                    attacker_model=attacker_model_text(config["attacker_model"]),
-                ),
-                schema=evidence_ranking_schema(),
-                check=lambda payload, final: {
-                    "updates": check_evidence_ranking_output(
+        guard_retries = self.ranking_guard_retries()
+        guard_rejections = {"count": 0}
+
+        def output_for(updates: list[dict[str, Any]], resolutions: list[dict[str, Any]] | None = None) -> dict:
+            output: dict[str, Any] = {"updates": updates, "ranker": ranker_info}
+            if batch["fit"]:
+                output["input_budget"] = batch["fit"]
+            if resolutions:
+                # Targets whose level the engine's guards decided instead of another retry.
+                output["guard_resolutions"] = resolutions
+            return output
+
+        if evidence_scoring:
+
+            def check_evidence(payload: Any, final: bool) -> dict[str, Any]:
+                early = not final and guard_rejections["count"] >= guard_retries
+                resolutions: list[dict[str, Any]] = []
+                try:
+                    updates = check_evidence_ranking_output(
                         payload,
                         anchors=anchors,
                         targets=targets,
@@ -1367,27 +1787,58 @@ class AssessmentProcessor:
                         deployment_context_present=context_present,
                         evidence_root=evidence_root,
                         final_attempt=final,
-                    ),
-                    "ranker": ranker_info,
-                },
+                        shown_anchors=batch["shown"],
+                        resolved_without_retry=early,
+                        resolutions=resolutions,
+                    )
+                except AssessmentOutputError as exc:
+                    if getattr(exc, "guard_problems", False):
+                        guard_rejections["count"] += 1
+                    raise
+                return output_for(updates, resolutions)
+
+            return ModelJobSpec(
+                prompt=fitted.prompt,
+                schema=schema,
+                check=check_evidence,
                 apply=apply,
+                input_fit=fitted.report,
+                refit=refit,
             )
 
         return ModelJobSpec(
-            prompt=build_ranking_prompt(
-                target_context=target_context(assessment)
-                + "\n\n"
-                + operator_context_text(config["deployment_context"]),
-                ranker_text=str((ranker or {}).get("content") or ""),
-                anchors=anchors,
-                targets=targets,
+            prompt=fitted.prompt,
+            schema=schema,
+            check=lambda payload, final: output_for(
+                check_ranking_output(
+                    payload, anchors=anchors, targets=targets, ranker=ranker_info, shown_anchors=batch["shown"]
+                )
             ),
-            schema=ranking_schema(),
-            check=lambda payload, final: {
-                "updates": check_ranking_output(payload, anchors=anchors, targets=targets, ranker=ranker_info),
-                "ranker": ranker_info,
-            },
             apply=apply,
+            input_fit=fitted.report,
+            refit=refit,
+        )
+
+    # -- input budget -------------------------------------------------------------------
+
+    def _max_input_chars(self) -> int:
+        return max_input_chars(self.data_dir or None)
+
+    def _prompt_body_budget(self, schema: dict[str, Any]) -> int:
+        """Budget for a prompt body before its job workspace exists.
+
+        The schema instructions are counted exactly; the workspace context is estimated.
+        ``_run_model_job`` checks the assembled prompt against the exact budget again.
+        """
+
+        wrapper = prompt_size(append_schema_prompt("", schema)) + PROMPT_WRAPPER_RESERVE_CHARS
+        return self._max_input_chars() - RETRY_FEEDBACK_RESERVE_CHARS - wrapper
+
+    def _input_too_large_message(self, stage: str, exc: InputBudgetExceeded) -> str:
+        return (
+            f"The {stage} prompt cannot be brought within the input budget "
+            f"({MAX_INPUT_CHARS_ENV}={self._max_input_chars()}): {exc} "
+            f"The model was not called. Diagnostic: {INPUT_TOO_LARGE_CODE}."
         )
 
     def _applicability_spec(self, assessment, job, evidence_root) -> ModelJobSpec | None:
@@ -1518,14 +1969,39 @@ class AssessmentProcessor:
                 model_provider=selection.model_provider,
                 use_snapshot_image=image_workspace_enabled(data_dir=self.data_dir or None),
             )
-            final_prompt = "\n\n".join(
-                part
-                for part in (
-                    workspace_prompt_context(prepared.layout, prepared.manifest_json),
-                    append_schema_prompt(spec.prompt, spec.schema),
+            workspace_context = workspace_prompt_context(prepared.layout, prepared.manifest_json)
+
+            def assemble(body: str) -> str:
+                return "\n\n".join(
+                    part for part in (workspace_context, append_schema_prompt(body, spec.schema)) if part
                 )
-                if part
-            )
+
+            final_prompt = assemble(spec.prompt)
+            # Input budget: the exact check, now that the parts added around the prompt are
+            # known. A retry may append bounded validation feedback, so room is kept for it.
+            input_budget = self._max_input_chars()
+            prompt_budget = input_budget - RETRY_FEEDBACK_RESERVE_CHARS
+            input_fit = spec.input_fit
+            if spec.refit is not None and prompt_size(final_prompt) > prompt_budget:
+                try:
+                    body, refit_report = spec.refit(prompt_budget - prompt_size(assemble("")))
+                    final_prompt = assemble(body)
+                    input_fit = refit_report or input_fit
+                    if prompt_size(final_prompt) > prompt_budget:
+                        raise InputBudgetExceeded(size=prompt_size(final_prompt), budget=prompt_budget)
+                except InputBudgetExceeded as exc:
+                    failure = _JobFailed(self._input_too_large_message(stage, exc))
+                    finish_error = failure
+                    raise failure from exc
+            if input_fit:
+                LOGGER.warning(
+                    "assessment %s %s job %s: prompt reduced to fit the input budget: %s",
+                    assessment_id,
+                    stage,
+                    job_id,
+                    json.dumps(input_fit, sort_keys=True),
+                )
+                audit.record(EVENT_INPUT_BUDGET_APPLIED, input_fit)
             with self.store.connect() as conn:
                 self.store.update_job(
                     conn,
@@ -1554,6 +2030,9 @@ class AssessmentProcessor:
                         attempt_prompt = audit.start_attempt(
                             attempt, prompt=final_prompt, feedback_errors=feedback, runner_image=runner_image
                         )
+                        if spec.refit is not None and prompt_size(attempt_prompt) > input_budget:
+                            # Never reached with the bounded feedback; the budget still wins.
+                            attempt_prompt = final_prompt
                         arguments = {
                             "prompt": attempt_prompt,
                             "schema": spec.schema,
@@ -1569,6 +2048,12 @@ class AssessmentProcessor:
                     final_attempt = failure_counts["regular"] >= retry_count
                     output = spec.check(result.payload, final_attempt)
                     audit.attempt_succeeded(attempt, result=result)
+                    if isinstance(output, dict) and output.get("guard_resolutions"):
+                        audit.record(
+                            EVENT_RANKING_GUARDS_RESOLVED,
+                            {"targets": output["guard_resolutions"]},
+                            attempt=attempt,
+                        )
                     total_ms += int((self.clock() - started).total_seconds() * 1000)
                     return ModelJobOutcome(
                         output=output,
