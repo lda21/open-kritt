@@ -465,3 +465,36 @@ def test_catalog_refresh_reads_the_stale_window_live_from_runtime_settings(monke
         "ENGINE_CODEX_HOME=/root/.codex\nENGINE_CODEX_ACCESS_PROGRAM_STALE_SECONDS=120\n", encoding="utf-8"
     )
     assert refresh() == "120", "the runtime settings file wins and applies without a restart"
+
+
+def test_catalog_refresh_leaves_out_disabled_logins(monkeypatch, tmp_path):
+    """A login switched off in Accounts neither contributes programs nor is read for the catalog."""
+
+    import threading
+
+    runtime_path = tmp_path / "engine-runtime.env"
+    monkeypatch.setenv("ENGINE_RUNTIME_CONFIG_PATH", str(runtime_path))
+    monkeypatch.setattr(worker_module, "provider_environment", lambda: {"CODEX_HOME": "/root/.codex"})
+    seen = []
+    engine = worker_module.Worker.__new__(worker_module.Worker)
+    engine.config = type("Config", (), {"data_dir": str(tmp_path)})()
+    engine.model_catalog_refresher = type("Refresher", (), {"refresh": lambda self, env: seen.append(dict(env))})()
+    engine._model_catalog_refresh_lock = threading.Lock()
+
+    def refresh():
+        engine._model_catalog_refresh_lock.acquire()
+        worker_module.Worker._refresh_model_catalogs(engine)
+        return seen[-1]
+
+    first, second = tmp_path / "a" / ".codex", tmp_path / "b" / ".codex"
+    for home in (first, second):
+        home.mkdir(parents=True)
+        (home / "auth.json").write_text("{}", encoding="utf-8")
+    homes = f"ENGINE_CODEX_HOME={first},{second}\n"
+    runtime_path.write_text(homes, encoding="utf-8")
+    assert refresh()["ENGINE_CODEX_HOME"] == f"{first},{second}"
+    runtime_path.write_text(homes + f"ENGINE_CODEX_DISABLED_HOMES={second}\n", encoding="utf-8")
+    assert refresh()["ENGINE_CODEX_HOME"] == str(first), "applies live, without a restart"
+    runtime_path.write_text(homes + f"ENGINE_CODEX_DISABLED_HOMES={first},{second}\n", encoding="utf-8")
+    env = refresh()
+    assert env["ENGINE_CODEX_HOME"] == "" and "CODEX_HOME" not in env, "no fallback to the default login"
