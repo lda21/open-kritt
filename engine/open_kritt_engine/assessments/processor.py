@@ -430,6 +430,36 @@ def _block_key(ids: list[int]) -> str:
     return f"block-{digest}"
 
 
+def _ranking_basis(record: dict[str, Any]) -> tuple[Any, ...]:
+    """What a ranking target's level is decided on, besides the finding itself: its validation."""
+
+    return (record.get("validation_verdict"), record.get("validation"), record.get("is_canonical"))
+
+
+def _stale_ranking_targets(
+    targets: list[dict[str, Any]],
+    records: list[dict[str, Any]],
+    *,
+    stage: str | None,
+    snapshot: dict[int, tuple[Any, ...]],
+) -> set[int]:
+    """Targets of a finished ranking job whose result must not be stored (see ``_ranking_spec``).
+
+    All of them while the assessment is not in its ranking stage; otherwise those that are no
+    longer ranking candidates or whose validation changed since the job's prompt was built.
+    """
+
+    ids = {int(record["id"]) for record in targets}
+    if stage != "ranking":
+        return ids
+    candidates = {int(record["id"]): record for record in ranking_candidates(records)}
+    return {
+        finding_id
+        for finding_id in ids
+        if finding_id not in candidates or _ranking_basis(candidates[finding_id]) != snapshot.get(finding_id)
+    }
+
+
 def _fingerprinted(record: dict[str, Any]) -> dict[str, Any]:
     return {**record, "fingerprint": finding_fingerprint(record)}
 
@@ -1529,6 +1559,10 @@ class AssessmentProcessor:
 
     def _extend_plan(self, conn, assessment: dict[str, Any], stage: str, plan: dict, output: dict[str, Any]) -> int:
         assessment_id = int(assessment["id"])
+        # Checked on every unit of work while a plan stays cut: without room under the limit,
+        # return before loading the findings (thousands of rows, under the assessment row lock).
+        if assessment_configuration(assessment)["job_limit"] <= self.store.count_model_jobs(conn, assessment_id):
+            return 0
         findings = self.store.load_findings(conn, assessment_id)
         canonical = [record for record in findings if record.get("is_canonical") is not False]
         budget, remaining = self._budget(conn, assessment, stage, canonical_count=len(canonical))
@@ -1724,6 +1758,7 @@ class AssessmentProcessor:
         except InputBudgetExceeded as exc:
             raise _JobFailed(self._input_too_large_message("ranking", exc)) from exc
         targets = fitted.targets
+        target_snapshot = {int(record["id"]): _ranking_basis(record) for record in targets}
         if len(targets) < offered:
             # The batch was split: release the other targets and plan the job that ranks them.
             with self.store.connect() as conn:
@@ -1751,13 +1786,32 @@ class AssessmentProcessor:
         def apply(conn, output: dict[str, Any]) -> None:
             # Other batches may have been merged since the snapshot: merge into the order as
             # it is now, under the assessment row lock, so no two batches interleave.
-            self.store.lock_assessment(conn, assessment_id)
+            current = self.store.lock_assessment(conn, assessment_id)
+            records = self.store.load_findings(conn, assessment_id)
+            # A target whose validation changed since this job built its prompt (the job ran
+            # while the assessment went back to validation) or that is no longer a ranking
+            # candidate (now a false positive) is not stored: its level was decided on facts
+            # that no longer hold. It returns to the pool and a further job ranks it.
+            stale = _stale_ranking_targets(
+                targets, records, stage=(current or {}).get("stage"), snapshot=target_snapshot
+            )
+            updates = [
+                update for update in output["updates"] if "impact_level" not in update or int(update["id"]) not in stale
+            ]
             stored = merge_batch_into_current(
-                self.store.load_findings(conn, assessment_id),
-                output["updates"],
+                records,
+                updates,
                 snapshot_anchor_ids=snapshot_anchor_ids,
                 sort_by_level=evidence_scoring,
             )
+            if stale:
+                output["stale_targets"] = sorted(stale)
+                LOGGER.warning(
+                    "assessment %s ranking job %s: %s target(s) changed while it ran and were not stored",
+                    assessment_id,
+                    job["id"],
+                    len(stale),
+                )
             for update in stored:
                 fields = {"rank": update["rank"]}
                 if "impact_level" in update:

@@ -231,3 +231,44 @@ def test_requirements_plan_is_extended_in_its_own_stage(repo, tmp_path):
     plan = plan_of(store, "requirements")["output_json"]
     assert plan["planned"] == len(sections) and plan["skipped"] == 0 and plan["skipped_section_ids"] == []
     assert store.assessments[1]["stage"] == "requirements"
+
+
+def _job_holding(store, finding_ids):
+    job = ranking_jobs(store, "pending")[0]
+    job.update(status="running", target={**job["target"], "finding_ids": list(finding_ids)})
+    return job
+
+
+@pytest.mark.parametrize("change", ["validated", "false_positive", "back_in_validation"])
+def test_a_ranking_result_decided_on_outdated_facts_is_not_stored(repo, tmp_path, change):
+    """A ranking job that ran across a validation does not store the levels it decided before it."""
+
+    store, ids = cut_store(ranked=0)
+    processor, _ = make_processor(store, repo, tmp_path)
+    targets = ids[:5]
+    job = _job_holding(store, targets)
+    spec = processor._ranking_spec(store.assessments[1], job, processor_module.EvidenceRoot(None))
+    changed = ids[1]
+    row = next(row for row in store.findings if row["id"] == changed)
+    if change == "validated":
+        row.update(validation_verdict="confirmed", validation={"reachable": "yes"})
+    elif change == "false_positive":
+        row.update(validation_verdict="false_positive", validation={"reachable": "no"})
+    else:
+        store.assessments[1]["stage"] = "validation"
+    updates = [
+        {"id": finding_id, "rank": rank, "impact_level": "high", "severity": {"root_bug": "b"}}
+        for rank, finding_id in enumerate(targets, start=1)
+    ]
+    output = {"updates": updates}
+    with store.connect() as conn:
+        spec.apply(conn, output)
+
+    ranks = {row["id"]: row["rank"] for row in store.findings}
+    if change == "back_in_validation":
+        assert output["stale_targets"] == sorted(targets)
+        assert all(ranks[finding_id] is None for finding_id in targets)
+    else:
+        assert output["stale_targets"] == [changed]
+        assert ranks[changed] is None
+        assert sorted(ranks[finding_id] for finding_id in targets if finding_id != changed) == [1, 2, 3, 4]
