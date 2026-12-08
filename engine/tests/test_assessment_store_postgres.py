@@ -272,3 +272,38 @@ def test_waiting_assessments_are_promoted_only_when_their_scans_finish(conn, sto
     assert ready in store.next_assessment_ids(conn, exclude=set(), limit=1000)
     assert waiting not in store.next_assessment_ids(conn, exclude=set(), limit=1000)
     assert store.promote_waiting_assessments(conn) == []
+
+
+def test_plan_rows_job_targets_and_ranked_count(conn, store):
+    assessment_id = create_assessment(conn)
+    other = create_assessment(conn)
+    finding = {"source_kind": "scan_finding", "finding": {"title": "x"}}
+    ids = store.insert_findings(conn, assessment_id, [finding, finding, finding])
+    store.insert_findings(conn, other, [finding])
+    store.update_finding(conn, ids[0], rank=1)
+    store.update_finding(conn, ids[2], rank=2)
+    assert store.count_ranked_findings(conn, assessment_id) == 2
+    assert store.count_ranked_findings(conn, other) == 0
+    for stage in ("validation", "ranking"):
+        store.insert_jobs(
+            conn,
+            assessment_id,
+            stage,
+            [
+                {"target_key": "__plan__", "kind": "plan", "status": "completed", "output_json": {"stage": stage}},
+                {"target_key": "batch-0001", "target": {"batch": 1}},
+            ],
+        )
+    plans = store.load_plan_rows(conn, assessment_id)
+    assert [(row["stage"], row["output_json"]) for row in plans] == [
+        ("validation", {"stage": "validation"}),
+        ("ranking", {"stage": "ranking"}),
+    ]
+    assert store.load_plan_rows(conn, other) == []
+    job = store.load_jobs(conn, assessment_id, "ranking")[1]
+    store.update_job(conn, job["id"], target={"batch": 1, "finding_ids": [ids[1]]}, output_json={"big": "x" * 100})
+    targets = store.load_job_targets(conn, assessment_id, "ranking")
+    assert [row["kind"] for row in targets] == ["plan", "model"]
+    assert targets[0]["plan_output"] == {"stage": "ranking"}
+    assert targets[1]["plan_output"] is None and "output_json" not in targets[1]
+    assert targets[1]["target"] == {"batch": 1, "finding_ids": [ids[1]]}
