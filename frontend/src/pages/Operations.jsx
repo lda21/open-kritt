@@ -3,6 +3,7 @@ import { usePageChrome } from '../context/ui.jsx';
 import { Button, EmptyState, ErrorState, Spinner } from '../components/ui.jsx';
 import Sparkline from '../components/operations/Sparkline.jsx';
 import {
+  bottleneckTone,
   LEVEL_LABEL,
   OPERATIONS_POLL_MS,
   backoffRemainingNow,
@@ -147,7 +148,7 @@ function OperationsBody({ response, stale, sinceFetch }) {
             value={bottleneckSummary}
             small
             wide
-            tone={idle ? null : m.bottleneck?.code === 'provider_throttling' ? 'pend' : 'run'}
+            tone={idle ? null : bottleneckTone(m.bottleneck?.code)}
             sub={
               m.bottleneck?.limit
                 ? `${m.bottleneck.limit.name}${

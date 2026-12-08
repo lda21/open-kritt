@@ -20,7 +20,12 @@ from pathlib import Path
 from typing import Any
 
 from . import azure_devops, tree_ops
+from .account_pool import POOL as ACCOUNT_POOL
+from .account_pool import AccountBinding, AccountRequirement
+from .account_pool import disabled_homes as account_disabled_homes
 from .claude_auth import CLAUDE_OAUTH_EXPIRY_ENV, prepare_claude_job_credentials
+from .codex_access import scan_access_program
+from .harnesses import HarnessError
 from .provider_credentials import job_environment
 from .repository import (
     LOCAL_SNAPSHOT_REVISION,
@@ -76,6 +81,9 @@ class JobWorkspace:
     provider_account_home: str | None = None
     provider_account_id: str | None = None
     provider_account_email: str | None = None
+    # Set when no enabled, entitled account with usage left could be chosen. No credentials
+    # were copied; provider_account_lease() holds the job with ``account_unavailable``.
+    provider_account_wait: str | None = None
 
 
 @dataclass(frozen=True)
@@ -128,6 +136,7 @@ def prepare_job_workspace(
     agent_skills: list[dict[str, Any]] | None = None,
     harness_name: str | None = None,
     model_provider: str | None = None,
+    account_requirement: AccountRequirement | None = None,
 ) -> JobWorkspace:
     root = Path(data_dir) / "jobs" / f"metadata-{metadata_id}"
     home = root / "home"
@@ -149,16 +158,20 @@ def prepare_job_workspace(
     claude_oauth_expires_at_ms = None
     needs_codex_home = selected_harness == "codex"
     needs_claude_home = selected_harness == "claude-code"
-    codex_source = (
-        provider_home_for_job("codex", metadata_id, data_dir=data_dir)
+    account_provider = (
+        "codex"
         if needs_codex_home and selected_provider == "codex"
-        else None
-    )
-    claude_source = (
-        provider_home_for_job("claude", metadata_id, data_dir=data_dir)
+        else "claude"
         if needs_claude_home and selected_provider == "claude"
         else None
     )
+    selection = (
+        select_provider_account(account_provider, metadata_id, data_dir=data_dir, requirement=account_requirement)
+        if account_provider
+        else None
+    )
+    codex_source = selection.home if selection is not None and account_provider == "codex" else None
+    claude_source = selection.home if selection is not None and account_provider == "claude" else None
     provider_account = (
         _codex_account_info(codex_source)
         if codex_source
@@ -168,11 +181,12 @@ def prepare_job_workspace(
     )
     if needs_codex_home and codex_source:
         _copy_credential_files(Path(codex_source), codex_home, ("auth.json",))
-    elif needs_codex_home:
+    elif needs_codex_home and selected_provider != "codex":
         _prepare_openrouter_codex_home(codex_home)
-    if needs_claude_home and selected_provider == "claude":
+    # A Codex job without an eligible account gets no credentials at all (never another login).
+    if needs_claude_home and selected_provider == "claude" and claude_source:
         claude_oauth_expires_at_ms = prepare_claude_job_credentials(
-            Path(claude_source or os.getenv("CLAUDE_HOME", "/root/.claude")),
+            Path(claude_source),
             claude_home,
             harness_timeout_seconds=_harness_timeout_seconds(data_dir),
         )
@@ -205,6 +219,18 @@ def prepare_job_workspace(
     if claude_oauth_expires_at_ms is not None:
         env[CLAUDE_OAUTH_EXPIRY_ENV] = str(claude_oauth_expires_at_ms)
     _secure_job_tree(root, job_uid, job_gid)
+    ACCOUNT_POOL.bind(
+        str(home),
+        AccountBinding(
+            provider=account_provider or selected_provider,
+            home=selection.home if selection is not None else None,
+            requirement=account_requirement,
+            homes=selection.homes if selection is not None else (),
+            data_dir=data_dir,
+            wait_message=selection.wait_message if selection is not None else None,
+            probe=bool(selection and selection.probe),
+        ),
+    )
     return JobWorkspace(
         root_dir=str(root),
         repo_base_dir=str(repo_base),
@@ -216,6 +242,7 @@ def prepare_job_workspace(
         provider_account_home=codex_source or claude_source,
         provider_account_id=provider_account.get("id"),
         provider_account_email=provider_account.get("email"),
+        provider_account_wait=selection.wait_message if selection is not None else None,
     )
 
 
@@ -328,10 +355,12 @@ def _prepare_claude_writable_workspace(repo_dir: Path):
 
 def cleanup_job_workspace(data_dir: str, metadata_id: int):
     root = Path(data_dir) / "jobs" / f"metadata-{metadata_id}"
+    ACCOUNT_POOL.unbind(str(root / "home"))
     tree_ops.remove_tree(root)
 
 
 def cleanup_workspace(workspace: JobWorkspace):
+    ACCOUNT_POOL.unbind((workspace.env or {}).get("HOME"))
     tree_ops.remove_tree(workspace.root_dir)
 
 
@@ -346,7 +375,16 @@ def prepare_dependency_workspace(
     harness_name: str | None = None,
     model_provider: str | None = None,
     use_snapshot_image: bool = False,
+    account_requirement: AccountRequirement | None = None,
 ) -> DependencyWorkspace:
+    if account_requirement is None:
+        # Callers pass the step's own model selection; this fallback reads the scan's.
+        program = (
+            scan_access_program(scan)
+            if model_provider == "codex" and (harness_name or "codex") in {"codex", "codex-cli"}
+            else None
+        )
+        account_requirement = AccountRequirement(model=str(scan.get("model") or "") or None, access_program=program)
     scan = resolve_scan_checkout_revisions(scan, github_token=github_token, data_dir=data_dir)
     total_started = time.perf_counter()
     timings: dict[str, int] = {}
@@ -357,6 +395,7 @@ def prepare_dependency_workspace(
         agent_skills=agent_skills,
         harness_name=harness_name,
         model_provider=model_provider,
+        account_requirement=account_requirement,
     )
     timings["job_home_ms"] = _elapsed_ms(home_started)
     if use_snapshot_image:
@@ -1479,13 +1518,40 @@ def _atomic_write_text(path: Path, content: str) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def provider_home_for_job(provider: str, metadata_id: int, *, data_dir: str | None = None) -> str:
-    """Select a healthy account for a provider, falling back only when all are limited."""
+@dataclass(frozen=True)
+class ProviderAccountSelection:
+    home: str | None
+    homes: tuple[str, ...] = ()
+    probe: bool = False
+    wait_message: str | None = None
+
+
+def select_provider_account(
+    provider: str,
+    metadata_id: int,
+    *,
+    data_dir: str | None = None,
+    requirement: AccountRequirement | None = None,
+) -> ProviderAccountSelection:
+    """Choose the login for a new job, or say why none may take it.
+
+    Only enabled logins that hold the requirement's model and access program and
+    have usage left are candidates (account_pool.py); among them, logins marked
+    rate limited or reported unavailable by the account service are avoided while
+    others remain. With ``requirement`` set (every job workspace) an exhausted
+    login is never used except as a single probe after its cooldown, and nothing
+    outside the candidates is ever chosen: ``home`` is then ``None``.
+    """
 
     del metadata_id
     homes = _configured_provider_homes(provider, data_dir=data_dir)
     if not homes:
-        return "/root/.codex" if provider == "codex" else "/root/.claude"
+        return ProviderAccountSelection(home="/root/.codex" if provider == "codex" else "/root/.claude")
+    candidates, probes, wait_message = ACCOUNT_POOL.candidates(
+        provider, homes, requirement, data_dir=data_dir, strict=requirement is not None
+    )
+    if not candidates:
+        return ProviderAccountSelection(home=None, homes=tuple(homes), wait_message=wait_message)
     live_health = _provider_account_health(provider)
     key = tuple(homes)
     with _PROVIDER_HOME_LOCK:
@@ -1499,22 +1565,44 @@ def provider_home_for_job(provider: str, metadata_id: int, *, data_dir: str | No
         limited = _RATE_LIMITED_PROVIDER_HOMES.setdefault(provider, set())
         _reconcile_provider_account_limits(provider, limited, live_health)
         selectable = [
-            home for home in homes if home not in limited and _provider_account_is_available(live_health.get(home))
-        ] or homes
+            home for home in candidates if home not in limited and _provider_account_is_available(live_health.get(home))
+        ] or candidates
         cursor = _PROVIDER_HOME_CURSORS.get(provider, 0)
         home = selectable[cursor % len(selectable)]
         _PROVIDER_HOME_CURSORS[provider] = cursor + 1
-        return home
+    probe = home in probes
+    if probe:
+        ACCOUNT_POOL.claim_probe(provider, home)
+    return ProviderAccountSelection(home=home, homes=tuple(homes), probe=probe)
 
 
-def _codex_home_for_job(metadata_id: int, *, data_dir: str | None = None) -> str:
+def provider_home_for_job(
+    provider: str,
+    metadata_id: int,
+    *,
+    data_dir: str | None = None,
+    requirement: AccountRequirement | None = None,
+) -> str | None:
+    """Select a login for a provider; ``None`` when no enabled login may take the job now."""
+
+    return select_provider_account(provider, metadata_id, data_dir=data_dir, requirement=requirement).home
+
+
+def _codex_home_for_job(metadata_id: int, *, data_dir: str | None = None) -> str | None:
     return provider_home_for_job("codex", metadata_id, data_dir=data_dir)
 
 
 def codex_home_for_job(metadata_id: int, *, data_dir: str | None = None) -> str:
-    """Select one currently configured Codex login for a new unit of work."""
+    """Select one currently configured, enabled Codex login for a new unit of work."""
 
-    return _codex_home_for_job(metadata_id, data_dir=data_dir)
+    home = _codex_home_for_job(metadata_id, data_dir=data_dir)
+    if home is None:
+        raise HarnessError(
+            "no enabled Codex account",
+            code="account_unavailable",
+            public_message="No Codex account is enabled. Enable an account in Accounts and try again.",
+        )
+    return home
 
 
 def mark_provider_account_rate_limited(provider: str | None, home: str | None) -> None:
@@ -1569,11 +1657,28 @@ def _provider_account_worker_limit(data_dir: str | None = None) -> int:
 
 
 @contextmanager
-def provider_account_lease(provider: str | None, home: str | None, *, data_dir: str | None = None):
-    """Limit concurrent root model calls assigned to one native provider account."""
+def provider_account_lease(
+    provider: str | None,
+    home: str | None,
+    *,
+    data_dir: str | None = None,
+    env: dict[str, str] | None = None,
+):
+    """Limit concurrent root model calls assigned to one native provider account.
 
+    With the job's ``env`` the lease is also the account checkpoint: a job whose
+    workspace got no eligible account, or whose account was disabled, ran out of
+    usage or lost the job's access program while it waited, is held with
+    ``account_unavailable`` before anything is sent; afterwards the provider's
+    answer is recorded for the account (account_pool.observe_failure).
+    """
+
+    binding = ACCOUNT_POOL.binding((env or {}).get("HOME")) if env else None
+    if binding is not None and binding.wait_message:
+        raise ACCOUNT_POOL.unavailable_error(binding)
     if provider not in {"codex", "claude"} or not home:
-        yield
+        with _observe_account_outcome(binding, provider, home, env):
+            yield
         return
     key = (provider, home)
     with _PROVIDER_ACCOUNT_GATES_LOCK:
@@ -1586,13 +1691,35 @@ def provider_account_lease(provider: str | None, home: str | None, *, data_dir: 
                     gate.condition.wait(timeout=1.0)
             finally:
                 gate.waiting -= 1
+        if binding is not None and not ACCOUNT_POOL.usable(provider, home, binding.requirement, data_dir=data_dir):
+            raise ACCOUNT_POOL.unavailable_error(
+                binding,
+                "The account chosen for this job was disabled, ran out of usage or lost the selected access "
+                "program before the job started; nothing was sent. The job is moved to another eligible account "
+                "or waits.",
+            )
         gate.active += 1
     try:
-        yield
+        with _observe_account_outcome(binding, provider, home, env):
+            yield
     finally:
         with gate.condition:
             gate.active -= 1
             gate.condition.notify_all()
+
+
+@contextmanager
+def _observe_account_outcome(binding, provider: str | None, home: str | None, env: dict[str, str] | None):
+    try:
+        yield
+    except HarnessError as exc:
+        replacement = ACCOUNT_POOL.observe_failure(binding, exc, job_key=(env or {}).get("HOME", ""))
+        if replacement is not exc:
+            raise replacement from exc
+        raise
+    else:
+        if binding is not None:
+            ACCOUNT_POOL.record_success(provider or binding.provider, home, binding.requirement)
 
 
 def provider_account_gate_stats(*, data_dir: str | None = None) -> dict[str, Any]:
@@ -1622,7 +1749,8 @@ def provider_account_gate_stats(*, data_dir: str | None = None) -> dict[str, Any
 def provider_accounts_all_rate_limited(provider: str | None, *, data_dir: str | None = None) -> bool:
     if provider not in {"codex", "claude"}:
         return True
-    homes = _configured_provider_homes(provider, data_dir=data_dir)
+    disabled = account_disabled_homes(provider, data_dir=data_dir)
+    homes = [home for home in _configured_provider_homes(provider, data_dir=data_dir) if home not in disabled]
     if not homes:
         return True
     live_health = _provider_account_health(provider)

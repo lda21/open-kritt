@@ -98,6 +98,15 @@ def intersect_access_programs(lists: Iterable[Iterable[str]]) -> list[str]:
     return [program for program in ACCESS_PROGRAMS if program in result]
 
 
+def union_access_programs(lists: Iterable[Iterable[str]]) -> list[str]:
+    """Programs usable by at least one login. Account selection routes each job to such a login."""
+
+    result: set[str] = set()
+    for programs in lists:
+        result |= set(programs)
+    return [program for program in ACCESS_PROGRAMS if program in result]
+
+
 def scan_access_program(scan: Mapping[str, Any]) -> str | None:
     """The program configured on a scan, or ``None`` for the provider default.
 

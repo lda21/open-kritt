@@ -683,15 +683,14 @@ def test_codex_assessment_runs_under_its_access_program(repo, tmp_path):
     assert assessment_selection(unknown).access_program == "something_else", "unknown values fail closed"
 
 
-@pytest.mark.parametrize("code", ["access_program_unavailable", "access_program_unverified"])
-def test_access_program_failure_fails_the_assessment(repo, tmp_path, code):
+def test_unverified_access_program_fails_the_assessment(repo, tmp_path):
     store = make_store()
     processor, _ = make_processor(store, repo, tmp_path)
     harness = default_harness()
-    harness.responders["dedupe"] = lambda **_: HarnessError("program", code=code)
+    harness.responders["dedupe"] = lambda **_: HarnessError("program", code="access_program_unverified")
     run_until_idle(processor, store, harness)
     assert store.assessments[1]["status"] == "failed"
-    assert code in store.assessments[1]["error"]
+    assert "access_program_unverified" in store.assessments[1]["error"]
     assert len([call for call in harness.calls if call["stage"] == "dedupe"]) == 1
 
 

@@ -216,6 +216,18 @@ class PostgresAssessmentStore:
             (error, assessment_id),
         )
 
+    def pause_assessment(self, conn, assessment_id: int, reason: str) -> None:
+        """Stop a running assessment for an operator decision (resumable: stopped -> pending)."""
+
+        conn.execute(
+            """
+            UPDATE public.security_assessments
+            SET status = 'stopped', error = %s, updated_at = now()
+            WHERE id = %s AND status IN ('pending', 'running')
+            """,
+            (reason, assessment_id),
+        )
+
     def store_report(self, conn, assessment_id: int, report: dict[str, Any], markdown: str) -> None:
         conn.execute(
             """

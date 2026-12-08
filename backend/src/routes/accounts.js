@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { setTimeout as delay } from 'node:timers/promises';
 
+import { setAccountEnabled } from '../lib/accountEnablement.js';
 import { accountLoginManager } from '../lib/accountLogins.js';
 import {
   consumeCodexManualReset,
@@ -22,6 +23,7 @@ export function createAccountsRouter({
   removeCredential = removeManagedProviderCredential,
   loginManager = accountLoginManager,
   consumeReset = consumeCodexManualReset,
+  setEnabled = setAccountEnabled,
 } = {}) {
   const router = Router();
 
@@ -120,6 +122,23 @@ export function createAccountsRouter({
     } catch (error) {
       if (error?.statusCode) return res.status(error.statusCode).json({ error: error.message });
       next(error);
+    }
+  });
+
+  // Switch a login on or off for future jobs. The login stays signed in;
+  // running jobs finish on it. Body: { path, enabled } where path is the
+  // account's login home as listed by GET /api/accounts.
+  router.patch('/:provider/enabled', async (req, res, next) => {
+    try {
+      const path = req.body?.path;
+      if (typeof path !== 'string' || typeof req.body?.enabled !== 'boolean') {
+        return res.status(422).json({ error: 'Send the account path and enabled as true or false.' });
+      }
+      await setEnabled(req.params.provider, path, req.body.enabled);
+      return res.json(await getOverview());
+    } catch (error) {
+      if (error?.statusCode) return res.status(error.statusCode).json({ error: error.message });
+      return next(error);
     }
   });
 

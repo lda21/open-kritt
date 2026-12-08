@@ -1,8 +1,10 @@
 """A failed read of a login's Codex access programs is "unknown", not "unavailable".
 
 The failing login keeps its last successful answer for a bounded time. Without
-one, jobs that need a program wait and are retried. They never run with other
-access, and a successful read that does not list the program still fails them.
+one, its programs are unknown: jobs are never routed to it for a program, and a
+program that no readable login lists makes jobs wait and retry. They never run
+with other access, and a program no login lists after successful reads still
+fails the pre-run check.
 """
 
 import logging
@@ -114,25 +116,38 @@ def test_transient_read_failure_keeps_the_last_known_good_programs(logins, caplo
 
 
 def test_read_failure_without_last_known_good_is_retryable_unknown_and_never_runs(logins, monkeypatch, caplog):
+    logins.per_home["/a/.codex"] = BOOM
     logins.per_home["/b/.codex"] = BOOM
     with caplog.at_level(logging.WARNING, logger="open_kritt_engine"):
         catalog = logins.refresh()
 
     assert "accessPrograms" not in catalog["gpt-6-sol"], "nothing is offered while the state is unknown"
-    assert catalog["gpt-6-sol"]["accessProgramsUnknown"] == ["standard", "daybreak_blue"]
+    assert catalog["gpt-6-sol"]["accessProgramsUnknown"] == ["standard", "daybreak_blue", "daybreak_red"]
     assert "unknown" in caplog.text
+    assert model_catalog.login_access_programs("/a/.codex") is None
+    assert model_catalog.login_access_programs("/b/.codex") is None
 
     monkeypatch.setattr(harnesses, "_run_process", lambda *a, **k: pytest.fail("Codex must not be started"))
-    for program in ("daybreak_blue", "standard"):
+    for program in ("daybreak_blue", "standard", "daybreak_red"):
         with pytest.raises(HarnessError) as error:
             _run(_harness(catalog, program))
         assert error.value.code == "access_program_unknown"
         assert error.value.retryable is True
         assert error.value.retry_after_seconds and error.value.retry_after_seconds > 0
-    # A program no readable login could confirm is not "unknown": it stays a hard failure.
+
+
+def test_one_unread_login_leaves_only_its_extra_programs_unknown(logins, monkeypatch):
+    logins.per_home["/b/.codex"] = BOOM
+    catalog = logins.refresh()
+
+    # Login a confirms these; jobs are routed to login a only (see test_account_pool.py).
+    assert catalog["gpt-6-sol"]["accessPrograms"] == ["standard", "daybreak_blue"]
+    assert catalog["gpt-6-sol"]["accessProgramsUnknown"] == ["daybreak_red"]
+    assert model_catalog.login_access_programs("/b/.codex") is None
+    monkeypatch.setattr(harnesses, "_run_process", lambda *a, **k: pytest.fail("Codex must not be started"))
     with pytest.raises(HarnessError) as error:
         _run(_harness(catalog, "daybreak_red"))
-    assert error.value.code == "access_program_unavailable"
+    assert error.value.code == "access_program_unknown"
 
 
 def test_unknown_uses_the_wait_and_retry_path_without_blaming_an_account():
@@ -143,7 +158,8 @@ def test_unknown_uses_the_wait_and_retry_path_without_blaming_an_account():
 
 
 def test_successful_read_not_listing_the_program_is_still_non_retryable(logins, monkeypatch):
-    logins.refresh()  # login b had the program a moment ago
+    logins.refresh()  # both logins had the program a moment ago
+    logins.per_home["/a/.codex"] = [_entry("gpt-6-sol", ["standard"])]
     logins.per_home["/b/.codex"] = [_entry("gpt-6-sol", ["standard"])]
     logins.now += 300
     catalog = logins.refresh()
@@ -156,26 +172,44 @@ def test_successful_read_not_listing_the_program_is_still_non_retryable(logins, 
         _run(_harness(catalog))
     assert error.value.code == "access_program_unavailable"
     assert error.value.retryable is False
+    assert error.value.preflight is True, "decided before anything was sent"
     assert harness_failure_retry_count(error.value, retry_count=3, cyber_safety_retry_count=3) == 0
 
     # The withdrawal also replaced the remembered answer: a later failed read cannot bring it back.
     logins.per_home["/b/.codex"] = BOOM
     logins.now += 300
     assert logins.refresh()["gpt-6-sol"]["accessPrograms"] == ["standard"]
+    assert model_catalog.login_access_programs("/b/.codex")["gpt-6-sol"] == ["standard"]
+
+
+def test_one_login_losing_the_program_keeps_it_offered_through_the_other(logins):
+    logins.refresh()
+    logins.per_home["/b/.codex"] = [_entry("gpt-6-sol", ["standard"])]
+    logins.now += 300
+    catalog = logins.refresh()
+    assert catalog["gpt-6-sol"]["accessPrograms"] == ["standard", "daybreak_blue"]
+    assert model_catalog.login_access_programs("/a/.codex")["gpt-6-sol"] == ["standard", "daybreak_blue"]
+    assert model_catalog.login_access_programs("/b/.codex")["gpt-6-sol"] == ["standard"]
 
 
 def test_last_known_good_expires(logins):
     logins.refresh()
+    logins.per_home["/a/.codex"] = BOOM
     logins.per_home["/b/.codex"] = BOOM
 
     logins.now += 1799
     assert logins.refresh()["gpt-6-sol"]["accessPrograms"] == ["standard", "daybreak_blue"]
+    assert model_catalog.login_access_programs("/b/.codex", max_age_seconds=1800, clock=lambda: logins.now) == {
+        "gpt-6-sol": ["standard", "daybreak_blue"]
+    }
 
     logins.now += 1  # failed reads do not extend the lifetime of the earlier answer
     expired = logins.refresh()["gpt-6-sol"]
     assert "accessPrograms" not in expired
-    assert expired["accessProgramsUnknown"] == ["standard", "daybreak_blue"]
+    assert expired["accessProgramsUnknown"] == ["standard", "daybreak_blue", "daybreak_red"]
+    assert model_catalog.login_access_programs("/b/.codex", max_age_seconds=1800, clock=lambda: logins.now) is None
 
+    logins.per_home["/a/.codex"] = [_entry("gpt-6-sol", BLUE)]
     logins.per_home["/b/.codex"] = [_entry("gpt-6-sol", BLUE)]
     logins.now += 300
     recovered = logins.refresh()["gpt-6-sol"]
@@ -185,6 +219,7 @@ def test_last_known_good_expires(logins):
 
 def test_stale_window_is_configurable_and_can_be_disabled(logins):
     logins.refresh()
+    logins.per_home["/a/.codex"] = BOOM
     logins.per_home["/b/.codex"] = BOOM
     logins.now += 61
     assert "accessPrograms" not in logins.refresh({"ENGINE_CODEX_ACCESS_PROGRAM_STALE_SECONDS": "60"})["gpt-6-sol"]
@@ -210,8 +245,9 @@ def test_one_failing_login_does_not_touch_the_other_logins_data(monkeypatch):
     logins.now += 300
     catalog = logins.refresh(base=both)
 
-    assert catalog["gpt-6-sol"]["accessPrograms"] == ["standard"], "b's fresh answer is used, not a's stale one alone"
-    assert catalog["gpt-6-luna"]["accessPrograms"] == ["standard"]
+    # Still offered through login a's recent answer; b's fresh answer keeps jobs away from b.
+    assert catalog["gpt-6-sol"]["accessPrograms"] == ["standard", "daybreak_blue"]
+    assert catalog["gpt-6-luna"]["accessPrograms"] == ["standard", "daybreak_blue"]
     remembered = model_catalog._LOGIN_ACCESS_PROGRAMS
     assert remembered["/a/.codex"][0] == 1000.0, "the failing login keeps its own earlier answer and timestamp"
     assert remembered["/a/.codex"][1]["gpt-6-luna"] == ["standard", "daybreak_blue"]
@@ -219,16 +255,17 @@ def test_one_failing_login_does_not_touch_the_other_logins_data(monkeypatch):
     assert remembered["/b/.codex"][1]["gpt-6-sol"] == ["standard"]
 
 
-def test_unknown_login_cannot_revive_a_program_a_readable_login_denies(monkeypatch):
+def test_unknown_login_programs_are_undecided_never_offered(monkeypatch):
     logins = _Logins(
         monkeypatch,
         {"/a/.codex": [_entry("gpt-6-sol", BLUE), _entry("gpt-6-luna", [])], "/b/.codex": BOOM},
     )
     catalog = logins.refresh(base=[_entry("gpt-6-sol", BLUE), _entry("gpt-6-luna", BLUE)])
 
-    assert catalog["gpt-6-sol"]["accessProgramsUnknown"] == ["standard", "daybreak_blue"]
-    assert "accessPrograms" not in catalog["gpt-6-luna"]
-    assert "accessProgramsUnknown" not in catalog["gpt-6-luna"], "known unavailable, whatever login b would say"
+    assert catalog["gpt-6-sol"]["accessPrograms"] == ["standard", "daybreak_blue"]
+    assert catalog["gpt-6-sol"]["accessProgramsUnknown"] == ["daybreak_red"]
+    assert "accessPrograms" not in catalog["gpt-6-luna"], "login a refuses it and login b is unread"
+    assert catalog["gpt-6-luna"]["accessProgramsUnknown"] == ["standard", "daybreak_blue", "daybreak_red"]
 
 
 def test_a_removed_login_is_forgotten(logins):

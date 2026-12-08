@@ -107,6 +107,7 @@ def ensure_runtime_config_file(data_dir: str | None = None) -> Path:
         "# ENGINE_POST_PROCESS_WORKSPACE_MODE=image uses immutable Docker snapshots for workflow and post-processing jobs.",
         "# Accounts updates ENGINE_CODEX_HOME and ENGINE_CLAUDE_HOME live; no engine restart is required.",
         "# Each list controls the provider homes copied into future job workspaces.",
+        "# ENGINE_CODEX_DISABLED_HOMES / ENGINE_CLAUDE_DISABLED_HOMES list logins switched off in Accounts.",
         "# ENGINE_DISABLE_SCAN_WEB_TOOLS=true removes web lookup tools from future tool-enabled scan runners.",
         "",
     ]

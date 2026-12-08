@@ -90,7 +90,8 @@ def _patch_logins(monkeypatch, per_home):
     monkeypatch.setattr(model_catalog, "_fetch_codex_models_from_env", fetch)
 
 
-def test_programs_are_offered_only_when_every_login_allows_them(monkeypatch):
+def test_programs_are_offered_when_an_enabled_login_allows_them_and_remembered_per_login(monkeypatch):
+    model_catalog._LOGIN_ACCESS_PROGRAMS.clear()
     _patch_logins(
         monkeypatch,
         {
@@ -107,24 +108,31 @@ def test_programs_are_offered_only_when_every_login_allows_them(monkeypatch):
     result = model_catalog._apply_codex_access_programs(models, {"ENGINE_CODEX_HOME": "/a/.codex,/b/.codex"}, 5)
     by_id = {model["id"]: model for model in result}
     assert by_id["gpt-6-sol"]["accessPrograms"] == ["standard", "daybreak_blue"]
-    assert by_id["gpt-6-luna"]["accessPrograms"] == ["standard"]
+    # Offered because login a has it; account selection routes such jobs to login a only.
+    assert by_id["gpt-6-luna"]["accessPrograms"] == ["standard", "daybreak_blue"]
+    assert model_catalog.login_access_programs("/a/.codex")["gpt-6-luna"] == ["standard", "daybreak_blue"]
+    assert model_catalog.login_access_programs("/b/.codex")["gpt-6-luna"] == ["standard"]
 
 
-def test_a_failed_login_lookup_without_an_earlier_answer_offers_no_program(monkeypatch):
+def test_a_failed_login_lookup_without_an_earlier_answer_leaves_its_programs_undecided(monkeypatch):
     model_catalog._LOGIN_ACCESS_PROGRAMS.clear()
     _patch_logins(
         monkeypatch,
         {
-            "/a/.codex": [_entry("gpt-6-sol", ["standard", "daybreakBlue"])],
+            "/a/.codex": [_entry("gpt-6-sol", ["standard"])],
             "/b/.codex": model_catalog.ModelCatalogError("boom"),
         },
     )
     models, _ = model_catalog.normalize_catalog_models([_entry("gpt-6-sol", ["standard", "daybreakBlue"])])
     result = model_catalog._apply_codex_access_programs(models, {"ENGINE_CODEX_HOME": "/a/.codex,/b/.codex"}, 5)
     stripped = {key: value for key, value in models[0].items() if key != "accessPrograms"}
-    # Nothing is offered; the undecided programs are recorded so jobs wait instead of failing.
-    assert result == [{**stripped, "accessProgramsUnknown": ["standard", "daybreak_blue"]}]
-    assert codex_access.allowed_programs_for_model(result, "gpt-6-sol") == []
+    # Only what the readable login confirms is offered; what login b might add is undecided, so
+    # jobs that need it wait instead of failing, and are never routed to the unread login.
+    assert result == [
+        {**stripped, "accessPrograms": ["standard"], "accessProgramsUnknown": ["daybreak_blue", "daybreak_red"]}
+    ]
+    assert codex_access.allowed_programs_for_model(result, "gpt-6-sol") == ["standard"]
+    assert model_catalog.login_access_programs("/b/.codex") is None
 
 
 def test_kill_switch_removes_programs_from_catalog():
@@ -457,3 +465,36 @@ def test_catalog_refresh_reads_the_stale_window_live_from_runtime_settings(monke
         "ENGINE_CODEX_HOME=/root/.codex\nENGINE_CODEX_ACCESS_PROGRAM_STALE_SECONDS=120\n", encoding="utf-8"
     )
     assert refresh() == "120", "the runtime settings file wins and applies without a restart"
+
+
+def test_catalog_refresh_leaves_out_disabled_logins(monkeypatch, tmp_path):
+    """A login switched off in Accounts neither contributes programs nor is read for the catalog."""
+
+    import threading
+
+    runtime_path = tmp_path / "engine-runtime.env"
+    monkeypatch.setenv("ENGINE_RUNTIME_CONFIG_PATH", str(runtime_path))
+    monkeypatch.setattr(worker_module, "provider_environment", lambda: {"CODEX_HOME": "/root/.codex"})
+    seen = []
+    engine = worker_module.Worker.__new__(worker_module.Worker)
+    engine.config = type("Config", (), {"data_dir": str(tmp_path)})()
+    engine.model_catalog_refresher = type("Refresher", (), {"refresh": lambda self, env: seen.append(dict(env))})()
+    engine._model_catalog_refresh_lock = threading.Lock()
+
+    def refresh():
+        engine._model_catalog_refresh_lock.acquire()
+        worker_module.Worker._refresh_model_catalogs(engine)
+        return seen[-1]
+
+    first, second = tmp_path / "a" / ".codex", tmp_path / "b" / ".codex"
+    for home in (first, second):
+        home.mkdir(parents=True)
+        (home / "auth.json").write_text("{}", encoding="utf-8")
+    homes = f"ENGINE_CODEX_HOME={first},{second}\n"
+    runtime_path.write_text(homes, encoding="utf-8")
+    assert refresh()["ENGINE_CODEX_HOME"] == f"{first},{second}"
+    runtime_path.write_text(homes + f"ENGINE_CODEX_DISABLED_HOMES={second}\n", encoding="utf-8")
+    assert refresh()["ENGINE_CODEX_HOME"] == str(first), "applies live, without a restart"
+    runtime_path.write_text(homes + f"ENGINE_CODEX_DISABLED_HOMES={first},{second}\n", encoding="utf-8")
+    env = refresh()
+    assert env["ENGINE_CODEX_HOME"] == "" and "CODEX_HOME" not in env, "no fallback to the default login"

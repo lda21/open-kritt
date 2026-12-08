@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import {
+  AccountEngineStatus,
   AccountRateLimits,
+  accountEngineRows,
   CodexSignInRequired,
   CodexWeeklyUsage,
   ProviderSignInRequired,
@@ -16,6 +18,7 @@ import {
   removeAccountFromOverview,
   removeProviderFromOverview,
   replaceAccountProvider,
+  setAccountEnabledInOverview,
   startCodexWeeklyUsageUntilStarted,
   updatePendingAccounts,
 } from './Accounts.jsx';
@@ -458,5 +461,79 @@ describe('optimistic account removal', () => {
     expect(next.providers[1]).toMatchObject({ id: 'claude', active: 0, total: 0, accounts: [] });
     expect(next.providers[2]).toBe(overview.providers[2]);
     expect(next).toMatchObject({ active: 2, total: 2 });
+  });
+});
+
+describe('per-account switch and engine status', () => {
+  const account = {
+    id: 'primary',
+    label: 'Primary',
+    email: 'owner@example.com',
+    path: '/root/.codex',
+    enabled: true,
+    engine: {
+      state: 'exhausted',
+      exhaustedUntil: '2026-12-08T10:15:00Z',
+      entitledPrograms: ['daybreak_blue'],
+      deniedPrograms: [],
+      lastErrorClass: 'account_quota_limited',
+    },
+  };
+
+  it('shows the switch, programs, out-of-usage time and last error class', () => {
+    const rows = accountEngineRows(account, Date.parse('2026-12-08T10:00:00Z'));
+    expect(rows.map((row) => row.label)).toEqual([
+      'Use for new jobs',
+      'Access programs',
+      'Out of usage until',
+      'Last error',
+    ]);
+    expect(rows[0].value).toBe('On');
+    expect(rows[1].value).toBe('daybreak_blue');
+    expect(rows[3].value).toBe('Out of usage');
+  });
+
+  it('drops the out-of-usage time once it has passed and names standard-only logins', () => {
+    const rows = accountEngineRows(
+      { ...account, enabled: false, engine: { ...account.engine, entitledPrograms: [], lastErrorClass: null } },
+      Date.parse('2026-12-08T11:00:00Z')
+    );
+    expect(rows).toEqual([
+      { label: 'Use for new jobs', value: 'Off' },
+      { label: 'Access programs', value: 'Standard only' },
+    ]);
+  });
+
+  it('renders an accessible switch that reflects the saved state', () => {
+    const on = renderToStaticMarkup(createElement(AccountEngineStatus, { account, onSwitch: () => {} }));
+    expect(on).toContain('role="switch"');
+    expect(on).toContain('checked=""');
+    expect(on).toContain('Use owner@example.com for new jobs');
+    const off = renderToStaticMarkup(
+      createElement(AccountEngineStatus, { account: { ...account, enabled: false }, onSwitch: () => {} })
+    );
+    expect(off).not.toContain('checked=""');
+    expect(off).toContain('Switched off');
+  });
+
+  it('updates only the switched account and its provider count', () => {
+    const overview = {
+      configuredProviders: 1,
+      active: 2,
+      total: 2,
+      providers: [
+        {
+          id: 'codex',
+          configured: true,
+          active: 2,
+          total: 2,
+          accounts: [account, { ...account, id: 'b', path: '/codex-accounts/b/.codex' }],
+        },
+      ],
+    };
+    const next = setAccountEnabledInOverview(overview, 'codex', '/codex-accounts/b/.codex', false);
+    expect(next.providers[0].disabled).toBe(1);
+    expect(next.providers[0].accounts.map((item) => item.enabled)).toEqual([true, false]);
+    expect(overview.providers[0].accounts[1].enabled).toBe(true);
   });
 });
