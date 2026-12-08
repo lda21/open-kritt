@@ -47,12 +47,20 @@ except ImportError:  # deploy backport: engines without per-account active switc
         pass
 
 
+from ..account_pool import (
+    ACCOUNT_REROUTE_DELAY_SECONDS,
+    AccountRequirement,
+    note_account_wait,
+    requirement_text,
+    reset_account_wait,
+)
 from ..adaptive_concurrency import report_throttle
 from ..claude_auth import ClaudeCredentialRateLimited
 from ..db import QUOTA_RETRY_MAX_SECONDS, RATE_LIMIT_RETRY_MAX_SECONDS, rate_limit_retry_delay
 from ..harnesses import (
+    ACCOUNT_ACCESS_FAILURES,
     CAPACITY_RATE_LIMIT_FAILURES,
-    CATALOG_PENDING_FAILURES,
+    PRECONDITION_PENDING_FAILURES,
     RETRYABLE_RATE_LIMIT_FAILURES,
     HarnessError,
     harness_failure_retry_count,
@@ -207,19 +215,21 @@ QUOTA_RATE_LIMIT_FAILURES = frozenset({"account_quota_limited", "subagent_limite
 CYBER_SAFETY_BLOCK_MARKER = "Diagnostic: cyber_safety_blocked"
 MAX_ERROR_CHARS = 2000
 # Harness failures that no other job of this assessment could avoid: fail the assessment.
+# Account-level answers (``ACCOUNT_ACCESS_FAILURES``: model access denied, access program
+# unavailable, out of usage or credits) are not among them: another account may serve the
+# job, or usage returns, so the job waits (``account_unavailable``) and the assessment is
+# paused for a decision only after ENGINE_ACCOUNT_WAIT_MAX_SECONDS (see account_pool.py).
 SYSTEMIC_HARNESS_FAILURES = frozenset(
     {
-        "access_program_unavailable",
         "access_program_unverified",
         "auth_failed",
         "configuration_error",
         "invalid_output_schema",
-        "model_access_denied",
         "model_unavailable",
-        "quota_exceeded",
         "start_failed",
     }
 )
+ACCOUNT_WAIT_KIND = "account_unavailable"
 
 
 class AssessmentFailure(Exception):
@@ -227,12 +237,32 @@ class AssessmentFailure(Exception):
 
 
 class _JobRateLimited(Exception):
-    def __init__(self, message: str, *, retry_after_seconds: float, provider, account_home, limit_kind: str):
+    def __init__(
+        self,
+        message: str,
+        *,
+        retry_after_seconds: float,
+        provider,
+        account_home,
+        limit_kind: str,
+        reroute: bool = False,
+        wait_exceeded: bool = False,
+        wait_message: str | None = None,
+        account_provider: str | None = None,
+        account_requirement: AccountRequirement | None = None,
+    ):
         super().__init__(message)
         self.retry_after_seconds = retry_after_seconds
         self.provider = provider
         self.account_home = account_home
         self.limit_kind = limit_kind
+        # Account routing (account_pool.py): another eligible account can take the job now
+        # (``reroute``), or none could for longer than the configured maximum wait.
+        self.reroute = reroute
+        self.wait_exceeded = wait_exceeded
+        self.wait_message = wait_message
+        self.account_provider = account_provider
+        self.account_requirement = account_requirement
 
 
 class _JobFailed(Exception):
@@ -608,11 +638,17 @@ class AssessmentProcessor:
         self.store.fail_assessment(conn, assessment_id, sanitize_error(error))
 
     def _defer_job(self, job: dict[str, Any], exc: _JobRateLimited) -> None:
-        catalog_pending = exc.limit_kind in CATALOG_PENDING_FAILURES
+        catalog_pending = exc.limit_kind in PRECONDITION_PENDING_FAILURES
         if not catalog_pending:
             report_throttle(exc.limit_kind, source="assessment")  # adaptive concurrency hook
         if exc.limit_kind not in CAPACITY_RATE_LIMIT_FAILURES:
             mark_provider_account_rate_limited(exc.provider, exc.account_home)
+        if exc.reroute:
+            self._reroute_job(job, exc)
+            return
+        if exc.wait_exceeded:
+            self._pause_for_account(job, exc)
+            return
         deferrals = int(job.get("rate_limit_deferrals") or 0) + 1
         delay = assessment_rate_limit_delay(deferrals, exc.retry_after_seconds, exc.limit_kind)
         available_at = self.clock() + timedelta(seconds=delay)
@@ -632,7 +668,9 @@ class AssessmentProcessor:
                     int(job["id"]),
                     status="pending",
                     error=sanitize_error(
-                        f"waiting for the model catalog; retry scheduled: {exc}"
+                        f"{exc.wait_message or 'Waiting for an eligible account.'} Retry scheduled: {exc}"
+                        if exc.limit_kind == ACCOUNT_WAIT_KIND or exc.wait_message
+                        else f"waiting for the model catalog; retry scheduled: {exc}"
                         if catalog_pending
                         else f"rate limited; retry scheduled: {exc}"
                     ),
@@ -656,6 +694,54 @@ class AssessmentProcessor:
             delay,
             paused,
         )
+
+    def _reroute_job(self, job: dict[str, Any], exc: _JobRateLimited) -> None:
+        """The job's account cannot serve it, another eligible account can: retry soon, on that account."""
+
+        with self.store.connect() as conn:
+            self.store.update_job(
+                conn,
+                int(job["id"]),
+                status="pending",
+                error=sanitize_error(f"account unavailable; continuing on another eligible account: {exc}"),
+                available_at=self.clock() + timedelta(seconds=ACCOUNT_REROUTE_DELAY_SECONDS),
+            )
+            conn.commit()
+        LOGGER.warning(
+            "assessment job %s: its account is unavailable (%s); retrying on another eligible account",
+            job["id"],
+            exc.limit_kind,
+        )
+
+    def _pause_for_account(self, job: dict[str, Any], exc: _JobRateLimited) -> None:
+        """No eligible account for longer than ENGINE_ACCOUNT_WAIT_MAX_SECONDS: pause for a decision.
+
+        The assessment is stopped, not failed: completed jobs are kept and the waiting
+        jobs stay pending, so resuming it (stopped -> pending) continues where it stopped
+        once an account is enabled, added or has usage again.
+        """
+
+        wait = exc.wait_message or "Waiting for an eligible account."
+        message = sanitize_error(
+            f"Paused: {wait} No eligible account became available within ENGINE_ACCOUNT_WAIT_MAX_SECONDS. "
+            "Enable or add an account with the selected model and access program (or wait for its usage to "
+            "reset), then resume the assessment."
+        )
+        assessment_id = int(job["assessment_id"])
+        with self.store.connect() as conn:
+            self.store.update_job(
+                conn,
+                int(job["id"]),
+                status="pending",
+                error=sanitize_error(f"{wait} Assessment paused: {exc}"),
+                available_at=self.clock(),
+            )
+            pause = getattr(self.store, "pause_assessment", None)
+            if callable(pause):
+                pause(conn, assessment_id, message)
+            conn.commit()
+        reset_account_wait(exc.account_provider, exc.account_requirement)
+        LOGGER.warning("security assessment %s paused: %s", assessment_id, message)
 
     # -- planning ---------------------------------------------------------------
 
@@ -1979,6 +2065,38 @@ class AssessmentProcessor:
 
     # -- model job runner -------------------------------------------------------------
 
+    def _job_rate_limited(
+        self, exc: HarnessError, detail: str, selection: ModelSelection, provider, account_home
+    ) -> _JobRateLimited:
+        """Defer a job for a limit or an account-level answer; never fail the assessment for it."""
+
+        requirement = getattr(exc, "account_requirement", None) or AccountRequirement(
+            model=selection.model, access_program=selection.access_program
+        )
+        account_provider = getattr(exc, "account_provider", None) or selection.model_provider
+        limit_kind = exc.code if exc.code in RETRYABLE_RATE_LIMIT_FAILURES else ACCOUNT_WAIT_KIND
+        wait_message = getattr(exc, "wait_message", None)
+        wait_exceeded = bool(getattr(exc, "wait_exceeded", False))
+        if limit_kind == ACCOUNT_WAIT_KIND and not hasattr(exc, "reroute"):
+            # Not routed by account_pool (no account binding): wait the same way.
+            wait_message = f"Waiting for {requirement_text(requirement)}."
+            wait_exceeded = note_account_wait(account_provider, requirement, data_dir=self.data_dir or None)
+        retry_after = exc.retry_after_seconds
+        if retry_after is None and limit_kind == ACCOUNT_WAIT_KIND:
+            retry_after = MIN_RATE_LIMIT_DELAY_SECONDS
+        return _JobRateLimited(
+            detail,
+            retry_after_seconds=float(retry_after or 0.0),
+            provider=provider,
+            account_home=account_home,
+            limit_kind=limit_kind,
+            reroute=bool(getattr(exc, "reroute", False)),
+            wait_exceeded=wait_exceeded,
+            wait_message=wait_message,
+            account_provider=account_provider,
+            account_requirement=requirement,
+        )
+
     def _run_model_job(
         self,
         assessment: dict[str, Any],
@@ -2030,6 +2148,7 @@ class AssessmentProcessor:
                 harness_name=harness_name,
                 model_provider=selection.model_provider,
                 use_snapshot_image=image_workspace_enabled(data_dir=self.data_dir or None),
+                account_requirement=AccountRequirement(model=selection.model, access_program=selection.access_program),
             )
             workspace_context = workspace_prompt_context(prepared.layout, prepared.manifest_json)
 
@@ -2147,14 +2266,10 @@ class AssessmentProcessor:
                     feedback = audit.attempt_failed(attempt, exc, result=result)
                     if isinstance(exc, AssessmentOutputError):
                         feedback = list(exc.errors)
-                    if isinstance(exc, HarnessError) and exc.code in RETRYABLE_RATE_LIMIT_FAILURES:
-                        limited = _JobRateLimited(
-                            detail,
-                            retry_after_seconds=float(exc.retry_after_seconds or 0.0),
-                            provider=provider,
-                            account_home=account_home,
-                            limit_kind=exc.code,
-                        )
+                    if isinstance(exc, HarnessError) and (
+                        exc.code in RETRYABLE_RATE_LIMIT_FAILURES or exc.code in ACCOUNT_ACCESS_FAILURES
+                    ):
+                        limited = self._job_rate_limited(exc, detail, selection, provider, account_home)
                         finish_error = limited
                         raise limited from exc
                     if isinstance(exc, HarnessError) and exc.code in SYSTEMIC_HARNESS_FAILURES:

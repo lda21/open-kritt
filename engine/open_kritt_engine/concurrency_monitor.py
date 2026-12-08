@@ -55,9 +55,18 @@ QUEUE_STATUSES = ("pending", "queued", "rate_limited", "prewarming_cache", "runn
 
 
 def _provider_account_stats(data_dir: str | None) -> dict[str, Any]:
+    from .account_pool import account_availability, write_account_status
     from .workspace import provider_account_gate_stats
 
-    return provider_account_gate_stats(data_dir=data_dir)
+    stats = provider_account_gate_stats(data_dir=data_dir)
+    try:
+        # Counts and waits only (no account identifiers); per-account detail goes to
+        # account-status.json for the Accounts page.
+        stats["availability"] = account_availability(data_dir)
+        write_account_status(data_dir)
+    except Exception:  # noqa: BLE001 - metrics are best effort
+        LOGGER.debug("account availability failed", exc_info=True)
+    return stats
 
 
 def _saved_history(path: Path | None) -> list[dict[str, Any]]:

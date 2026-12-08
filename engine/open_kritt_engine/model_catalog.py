@@ -25,7 +25,7 @@ from .codex_access import (
     access_program_stale_seconds,
     access_programs_enabled,
     catalog_access_programs,
-    intersect_access_programs,
+    union_access_programs,
 )
 from .codex_auth import isolated_codex_home
 from .provider_credentials import provider_environment
@@ -189,6 +189,9 @@ def _codex_env(env: Mapping[str, str]) -> dict[str, str]:
 def codex_is_configured(env: Mapping[str, str]) -> bool:
     if _clean_text(env.get("CODEX_API_KEY")) or _clean_text(env.get("OPENAI_API_KEY")):
         return True
+    if "ENGINE_CODEX_HOME" in env and not _clean_text(env.get("ENGINE_CODEX_HOME")):
+        # Every configured login is disabled: never fall back to the default login home.
+        return False
     home = _codex_env(env).get("CODEX_HOME") or "/root/.codex"
     auth_path = Path(home) / "auth.json"
     try:
@@ -305,6 +308,36 @@ def _strip_access_programs(models: list[dict[str, Any]]) -> list[dict[str, Any]]
     return [{key: value for key, value in model.items() if key not in _ACCESS_PROGRAM_KEYS} for model in models]
 
 
+def login_access_programs(
+    home: str,
+    *,
+    max_age_seconds: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> dict[str, list[str]] | None:
+    """The access programs one Codex login reported per model at its last successful read.
+
+    ``None`` when the login was never read in this engine process or the answer is
+    older than ``max_age_seconds``: its entitlement is then unknown, and account
+    selection does not route a job that needs a program to it (fail closed).
+    """
+
+    with _LOGIN_ACCESS_PROGRAMS_LOCK:
+        remembered = _LOGIN_ACCESS_PROGRAMS.get(home)
+    if remembered is None:
+        return None
+    age = clock() - remembered[0]
+    if max_age_seconds is not None and (age < 0 or age >= max_age_seconds):
+        return None
+    return {model_id: list(programs) for model_id, programs in remembered[1].items()}
+
+
+def _remember_login_programs(homes: list[str], models: list[dict[str, Any]], now: float) -> None:
+    by_id = {model["id"]: list(model.get("accessPrograms") or []) for model in models}
+    with _LOGIN_ACCESS_PROGRAMS_LOCK:
+        for home in homes:
+            _LOGIN_ACCESS_PROGRAMS[home] = (now, dict(by_id))
+
+
 def _apply_codex_access_programs(
     models: list[dict[str, Any]],
     env: Mapping[str, str],
@@ -312,34 +345,40 @@ def _apply_codex_access_programs(
     *,
     clock: Callable[[], float] = time.monotonic,
 ) -> list[dict[str, Any]]:
-    """Keep only cyber access programs that every configured Codex login may use.
+    """Offer each cyber access program that at least one enabled Codex login may use.
 
-    Jobs rotate across Codex logins, so a program is offered only when each login's
-    own ``model/list`` reports it for the model.
+    ``ENGINE_CODEX_HOME`` holds only the enabled logins (the engine leaves disabled
+    ones out). Each login's own ``model/list`` answer is remembered per login, and
+    account selection (account_pool.py) routes a job that needs a program only to a
+    login whose own answer lists it, so a program offered here is never used through
+    a login that does not have it, and never replaced by other access.
 
     A read that fails says nothing about entitlement. The failing login keeps its
     own last successful answer for ``ENGINE_CODEX_ACCESS_PROGRAM_STALE_SECONDS``;
     the other logins are unaffected. Without such an answer the login is unknown:
-    every program that then depends on it is withdrawn and listed under
-    ``accessProgramsUnknown`` instead, so jobs that need it wait and retry rather
-    than running with other access or failing for good. A successful read that does
-    not list a program still withdraws it at once.
+    programs that no readable login lists are then listed under
+    ``accessProgramsUnknown`` instead, so jobs that need one wait and retry rather
+    than running with other access or failing for good.
     """
 
     if not access_programs_enabled(env):
         return _strip_access_programs(models)
-    if _clean_text(env.get("CODEX_API_KEY")) or _clean_text(env.get("OPENAI_API_KEY")):
-        return models
     from .workspace import codex_homes_from_value
 
     homes = codex_homes_from_value(env.get("ENGINE_CODEX_HOME") or "")
-    if len(homes) <= 1:
-        return models
-    stale_seconds = access_program_stale_seconds(env)
     now = clock()
     with _LOGIN_ACCESS_PROGRAMS_LOCK:
         for home in set(_LOGIN_ACCESS_PROGRAMS) - set(homes):
             del _LOGIN_ACCESS_PROGRAMS[home]
+    if _clean_text(env.get("CODEX_API_KEY")) or _clean_text(env.get("OPENAI_API_KEY")):
+        # One API key serves every job, whichever login home it is given.
+        _remember_login_programs(homes, models, now)
+        return models
+    if len(homes) <= 1:
+        # The catalog was read through this one login.
+        _remember_login_programs(homes, models, now)
+        return models
+    stale_seconds = access_program_stale_seconds(env)
     per_model: dict[str, list[list[str]]] = {model["id"]: [] for model in models}
     unknown_logins = 0
     for position, home in enumerate(homes, start=1):
@@ -379,17 +418,16 @@ def _apply_codex_access_programs(
             lists.append(by_id.get(model_id, []))
     result = []
     for model in models:
-        known = per_model.get(model["id"], [])
-        programs = intersect_access_programs(known) if known else list(ACCESS_PROGRAMS)
+        programs = union_access_programs(per_model.get(model["id"], []))
         updated = {key: value for key, value in model.items() if key not in _ACCESS_PROGRAM_KEYS}
-        if unknown_logins:
-            # The unread login decides whether these programs hold, so offer none of them and
-            # record which ones are undecided. A program that a readable login already denies
-            # is not listed: it stays known-unavailable whatever the unread login says.
-            if programs:
-                updated[ACCESS_PROGRAMS_UNKNOWN_KEY] = programs
-        elif programs:
+        if programs:
             updated["accessPrograms"] = programs
+        if unknown_logins:
+            # An unread login may hold programs that no readable login lists: those are
+            # undecided, so jobs that need one wait instead of failing.
+            undecided = [program for program in ACCESS_PROGRAMS if program not in programs]
+            if undecided:
+                updated[ACCESS_PROGRAMS_UNKNOWN_KEY] = undecided
         result.append(updated)
     return result
 
@@ -609,9 +647,7 @@ class ModelCatalogRefresher:
         elif self.claude_homes is not None and subscription_discovery_enabled():
             homes = subscription_homes(self.claude_homes())
             if homes:
-                fetch_subscription = self.fetch_claude_subscription or (
-                    lambda: self._claude_catalog().fetch(homes)
-                )
+                fetch_subscription = self.fetch_claude_subscription or (lambda: self._claude_catalog().fetch(homes))
                 outcomes["claude"] = self._refresh_provider("claude", fetch_subscription)
         if _clean_text(env.get("OPENROUTER_API_KEY")):
             fetch_openrouter = self.fetch_openrouter or (

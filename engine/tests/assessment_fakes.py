@@ -105,6 +105,11 @@ class InMemoryAssessmentStore:
         if row["status"] in ("pending", "running"):
             row.update(status="failed", error=error)
 
+    def pause_assessment(self, conn, assessment_id, reason):
+        row = self.assessments[assessment_id]
+        if row["status"] in ("pending", "running"):
+            row.update(status="stopped", error=reason)
+
     def store_report(self, conn, assessment_id, report, markdown):
         self.assessments[assessment_id].update(report=report, report_markdown=markdown)
 

@@ -7,6 +7,8 @@ import unicodedata
 from datetime import timedelta
 from typing import Any
 
+from .account_pool import AccountRequirement, carry_account_signals, reset_account_wait
+from .account_pool import disabled_homes as account_disabled_homes
 from .adaptive_concurrency import report_throttle
 from .artifact_cleanup import (
     ArtifactCleanupResult,
@@ -29,6 +31,7 @@ from .generation import GenerationRunner, GenerationValidationError
 from .harnesses import (
     CAPACITY_RATE_LIMIT_FAILURES,
     CATALOG_PENDING_FAILURES,
+    PRECONDITION_PENDING_FAILURES,
     RETRYABLE_RATE_LIMIT_FAILURES,
     HarnessError,
     cleanup_stale_scan_sandboxes,
@@ -76,6 +79,7 @@ from .unit_outcomes import (
 from .workspace import (
     cleanup_job_workspace,
     cleanup_workspace,
+    codex_homes_from_value,
     configured_claude_homes,
     image_workspace_enabled,
     mark_provider_account_available,
@@ -378,7 +382,15 @@ class Worker:
                 data_dir=getattr(self.config, "data_dir", None),
             )
             if configured_codex_home:
-                env["ENGINE_CODEX_HOME"] = configured_codex_home
+                # Disabled logins neither contribute to the catalog nor are read for it.
+                disabled = account_disabled_homes("codex", data_dir=getattr(self.config, "data_dir", None))
+                enabled = [home for home in codex_homes_from_value(configured_codex_home) if home not in disabled]
+                if not enabled:
+                    LOGGER.info("every Codex login is disabled; the Codex model catalog is not refreshed")
+                    env.pop("CODEX_HOME", None)
+                    env["ENGINE_CODEX_HOME"] = ""
+                else:
+                    env["ENGINE_CODEX_HOME"] = ",".join(enabled)
             # Read for every refresh, so a changed value applies without an engine restart.
             stale_seconds = runtime_value(
                 ACCESS_PROGRAM_STALE_ENV,
@@ -908,13 +920,42 @@ class Worker:
                 provider = getattr(exc, "provider", None)
                 account_home = getattr(exc, "account_home", None)
                 limit_kind = getattr(exc, "limit_kind", "rate_limited")
-                catalog_pending = limit_kind in CATALOG_PENDING_FAILURES
+                catalog_pending = limit_kind in PRECONDITION_PENDING_FAILURES
                 if not catalog_pending:
                     report_throttle(limit_kind, source="scan")  # adaptive concurrency hook
+                if getattr(exc, "wait_exceeded", False):
+                    # No eligible account for longer than ENGINE_ACCOUNT_WAIT_MAX_SECONDS: pause
+                    # the scan for a decision (resume it once an account is available).
+                    message = (
+                        f"Paused: {getattr(exc, 'wait_message', None) or 'Waiting for an eligible account.'} "
+                        "Waited longer than ENGINE_ACCOUNT_WAIT_MAX_SECONDS; enable or add an eligible account "
+                        "in Accounts, then resume the scan."
+                    )
+                    with self.db.connect() as conn:
+                        paused = self.db.set_scan_status_if_active(conn, int(scan["id"]), "paused", error=message)
+                        conn.commit()
+                    reset_account_wait(
+                        getattr(exc, "account_provider", None), getattr(exc, "account_requirement", None)
+                    )
+                    if paused:
+                        LOGGER.warning("scan %s paused: no eligible account within the maximum wait", scan["id"])
+                    return True
+                if getattr(exc, "reroute", False):
+                    LOGGER.warning(
+                        "%s account is unavailable for this job (%s); scan %s continues on another eligible account",
+                        provider,
+                        limit_kind,
+                        scan["id"],
+                    )
+                    return True
                 if limit_kind not in CAPACITY_RATE_LIMIT_FAILURES:
                     mark_provider_account_rate_limited(provider, account_home)
-                    if account_home and not provider_accounts_all_rate_limited(
-                        provider, data_dir=getattr(self.config, "data_dir", None)
+                    if (
+                        account_home
+                        and not hasattr(exc, "reroute")
+                        and not provider_accounts_all_rate_limited(
+                            provider, data_dir=getattr(self.config, "data_dir", None)
+                        )
                     ):
                         LOGGER.warning(
                             "%s account %s is rate limited; scan %s will continue on another account",
@@ -949,9 +990,12 @@ class Worker:
                         )
                     elif catalog_pending:
                         LOGGER.warning(
-                            "scan %s is waiting for a readable model catalog (%s) and is scheduled for automatic "
-                            "retry; nothing was sent to the provider",
+                            "scan %s is waiting for %s (%s) and is scheduled for automatic retry; nothing was sent "
+                            "to the provider",
                             scan["id"],
+                            "an eligible account"
+                            if limit_kind not in CATALOG_PENDING_FAILURES
+                            else "the model catalog",
                             limit_kind,
                         )
                     else:
@@ -1512,6 +1556,9 @@ class Worker:
                         harness_name=harness_name,
                         model_provider=model_provider,
                         use_snapshot_image=image_workspace_enabled(data_dir=getattr(self.config, "data_dir", None)),
+                        account_requirement=AccountRequirement(
+                            model=selection.model, access_program=selection.access_program
+                        ),
                     )
                     checked_out_commit = prepared.checked_out_commit
                     context = {**state.context, **workspace_context(prepared)}
@@ -1629,6 +1676,7 @@ class Worker:
                         getattr(prepared.workspace, "provider_account_provider", None),
                         getattr(prepared.workspace, "provider_account_home", None),
                         data_dir=getattr(self.config, "data_dir", None),
+                        env=getattr(prepared.workspace, "env", None),
                     ):
                         harness_arguments = {
                             "prompt": prompt_filled,
@@ -1855,12 +1903,15 @@ class Worker:
                 )
                 return True
             if exhausted_rate_limit:
-                raise RateLimitExhausted(
-                    f"step {step.id} was rate limited: {' | '.join(attempt_errors)}",
-                    retry_after_seconds=_rate_limit_retry_delay(last_exception, last_attempt),
-                    provider=getattr(prepared.workspace, "provider_account_provider", None),
-                    account_home=getattr(prepared.workspace, "provider_account_home", None),
-                    limit_kind=last_exception.code,
+                raise carry_account_signals(
+                    RateLimitExhausted(
+                        f"step {step.id} was rate limited: {' | '.join(attempt_errors)}",
+                        retry_after_seconds=_rate_limit_retry_delay(last_exception, last_attempt),
+                        provider=getattr(prepared.workspace, "provider_account_provider", None),
+                        account_home=getattr(prepared.workspace, "provider_account_home", None),
+                        limit_kind=last_exception.code,
+                    ),
+                    last_exception,
                 )
             raise StepExecutionError(f"step {step.id} {failure_summary}")
         except BaseException as exc:

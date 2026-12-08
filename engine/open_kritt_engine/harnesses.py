@@ -46,7 +46,19 @@ NON_RETRYABLE_HARNESS_FAILURES = frozenset(
 # limited and concurrency is not reduced.
 CATALOG_PENDING_FAILURES = frozenset({"access_program_unknown"})
 CATALOG_PENDING_RETRY_SECONDS = 60.0
-CAPACITY_RATE_LIMIT_FAILURES = frozenset({"provider_throttled", "subagent_limited", *CATALOG_PENDING_FAILURES})
+# No enabled account that holds the selected model and access program and has usage left
+# (see account_pool.py). Like a catalog wait, nothing was sent for it: the job waits and is
+# retried, no account is marked as limited and concurrency is not reduced.
+ACCOUNT_PENDING_FAILURES = frozenset({"account_unavailable"})
+PRECONDITION_PENDING_FAILURES = CATALOG_PENDING_FAILURES | ACCOUNT_PENDING_FAILURES
+ACCOUNT_PENDING_RETRY_SECONDS = 60.0
+# Provider answers that concern the account a job ran on rather than the job itself. They are
+# never retried inline on the same account; account_pool.py turns them into a reroute to
+# another eligible account or a wait (``account_unavailable``), never into other access.
+ACCOUNT_ACCESS_FAILURES = frozenset({"access_program_unavailable", "model_access_denied", "quota_exceeded"})
+CAPACITY_RATE_LIMIT_FAILURES = frozenset(
+    {"provider_throttled", "subagent_limited", *CATALOG_PENDING_FAILURES, *ACCOUNT_PENDING_FAILURES}
+)
 RETRYABLE_RATE_LIMIT_FAILURES = frozenset({"rate_limited", "account_quota_limited", *CAPACITY_RATE_LIMIT_FAILURES})
 
 HARNESS_FAILURE_MESSAGES = {
@@ -57,6 +69,10 @@ HARNESS_FAILURE_MESSAGES = {
     "access_program_unknown": (
         "The engine could not confirm which Codex cyber access programs are available right now, "
         "so this job was not started. It waits and is retried once the model catalog can be read again."
+    ),
+    "account_unavailable": (
+        "No enabled account that has the selected model and access program has usage available right now, "
+        "so this job was not started. It waits and is retried; enable or add an eligible account in Accounts."
     ),
     "access_program_unverified": (
         "Codex did not confirm that the selected cyber access program was used for this request, "
@@ -152,6 +168,11 @@ class HarnessError(RuntimeError):
         # so rejected attempts are still accounted for in job audit logs.
         self.usage = usage
         self.attempts: int | None = None
+        # Set by the engine, not the provider: ``preflight`` marks a refusal decided before
+        # anything was sent (access-program checks), ``access_denial_explicit`` whether a
+        # ``model_access_denied`` answer named the model (see explicit_model_access_denial).
+        self.preflight = False
+        self.access_denial_explicit: bool | None = None
 
 
 def harness_failure_retry_count(
@@ -585,15 +606,7 @@ def _classify_harness_output(output: str, *, provider: str | None = None) -> str
         return "rate_limited"
     if quota_signal:
         return "quota_exceeded"
-    if any(
-        value in normalized
-        for value in (
-            "does not have access to model",
-            "not allowed to use model",
-            "permission to use this model",
-            "403 forbidden",
-        )
-    ) or _has_http_status(normalized, 403):
+    if explicit_model_access_denial(normalized) or "403 forbidden" in normalized or _has_http_status(normalized, 403):
         return "model_access_denied"
     if any(
         value in normalized
@@ -621,6 +634,26 @@ def _classify_harness_output(output: str, *, provider: str | None = None) -> str
     if _has_provider_error_event(output):
         return "provider_rejected"
     return "harness_failed"
+
+
+EXPLICIT_MODEL_ACCESS_DENIALS = (
+    "does not have access to model",
+    "not allowed to use model",
+    "permission to use this model",
+)
+
+
+def explicit_model_access_denial(output: str) -> bool:
+    """Whether the provider named the model as the reason for a denial.
+
+    A bare HTTP 403 (``model_access_denied`` without one of these phrases) does not
+    say why the request was refused; the provider has been seen to answer an
+    account that ran out of usage that way. account_pool.py treats only the
+    explicit form as a per-model entitlement denial.
+    """
+
+    normalized = (output or "").lower()
+    return any(value in normalized for value in EXPLICIT_MODEL_ACCESS_DENIALS)
 
 
 def _has_provider_error_event(output: str) -> bool:
@@ -675,15 +708,22 @@ def _classified_harness_error(
     code = _classify_harness_output(output, provider=provider)
     if code == "harness_failed":
         code = default_code
-    return HarnessError(
+    error = HarnessError(
         f"{harness} failed ({code}).",
         output=output_artifact,
         code=code,
         public_message=_safe_harness_public_message(output, code),
         exit_code=exit_code,
         harness=harness,
-        retry_after_seconds=_retry_after_seconds(output) if code in RETRYABLE_RATE_LIMIT_FAILURES else None,
+        retry_after_seconds=(
+            _retry_after_seconds(output)
+            if code in RETRYABLE_RATE_LIMIT_FAILURES or code in ACCOUNT_ACCESS_FAILURES
+            else None
+        ),
     )
+    if code == "model_access_denied":
+        error.access_denial_explicit = explicit_model_access_denial(output)
+    return error
 
 
 def _uses_openrouter(cmd: list[str], env: dict[str, str]) -> bool:
@@ -1646,6 +1686,13 @@ class CodexHarness:
     def _check_access_program(self, model: str) -> None:
         """Fail closed before any request when the configured program is not allowed."""
 
+        try:
+            self._check_access_program_allowed(model)
+        except HarnessError as exc:
+            exc.preflight = True
+            raise
+
+    def _check_access_program_allowed(self, model: str) -> None:
         program = self.cyber_access_program
         if program is None:
             return
@@ -1667,7 +1714,7 @@ class CodexHarness:
                 retry_after_seconds=CATALOG_PENDING_RETRY_SECONDS,
             )
         else:
-            reason = f"the model catalog does not list {program!r} for {model!r} on every configured Codex login"
+            reason = f"the model catalog does not list {program!r} for {model!r} on any enabled Codex login"
         raise HarnessError(reason, code="access_program_unavailable", harness="codex")
 
     def _with_access_evidence(

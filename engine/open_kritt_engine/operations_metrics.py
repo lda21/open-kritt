@@ -377,6 +377,35 @@ def _demand(status: dict[str, Any]) -> dict[str, int]:
     }
 
 
+def _account_wait(accounts: dict[str, Any]) -> dict[str, Any] | None:
+    """Work that waits because no enabled account has the model, access program and usage left."""
+
+    availability = accounts.get("availability") if isinstance(accounts.get("availability"), dict) else {}
+    waiting = [entry for entry in availability.get("waiting") or [] if isinstance(entry, dict)]
+    if not waiting:
+        return None
+    longest = max(waiting, key=lambda entry: _int(entry.get("waiting_seconds")))
+    program = longest.get("program")
+    model = longest.get("model")
+    provider = str(longest.get("provider") or "provider")
+    wanted = f"an account with {program}" if program else "an account"
+    totals = (availability.get("by_provider") or {}).get(provider) or {}
+    detail = (
+        f"{len(waiting)} model/access-program combination(s) wait"
+        + (f" (longest: {model}" + (f" with {program}" if program else "") + ")" if model else "")
+        + f"; {_int(totals.get('exhausted'))} of {_int(totals.get('configured'))} {provider} account(s) are out "
+        f"of usage and {_int(totals.get('disabled'))} disabled. Waiting {round(_int(longest.get('waiting_seconds')) / 60)}"
+        " min; the run is paused after the maximum wait."
+    )
+    return _result(
+        "no_eligible_account",
+        f"Out of usage: waiting for {wanted} and available usage",
+        detail,
+        "ENGINE_ACCOUNT_WAIT_MAX_SECONDS",
+        availability.get("wait_max_seconds"),
+    )
+
+
 def bottleneck(status: dict[str, Any]) -> dict[str, Any]:
     """The one limit that currently holds work back, in plain language.
 
@@ -408,6 +437,10 @@ def bottleneck(status: dict[str, Any]) -> dict[str, Any]:
             "rate_limited_scans",
         )
     )
+
+    waiting_for_account = _account_wait(accounts)
+    if waiting_for_account is not None:
+        return waiting_for_account
 
     if not has_demand:
         if running <= 0 and not demand["post_processing_scans"]:

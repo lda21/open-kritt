@@ -90,7 +90,8 @@ def _patch_logins(monkeypatch, per_home):
     monkeypatch.setattr(model_catalog, "_fetch_codex_models_from_env", fetch)
 
 
-def test_programs_are_offered_only_when_every_login_allows_them(monkeypatch):
+def test_programs_are_offered_when_an_enabled_login_allows_them_and_remembered_per_login(monkeypatch):
+    model_catalog._LOGIN_ACCESS_PROGRAMS.clear()
     _patch_logins(
         monkeypatch,
         {
@@ -107,24 +108,31 @@ def test_programs_are_offered_only_when_every_login_allows_them(monkeypatch):
     result = model_catalog._apply_codex_access_programs(models, {"ENGINE_CODEX_HOME": "/a/.codex,/b/.codex"}, 5)
     by_id = {model["id"]: model for model in result}
     assert by_id["gpt-6-sol"]["accessPrograms"] == ["standard", "daybreak_blue"]
-    assert by_id["gpt-6-luna"]["accessPrograms"] == ["standard"]
+    # Offered because login a has it; account selection routes such jobs to login a only.
+    assert by_id["gpt-6-luna"]["accessPrograms"] == ["standard", "daybreak_blue"]
+    assert model_catalog.login_access_programs("/a/.codex")["gpt-6-luna"] == ["standard", "daybreak_blue"]
+    assert model_catalog.login_access_programs("/b/.codex")["gpt-6-luna"] == ["standard"]
 
 
-def test_a_failed_login_lookup_without_an_earlier_answer_offers_no_program(monkeypatch):
+def test_a_failed_login_lookup_without_an_earlier_answer_leaves_its_programs_undecided(monkeypatch):
     model_catalog._LOGIN_ACCESS_PROGRAMS.clear()
     _patch_logins(
         monkeypatch,
         {
-            "/a/.codex": [_entry("gpt-6-sol", ["standard", "daybreakBlue"])],
+            "/a/.codex": [_entry("gpt-6-sol", ["standard"])],
             "/b/.codex": model_catalog.ModelCatalogError("boom"),
         },
     )
     models, _ = model_catalog.normalize_catalog_models([_entry("gpt-6-sol", ["standard", "daybreakBlue"])])
     result = model_catalog._apply_codex_access_programs(models, {"ENGINE_CODEX_HOME": "/a/.codex,/b/.codex"}, 5)
     stripped = {key: value for key, value in models[0].items() if key != "accessPrograms"}
-    # Nothing is offered; the undecided programs are recorded so jobs wait instead of failing.
-    assert result == [{**stripped, "accessProgramsUnknown": ["standard", "daybreak_blue"]}]
-    assert codex_access.allowed_programs_for_model(result, "gpt-6-sol") == []
+    # Only what the readable login confirms is offered; what login b might add is undecided, so
+    # jobs that need it wait instead of failing, and are never routed to the unread login.
+    assert result == [
+        {**stripped, "accessPrograms": ["standard"], "accessProgramsUnknown": ["daybreak_blue", "daybreak_red"]}
+    ]
+    assert codex_access.allowed_programs_for_model(result, "gpt-6-sol") == ["standard"]
+    assert model_catalog.login_access_programs("/b/.codex") is None
 
 
 def test_kill_switch_removes_programs_from_catalog():

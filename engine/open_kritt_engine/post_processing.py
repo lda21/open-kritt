@@ -5,6 +5,7 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 
+from .account_pool import AccountRequirement, carry_account_signals
 from .claude_auth import ClaudeCredentialRateLimited
 from .db import now_utc
 from .harnesses import (
@@ -734,6 +735,7 @@ class PostProcessor:
                 harness_name=normalize_harness_name(selection.harness),
                 model_provider=selection.model_provider,
                 use_snapshot_image=image_workspace_enabled(data_dir=getattr(self.config, "data_dir", None)),
+                account_requirement=AccountRequirement(model=selection.model, access_program=selection.access_program),
             )
 
         if self.workspace_setup_slots is None:
@@ -891,6 +893,7 @@ class PostProcessor:
                         getattr(prepared.workspace, "provider_account_provider", None),
                         getattr(prepared.workspace, "provider_account_home", None),
                         data_dir=getattr(self.config, "data_dir", None),
+                        env=getattr(prepared.workspace, "env", None),
                     ):
                         harness_arguments = {
                             "prompt": final_prompt,
@@ -996,12 +999,15 @@ class PostProcessor:
                     if failure_counts[failure_kind] > allowed_retries:
                         break
             if isinstance(last_exception, HarnessError) and last_exception.code in RETRYABLE_RATE_LIMIT_FAILURES:
-                raise PostProcessRateLimited(
-                    last_error or "post-processing provider rate limit",
-                    retry_after_seconds=last_exception.retry_after_seconds or 0.0,
-                    provider=getattr(prepared.workspace, "provider_account_provider", None),
-                    account_home=getattr(prepared.workspace, "provider_account_home", None),
-                    limit_kind=last_exception.code,
+                raise carry_account_signals(
+                    PostProcessRateLimited(
+                        last_error or "post-processing provider rate limit",
+                        retry_after_seconds=last_exception.retry_after_seconds or 0.0,
+                        provider=getattr(prepared.workspace, "provider_account_provider", None),
+                        account_home=getattr(prepared.workspace, "provider_account_home", None),
+                        limit_kind=last_exception.code,
+                    ),
+                    last_exception,
                 )
             raise PostProcessExecutionError(
                 last_error or "The model process exited before post-processing returned a structured result."
