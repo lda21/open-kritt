@@ -375,8 +375,10 @@ export async function patchScanIfPresent(tx, scanId, body, { assertAvailable, av
     if (status === 'pending' && existing.status !== 'pending') {
       // Nullable Prisma JSON fields distinguish SQL NULL from the JSON scalar
       // `null`. Scan reasoning is either an object or SQL NULL; storing a JSON
-      // scalar here breaks engine-side nested warning updates.
-      data.reasoning = Prisma.DbNull;
+      // scalar here breaks engine-side nested warning updates. The continuation history
+      // (written by POST /:id/continue) is kept; the engine records the run's outcome again.
+      const continuations = jobLimitOutcome(existing)?.continuations ?? [];
+      data.reasoning = continuations.length ? { continuations } : Prisma.DbNull;
       data.lastResumedAt = new Date();
     }
   }

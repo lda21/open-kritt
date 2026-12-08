@@ -652,6 +652,30 @@ test('failed scans resume through pending and establish a new error-history boun
   assert.ok(calls[1].data.lastResumedAt instanceof Date);
 });
 
+test('resuming a paused scan keeps its continuation history and drops the rest of its reasoning', async () => {
+  const continuations = [{ at: '2026-12-01T00:00:00.000Z', previous_limit: 7, new_limit: 12 }];
+  const existing = {
+    id: 8n,
+    status: 'paused',
+    reasoning: { error: 'Paused: Waiting for an account with daybreak_blue.', continuations },
+  };
+  let update = null;
+  const tx = {
+    $queryRaw: async () => [],
+    scan: {
+      findUnique: async () => existing,
+      update: async ({ data }) => {
+        update = data;
+        return { ...existing, ...data };
+      },
+    },
+  };
+
+  await patchScanIfPresent(tx, 8n, { status: 'pending' }, { assertAvailable: async () => {} });
+
+  assert.deepEqual(update.reasoning, { continuations });
+});
+
 test('scan status updates accept only user-owned lifecycle transitions', async () => {
   const tx = {
     $queryRaw: async () => [],
