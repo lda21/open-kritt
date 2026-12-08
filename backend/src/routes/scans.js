@@ -29,6 +29,7 @@ import { lockWorkflowForScan } from '../lib/workflowLocks.js';
 import { lockPostScriptForScan } from '../lib/postScriptLocks.js';
 import { lockAgentSkillForScan } from '../lib/agentSkillLocks.js';
 import { lockScanForMutation } from '../lib/scanLocks.js';
+import { estimateContinuationJobs, jobLimitOutcome, planScanContinuation } from '../lib/scanContinuation.js';
 import { listScanJobAuditEvents, parseJobAuditQuery } from '../lib/jobAudit.js';
 import {
   createFindingExport,
@@ -465,6 +466,117 @@ async function applyCodexAccessProgramUpdate(tx, { body, existing, runtimeData, 
       ...(program ? { [CODEX_ACCESS_PROGRAM_KEY]: program } : {}),
     };
   }
+}
+
+// The stored access program must still be listed for every Codex model the scan runs; a scan
+// whose program is no longer offered is refused here (and would fail closed in the engine).
+async function assertStoredAccessProgram(tx, scan) {
+  const configuration =
+    scan.configuration && typeof scan.configuration === 'object' && !Array.isArray(scan.configuration)
+      ? scan.configuration
+      : {};
+  const program = storedCodexAccessProgram(configuration);
+  if (!program) return;
+  const main = { model: scan.model, modelProvider: scan.modelProvider, harness: scan.harness };
+  await assertCodexAccessProgramAvailable(
+    program,
+    scanModelSelections({
+      main,
+      postProcessing: {
+        model: configuration.post_processing_model ?? main.model,
+        modelProvider: configuration.post_processing_model_provider ?? main.modelProvider,
+        harness: configuration.post_processing_harness ?? main.harness,
+      },
+      modelOverrides: scan.modelOverrides,
+    }),
+    { getCatalog: (provider) => tx.modelCatalog.findUnique({ where: { provider } }) }
+  );
+}
+
+async function runningScanJobs(tx, scanId) {
+  const [steps, postProcess] = await Promise.all([
+    tx.stepMetadata.count({ where: { scanId, status: 'running' } }),
+    tx.postProcessMetadata.count({ where: { scanId, status: 'running' } }),
+  ]);
+  return steps + postProcess;
+}
+
+/** Workflow steps and per-step output counts of a scan, for the continuation estimate. */
+export async function scanStepStatistics(db, scan) {
+  const workflow = await db.workflow.findUnique({ where: { id: scan.workflowId }, select: { stepIds: true } });
+  const steps = workflow?.stepIds?.length
+    ? await db.step.findMany({
+        where: { id: { in: workflow.stepIds } },
+        select: { id: true, name: true, depth: true, consumesAll: true },
+      })
+    : [];
+  const [jobs, results] = await Promise.all([
+    db.$queryRaw`
+      SELECT step_id, count(DISTINCT (coalesce(prev_id, 0), coalesce(prev_table, ''), coalesce(repeat_run, 1)))::int
+             AS completed_jobs
+      FROM workflows.step_metadata
+      WHERE scan_id = ${scan.id} AND status = 'completed' AND coalesce(kind, 'step') = 'step'
+      GROUP BY step_id`,
+    db.$queryRaw`
+      SELECT step_id, count(*)::int AS results
+      FROM workflows.step_results
+      WHERE scan_id = ${scan.id}
+      GROUP BY step_id`,
+  ]);
+  const stepStats = {};
+  for (const row of jobs) stepStats[String(row.step_id)] = { completedJobs: row.completed_jobs, results: 0 };
+  for (const row of results) {
+    const entry = stepStats[String(row.step_id)] ?? { completedJobs: 0, results: 0 };
+    entry.results = row.results;
+    stepStats[String(row.step_id)] = entry;
+  }
+  return {
+    steps: steps.map((step) => ({
+      id: String(step.id),
+      name: step.name,
+      depth: step.depth,
+      consumeAll: Boolean(step.consumesAll),
+    })),
+    stepStats,
+  };
+}
+
+/** What continuing the scan would do: the units left unstarted and an estimate of the jobs. */
+export async function scanContinuationPreview(db, scan) {
+  const outcome = jobLimitOutcome(scan);
+  if (!outcome?.reached) return { outcome, estimate: null };
+  const statistics = await scanStepStatistics(db, scan);
+  return {
+    outcome,
+    estimate: estimateContinuationJobs({ ...statistics, notStartedBySteps: outcome.notStartedBySteps }),
+  };
+}
+
+/**
+ * Continue a scan its job limit cut: raise the limit and return it to `pending`. Only the units
+ * the limit left unstarted (and what they lead to) run; nothing completed or given up reruns.
+ */
+export async function continueScan(tx, scanId, body, { checkAccessProgram = assertStoredAccessProgram } = {}) {
+  await lockScanForMutation(tx, scanId);
+  const scan = await tx.scan.findUnique({ where: { id: scanId } });
+  if (!scan) return { kind: 'not-found' };
+  if (
+    !Object.prototype.hasOwnProperty.call(body, 'jobLimit') &&
+    !Object.prototype.hasOwnProperty.call(body, 'job_limit')
+  ) {
+    throw new ValidationError([
+      { field: 'jobLimit', message: 'Give the new job limit (the total including the jobs already started).' },
+    ]);
+  }
+  const jobLimit = validateScanJobLimit(body.jobLimit ?? body.job_limit);
+  if (jobLimit === null) {
+    throw new ValidationError([{ field: 'jobLimit', message: 'A continued scan needs a job limit.' }]);
+  }
+  const plan = planScanContinuation({ scan, jobLimit, runningJobs: await runningScanJobs(tx, scanId) });
+  if (plan.kind !== 'ok') return plan;
+  await checkAccessProgram(tx, scan);
+  const updated = await tx.scan.update({ where: { id: scanId }, data: plan.data });
+  return { kind: 'ok', scan: updated, continuation: plan.entry };
 }
 
 export async function deleteScanIfSafe(tx, scanId) {
@@ -920,6 +1032,32 @@ router.patch('/:id', async (req, res, next) => {
     const body = req.body || {};
     const result = await prisma.$transaction((tx) => patchScanIfPresent(tx, id, body));
     if (result.kind === 'not-found') return res.status(404).json({ error: 'Scan not found.' });
+    res.json(await assembleScan(result.scan));
+  } catch (e) {
+    next(e);
+  }
+});
+
+// GET /api/scans/:id/continuation — units the job limit left unstarted and an estimate of the jobs
+// continuing would start.
+router.get('/:id/continuation', async (req, res, next) => {
+  try {
+    const scan = await prisma.scan.findUnique({ where: { id: BigInt(req.params.id) } });
+    if (!scan) return res.status(404).json({ error: 'Scan not found.' });
+    res.json(await scanContinuationPreview(prisma, scan));
+  } catch (e) {
+    next(e);
+  }
+});
+
+// POST /api/scans/:id/continue — {jobLimit}: run the units a completed or stopped scan's job limit
+// left unstarted. Completed units and units given up after retries or provider refusals never rerun.
+router.post('/:id/continue', async (req, res, next) => {
+  try {
+    const id = BigInt(req.params.id);
+    const result = await prisma.$transaction((tx) => continueScan(tx, id, req.body || {}));
+    if (result.kind === 'not-found') return res.status(404).json({ error: 'Scan not found.' });
+    if (result.kind === 'conflict') return res.status(409).json({ error: result.error });
     res.json(await assembleScan(result.scan));
   } catch (e) {
     next(e);

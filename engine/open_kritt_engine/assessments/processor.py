@@ -103,6 +103,8 @@ from .dedupe import (
     finding_fingerprint,
     known_component_names,
     record_components,
+    refresh_candidates,
+    refresh_clusters,
     validate_dedupe_output,
 )
 from .evidence import EvidenceRoot, mask_secret_like_tokens
@@ -120,6 +122,16 @@ from .ranking import (
     ranking_pool,
     ranking_schema,
 )
+from .refresh import (
+    REFRESHES_KEY,
+    active_refresh,
+    completed_rounds,
+    job_refresh_round,
+    plan_refresh_entry,
+    refresh_history,
+    refresh_key,
+    with_refresh_entry,
+)
 from .report import build_report, render_markdown
 from .requirements import (
     applicability_schema,
@@ -128,6 +140,8 @@ from .requirements import (
     check_applicability_output,
     check_requirements_output,
     consolidate_requirements,
+    finding_advisory_requirement_ids,
+    finding_requirement_ids,
     findings_by_requirement,
     requirements_schema,
     sections_to_assess,
@@ -536,7 +550,14 @@ class AssessmentProcessor:
                 conn.commit()
                 return True
             try:
-                if self._extend_cut_plans(conn, current, stage):
+                refresh = active_refresh(current)
+                if refresh is not None:
+                    if self._plan_refresh_stage(conn, current, stage, refresh["round"]):
+                        # A refresh round: this stage plans only the work the new findings need.
+                        self.store.touch(conn, assessment_id)
+                        conn.commit()
+                        return True
+                elif self._extend_cut_plans(conn, current, stage):
                     # The job limit was raised: units a plan had skipped for it are planned now.
                     self.store.touch(conn, assessment_id)
                     conn.commit()
@@ -806,7 +827,10 @@ class AssessmentProcessor:
 
     def _finalize_stage(self, conn, assessment: dict[str, Any], stage: str, post_commit: list) -> str:
         assessment_id = int(assessment["id"])
-        if stage == "dedupe":
+        refresh = active_refresh(assessment)
+        if refresh is not None and stage in ("dedupe", "ranking", "report"):
+            self._finalize_refresh_stage(conn, assessment, stage, refresh["round"])
+        elif stage == "dedupe":
             findings = self.store.load_findings(conn, assessment_id)
             confirmed: list[dict[str, Any]] = []
             gap_groups: list[dict[str, Any]] = []
@@ -870,6 +894,13 @@ class AssessmentProcessor:
                     reasons[str(section_id)] = "job limit reached before this section was assessed"
                 continue
             section_id = str((job.get("target") or {}).get("section_id"))
+            if job_refresh_round(job) is not None:
+                # A refresh re-assessed this section: its result replaces the earlier one. When the
+                # refresh job failed or was skipped the earlier result stays (the refresh notes say so).
+                if job["status"] == "completed":
+                    model_results.update(output.get("requirements") or {})
+                    reasons.pop(section_id, None)
+                continue
             if job["status"] == "completed":
                 model_results.update(output.get("requirements") or {})
             elif job["status"] == "failed":
@@ -1024,25 +1055,32 @@ class AssessmentProcessor:
             finished_at=self.clock(),
         )
 
-    def _run_collect(self, assessment: dict[str, Any], job: dict[str, Any]) -> None:
-        assessment_id = int(assessment["id"])
+    def _checked_member_scans(self, conn, assessment: dict[str, Any]) -> list[dict[str, Any]]:
         scan_ids = [int(value) for value in assessment.get("scan_ids") or []]
+        scans = self.store.load_member_scans(conn, scan_ids)
+        found = {int(scan["id"]) for scan in scans}
+        missing = sorted(set(scan_ids) - found)
+        if not scan_ids:
+            raise AssessmentFailure("the assessment has no member scans")
+        if missing:
+            raise AssessmentFailure(f"member scan(s) {missing} no longer exist")
+        for scan in scans:
+            if scan.get("status") != "completed":
+                raise AssessmentFailure(f"member scan {scan['id']} is not completed (status {scan.get('status')})")
+            if scan.get("repo_full") != assessment.get("repo_full") or (scan.get("commit_sha") or None) != (
+                assessment.get("commit_sha") or None
+            ):
+                raise AssessmentFailure(f"member scan {scan['id']} targets a different repository or revision")
+        return scans
+
+    def _run_collect(self, assessment: dict[str, Any], job: dict[str, Any]) -> None:
+        if job_refresh_round(job) is not None:
+            self._run_refresh_collect(assessment, job)
+            return
+        assessment_id = int(assessment["id"])
         known = self.known_cwe_ids()
         with self.store.connect() as conn:
-            scans = self.store.load_member_scans(conn, scan_ids)
-            found = {int(scan["id"]) for scan in scans}
-            missing = sorted(set(scan_ids) - found)
-            if not scan_ids:
-                raise AssessmentFailure("the assessment has no member scans")
-            if missing:
-                raise AssessmentFailure(f"member scan(s) {missing} no longer exist")
-            for scan in scans:
-                if scan.get("status") != "completed":
-                    raise AssessmentFailure(f"member scan {scan['id']} is not completed (status {scan.get('status')})")
-                if scan.get("repo_full") != assessment.get("repo_full") or (scan.get("commit_sha") or None) != (
-                    assessment.get("commit_sha") or None
-                ):
-                    raise AssessmentFailure(f"member scan {scan['id']} targets a different repository or revision")
+            scans = self._checked_member_scans(conn, assessment)
             records: list[dict[str, Any]] = []
             per_scan: dict[str, int] = {}
             for scan in scans:
@@ -1066,6 +1104,58 @@ class AssessmentProcessor:
                 conn, job, {"collected": len(records), "per_scan": per_scan, "completeness": completeness}
             )
             conn.commit()
+
+    def _run_refresh_collect(self, assessment: dict[str, Any], job: dict[str, Any]) -> None:
+        """Collect the member-scan findings the assessment does not hold yet; nothing it holds changes."""
+
+        assessment_id = int(assessment["id"])
+        round_number = job_refresh_round(job)
+        known = self.known_cwe_ids()
+        with self.store.connect() as conn:
+            scans = self._checked_member_scans(conn, assessment)
+            held = {
+                (int(record["source_scan_id"]), int(record["source_vulnerability_id"]))
+                for record in self.store.load_findings(conn, assessment_id)
+                if record.get("source_kind") == "scan_finding"
+                and record.get("source_scan_id") is not None
+                and record.get("source_vulnerability_id") is not None
+            }
+            records: list[dict[str, Any]] = []
+            per_scan: dict[str, int] = {}
+            already = 0
+            for scan in scans:
+                count = 0
+                for vulnerability in self.store.load_member_vulnerabilities(conn, int(scan["id"])):
+                    if not is_collectable(vulnerability):
+                        continue
+                    if (int(scan["id"]), int(vulnerability["id"])) in held:
+                        already += 1
+                        continue
+                    record = normalize_scan_finding(
+                        vulnerability,
+                        catalog=self.catalog,
+                        known_cwe_ids=known,
+                        workflow_name=vulnerability.get("workflow_name"),
+                    )
+                    records.append(_fingerprinted(record))
+                    count += 1
+                per_scan[str(scan["id"])] = count
+            completeness = self._member_completeness(conn, scans, assessment.get("configuration"))
+            new_ids = self.store.insert_findings(conn, assessment_id, records)
+            self._complete_job(
+                conn,
+                job,
+                {
+                    "refresh": round_number,
+                    "collected": len(records),
+                    "already_held": already,
+                    "per_scan": per_scan,
+                    "new_finding_ids": sorted(int(value) for value in new_ids),
+                    "completeness": completeness,
+                },
+            )
+            conn.commit()
+        LOGGER.info("assessment %s refresh %s collected %s new finding(s)", assessment_id, round_number, len(records))
 
     def _member_completeness(self, conn, scans: list[dict[str, Any]], configuration: Any = None) -> dict[str, Any]:
         """Per member scan: complete, incomplete or unknown, with the units that were not analysed.
@@ -1259,11 +1349,26 @@ class AssessmentProcessor:
                 if completeness is not None
                 else self._member_completeness(conn, scans, current.get("configuration")),
                 scans=scans,
+                refreshes=self._report_refreshes(current, job, jobs),
             )
             markdown = render_markdown(report)
             self.store.store_report(conn, assessment_id, report, markdown)
             self._complete_job(conn, job, {"report_chars": len(markdown)})
             conn.commit()
+
+    def _report_refreshes(
+        self, assessment: dict[str, Any], job: dict[str, Any], jobs: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Refresh history for the report; the round this report completes is shown as completed."""
+
+        history = refresh_history(
+            assessment.get("configuration"), [item for item in jobs if item.get("kind") == "plan"]
+        )
+        round_number = job_refresh_round(job)
+        for item in history:
+            if round_number is not None and item.get("round") == round_number:
+                item.update(state="completed", completed_at=self.clock().isoformat())
+        return history
 
     # -- model stage specs ------------------------------------------------------------
 
@@ -1455,12 +1560,16 @@ class AssessmentProcessor:
         """
 
         findings = self.store.load_findings(conn, assessment_id)
+        jobs = self._ranking_jobs(conn, assessment_id)
         free, failures, _excluded = ranking_pool(
             findings,
-            self._ranking_jobs(conn, assessment_id),
+            jobs,
             exclude_job_id=int(job["id"]),
             blocked_marker=CYBER_SAFETY_BLOCK_MARKER,
         )
+        scope = self._ranking_refresh_scope(jobs)
+        if scope is not None:
+            free = [record for record in free if int(record["id"]) in scope]
         free_ids = {int(record["id"]) for record in free}
         kept = sorted(finding_id for finding_id in set(job_target_ids(job)) if finding_id in free_ids)
         if not kept:
@@ -1480,17 +1589,28 @@ class AssessmentProcessor:
         jobs = self._ranking_jobs(conn, assessment_id)
         plan = next((job for job in jobs if job.get("kind") == "plan"), None)
         plan_output = (plan or {}).get("plan_output") or (plan or {}).get("output_json") or {}
-        if plan is None or plan_output.get("disabled") or int(plan_output.get("skipped") or 0) > 0:
+        scope = self._ranking_refresh_scope(jobs)
+        marker: dict[str, Any] = {"replacement": True}
+        if scope is not None:
+            # A refresh round ranks only its new findings, within what its own plan allowed.
+            active = plan_output.get("active_refresh") or {}
+            entry = plan_refresh_entry(plan_output, active.get("round")) or {}
+            if int(entry.get("skipped") or 0) > 0:
+                return 0
+            marker["refresh"] = active.get("round")
+        elif plan is None or plan_output.get("disabled") or int(plan_output.get("skipped") or 0) > 0:
             return 0
         model_jobs = [job for job in jobs if job.get("kind") == "model"]
         free, failures, _excluded = ranking_pool(
             self.store.load_findings(conn, assessment_id), model_jobs, blocked_marker=CYBER_SAFETY_BLOCK_MARKER
         )
+        if scope is not None:
+            free = [record for record in free if int(record["id"]) in scope]
         spare = sum(1 for job in model_jobs if job["status"] == "pending" and not job_target_ids(job))
         missing = free_batches_needed(free, failures) - spare
         if missing <= 0:
             return 0
-        self._insert_ranking_jobs(conn, assessment_id, model_jobs, missing, {"replacement": True})
+        self._insert_ranking_jobs(conn, assessment_id, model_jobs, missing, marker)
         LOGGER.info("assessment %s: planned %s more ranking job(s) for unranked findings", assessment_id, missing)
         return missing
 
@@ -1506,6 +1626,297 @@ class AssessmentProcessor:
                 for index in range(first, first + count)
             ],
         )
+
+    # -- refresh rounds ----------------------------------------------------------------------
+
+    @staticmethod
+    def _ranking_refresh_scope(jobs: list[dict[str, Any]]) -> set[int] | None:
+        """The finding ids an active refresh round ranks (``None``: no refresh is ranking)."""
+
+        plan = next((job for job in jobs if job.get("kind") == "plan"), None)
+        output = (plan or {}).get("plan_output") or (plan or {}).get("output_json") or {}
+        active = output.get("active_refresh") if isinstance(output, dict) else None
+        if not isinstance(active, dict):
+            return None
+        return {int(value) for value in active.get("finding_ids") or []}
+
+    def _refresh_new_ids(self, conn, assessment_id: int, round_number: int) -> list[int]:
+        """The findings the collect job of a refresh round added."""
+
+        key = refresh_key(round_number, "collect")
+        for job in self.store.load_jobs(conn, assessment_id, "collect"):
+            if job["target_key"] == key and job["status"] == "completed":
+                output = job.get("output_json") if isinstance(job.get("output_json"), dict) else {}
+                return sorted(int(value) for value in output.get("new_finding_ids") or [])
+        return []
+
+    def _refresh_budget(self, conn, assessment: dict[str, Any], stage: str, *, scope: int) -> tuple[int, int]:
+        """Model jobs a refresh stage may plan: the room under the job limit minus a reserve for later stages."""
+
+        config = assessment_configuration(assessment)
+        remaining = max(0, config["job_limit"] - self.store.count_model_jobs(conn, int(assessment["id"])))
+        later = STAGES[STAGES.index(stage) + 1 :]
+        reserve = 0
+        if config["stages"].get("ranking") and "ranking" in later and scope:
+            reserve += (scope + RANKING_BATCH_SIZE - 1) // RANKING_BATCH_SIZE
+        if config["stages"].get("requirements") and "requirements" in later and scope:
+            level = int(assessment.get("asvs_level") or 2)
+            reserve += min(scope, len(self.catalog.sections(level)))
+        return max(0, remaining - reserve), remaining
+
+    def _plan_refresh_stage(self, conn, assessment: dict[str, Any], stage: str, round_number: int) -> bool:
+        """Plan the work refresh round ``round_number`` needs at ``stage``, once. Call with the row locked."""
+
+        assessment_id = int(assessment["id"])
+        plan = self._plan_rows(conn, assessment_id).get(stage)
+        if plan is None:
+            return False
+        output = plan.get("output_json") if isinstance(plan.get("output_json"), dict) else {}
+        if plan_refresh_entry(output, round_number) is not None:
+            return False
+        specs, entry = self._refresh_specs(conn, assessment, stage, round_number, output)
+        if specs:
+            self.store.insert_jobs(conn, assessment_id, stage, specs)
+        updated = with_refresh_entry(output, {"round": round_number, **entry})
+        if stage == "ranking":
+            updated["active_refresh"] = {"round": round_number, "finding_ids": entry.get("finding_ids") or []}
+        self.store.update_job(conn, int(plan["id"]), output_json=updated)
+        LOGGER.info(
+            "assessment %s refresh %s: %s planned %s job(s), skipped %s",
+            assessment_id,
+            round_number,
+            stage,
+            entry.get("planned", 0),
+            entry.get("skipped", 0),
+        )
+        return True
+
+    def _refresh_specs(
+        self, conn, assessment: dict[str, Any], stage: str, round_number: int, plan_output: dict[str, Any]
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        assessment_id = int(assessment["id"])
+        if stage in ("collect", "surface", "report"):
+            target_key = refresh_key(round_number, stage)
+            return [{"target_key": target_key, "kind": "deterministic", "target": {"refresh": round_number}}], {
+                "planned": 1
+            }
+        if stage == "tool_normalize":
+            return [], {"planned": 0, "note": "tool output is not imported again by a refresh"}
+        if stage == "applicability":
+            return [], {"planned": 0, "note": "the section applicability decided earlier is reused"}
+        if plan_output.get("disabled"):
+            return [], {"planned": 0, "disabled": True, "note": f"{stage} stage disabled by configuration"}
+
+        findings = self.store.load_findings(conn, assessment_id)
+        by_id = {int(record["id"]): record for record in findings}
+        new_ids = [item for item in self._refresh_new_ids(conn, assessment_id, round_number) if item in by_id]
+        new_set = set(new_ids)
+
+        def keyed(spec: dict[str, Any]) -> dict[str, Any]:
+            return {
+                **spec,
+                "target_key": refresh_key(round_number, spec["target_key"]),
+                "target": {**(spec.get("target") or {}), "refresh": round_number},
+            }
+
+        if stage == "dedupe":
+            pending = [item for item in new_ids if by_id[item].get("is_canonical") is None]
+            attached, representatives, anchors = refresh_candidates(findings, pending)
+            new_reps = {int(record["id"]) for record in representatives}
+            blocks = [
+                block
+                for block in candidate_blocks(
+                    [*anchors, *representatives], component_names=known_component_names(findings)
+                )
+                if new_reps & set(block)
+            ]
+            budget, remaining = self._refresh_budget(conn, assessment, stage, scope=len(new_reps))
+            planned, skipped = blocks[:budget], blocks[budget:]
+            covered = {item for block in planned for item in block}
+            not_compared = sorted({item for block in skipped for item in block if item in new_reps} - covered)
+            return [
+                keyed({"target_key": _block_key(block), "kind": "model", "target": {"finding_ids": sorted(block)}})
+                for block in planned
+            ], {
+                "planned": len(planned),
+                "skipped": len(skipped),
+                "skipped_reason": "job_limit" if skipped else None,
+                "new_findings": len(pending),
+                "exact_matches": len(attached),
+                "not_compared_finding_ids": not_compared,
+                "budget": budget,
+                "remaining": remaining,
+            }
+
+        if stage == "validation":
+            targeted: set[int] = set()
+            for job in self._stage_jobs(conn, assessment_id, "validation"):
+                targeted.update(job_target_ids(job))
+                target = job.get("target") if isinstance(job.get("target"), dict) else {}
+                if target.get("finding_id") is not None:
+                    targeted.add(int(target["finding_id"]))
+            scope = [
+                record
+                for record in findings
+                if int(record["id"]) in new_set
+                and record.get("is_canonical") is True
+                and record.get("validation_verdict") is None
+                and int(record["id"]) not in targeted
+            ]
+            member_counts: dict[int, int] = {}
+            for record in findings:
+                if record.get("canonical_id") is not None:
+                    member_counts[int(record["canonical_id"])] = member_counts.get(int(record["canonical_id"]), 0) + 1
+            units = validation_units(scope, member_counts)
+            budget, remaining = self._refresh_budget(conn, assessment, stage, scope=len(scope))
+            planned, skipped = units[:budget], [record for unit in units[budget:] for record in unit]
+            return [keyed(validation_job_row(unit)) for unit in planned], {
+                "planned": len(planned),
+                "planned_findings": sum(len(unit) for unit in planned),
+                "finding_ids": sorted(int(record["id"]) for record in scope),
+                "skipped": len(skipped),
+                "skipped_finding_ids": [int(record["id"]) for record in skipped],
+                "skipped_reason": "job_limit" if skipped else None,
+                "budget": budget,
+                "remaining": remaining,
+            }
+
+        if stage == "ranking":
+            scope_ids = [
+                int(record["id"])
+                for record in ranking_candidates(findings)
+                if int(record["id"]) in new_set and record.get("rank") is None
+            ]
+            needed = (len(scope_ids) + RANKING_BATCH_SIZE - 1) // RANKING_BATCH_SIZE
+            budget, remaining = self._refresh_budget(conn, assessment, stage, scope=len(scope_ids))
+            planned_count = min(needed, budget)
+            return [
+                keyed({"target_key": f"batch-{index:04d}", "kind": "model", "target": {"batch": index}})
+                for index in range(1, planned_count + 1)
+            ], {
+                "planned": planned_count,
+                "finding_ids": scope_ids,
+                "skipped": needed - planned_count,
+                "skipped_reason": "job_limit" if needed > planned_count else None,
+                "budget": budget,
+                "remaining": remaining,
+            }
+
+        if stage == "requirements":
+            level = int(assessment.get("asvs_level") or 2)
+            affected: set[str] = set()
+            for record in findings:
+                if (
+                    int(record["id"]) not in new_set
+                    or record.get("is_canonical") is not True
+                    or record.get("validation_verdict") == "false_positive"
+                ):
+                    continue
+                for requirement_id in [
+                    *finding_requirement_ids(record, self.catalog, level),
+                    *finding_advisory_requirement_ids(record, self.catalog, level),
+                ]:
+                    requirement = self.catalog.requirement(requirement_id)
+                    if requirement is not None:
+                        affected.add(requirement.section_id)
+            decisions = self._applicability_decisions(conn, assessment_id)
+            assessable = [
+                section
+                for section in sections_to_assess(self.catalog, level, decisions)
+                if section["section_id"] in affected
+            ]
+            assessable_ids = {section["section_id"] for section in assessable}
+            budget, remaining = self._refresh_budget(conn, assessment, stage, scope=len(assessable))
+            planned, skipped = assessable[:budget], assessable[budget:]
+            return [
+                keyed(
+                    {
+                        "target_key": f"section-{section['section_id']}",
+                        "kind": "model",
+                        "target": {"section_id": section["section_id"]},
+                    }
+                )
+                for section in planned
+            ], {
+                "planned": len(planned),
+                "affected_section_ids": sorted(affected),
+                "not_applicable_section_ids": sorted(affected - assessable_ids),
+                "skipped": len(skipped),
+                "skipped_section_ids": [section["section_id"] for section in skipped],
+                "skipped_reason": "job_limit" if skipped else None,
+                "budget": budget,
+                "remaining": remaining,
+            }
+        raise AssessmentFailure(f"unknown assessment stage {stage!r}")
+
+    def _finalize_refresh_stage(self, conn, assessment: dict[str, Any], stage: str, round_number: int) -> None:
+        assessment_id = int(assessment["id"])
+        plan = self._plan_rows(conn, assessment_id).get(stage)
+        output = dict(plan.get("output_json") or {}) if plan else {}
+        entry = dict(plan_refresh_entry(output, round_number) or {"round": round_number})
+        if stage == "dedupe":
+            findings = self.store.load_findings(conn, assessment_id)
+            by_id = {int(record["id"]): record for record in findings}
+            pending = [
+                item
+                for item in self._refresh_new_ids(conn, assessment_id, round_number)
+                if item in by_id and by_id[item].get("is_canonical") is None
+            ]
+            confirmed: list[dict[str, Any]] = []
+            gap_groups: list[dict[str, Any]] = []
+            related: list[dict[str, Any]] = []
+            for job in self.store.load_jobs(conn, assessment_id, "dedupe"):
+                if (
+                    job.get("kind") == "model"
+                    and job["status"] == "completed"
+                    and job_refresh_round(job) == round_number
+                ):
+                    job_output = job.get("output_json") or {}
+                    confirmed.extend(job_output.get("clusters") or [])
+                    gap_groups.extend(job_output.get("control_gap_groups") or [])
+                    related.extend(job_output.get("related") or [])
+            fields, extended, notes = refresh_clusters(
+                findings,
+                pending,
+                confirmed=confirmed,
+                cluster_prefix=f"assessment-{assessment_id}",
+                control_gap_groups=gap_groups,
+                related=related,
+            )
+            for finding_id, values in fields.items():
+                self.store.update_finding(conn, finding_id, **values)
+            for canonical_id, members in extended.items():
+                details = by_id[canonical_id].get("dedupe_details")
+                details = dict(details) if isinstance(details, dict) else {}
+                details["member_ids"] = sorted({*(details.get("member_ids") or [canonical_id]), *members})
+                details["added_by_refresh"] = sorted({*(details.get("added_by_refresh") or []), *members})
+                self.store.update_finding(conn, canonical_id, dedupe_details=details)
+            entry.update(
+                new_canonical=sum(1 for values in fields.values() if values.get("is_canonical")),
+                joined_existing=sum(len(members) for members in extended.values()),
+                notes=notes,
+            )
+        elif stage == "ranking":
+            self._note_unranked(conn, assessment_id)
+            plan = self._plan_rows(conn, assessment_id).get(stage)
+            output = dict(plan.get("output_json") or {}) if plan else {}
+            scope = {int(value) for value in (output.get("active_refresh") or {}).get("finding_ids") or []}
+            ranked = {
+                int(record["id"])
+                for record in self.store.load_findings(conn, assessment_id)
+                if record.get("rank") is not None
+            }
+            entry["ranked"] = len(scope & ranked)
+            entry["unranked_finding_ids"] = sorted(scope - ranked)
+            output.pop("active_refresh", None)
+        elif stage == "report":
+            current = self.store.load_assessment(conn, assessment_id) or assessment
+            rounds = completed_rounds(
+                current.get("configuration"), round_number, {"completed_at": self.clock().isoformat()}
+            )
+            self.store.set_configuration_value(conn, assessment_id, REFRESHES_KEY, rounds)
+        if plan is not None:
+            self.store.update_job(conn, int(plan["id"]), output_json=with_refresh_entry(output, entry))
 
     # -- plans cut by the job limit ---------------------------------------------------------
 

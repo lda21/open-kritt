@@ -9,6 +9,7 @@ import {
 } from './constants.js';
 import { validateGeneratedPostScript, validateGeneratedWorkflow, ValidationError } from './validation.js';
 import { storedCodexAccessProgram } from './codexAccessProgram.js';
+import { jobLimitOutcome } from './scanContinuation.js';
 import { storedSeverityRankerMode, storedSeverityRankerScoring } from './severityRankerMode.js';
 
 // "2h ago" style relative time from a Date.
@@ -433,6 +434,7 @@ export function serializeScan(
     scopes: scan.scopes || {},
     reasoning: scan.reasoning ?? null,
     ...scanAnalysisOutcome(scan.reasoning),
+    jobLimitOutcome: jobLimitOutcome(scan),
     sourceRevision: scanSourceRevision(configuration),
     jobLimit: scan.jobLimit ?? null,
     jobsStarted: scan.jobsStarted ?? 0,

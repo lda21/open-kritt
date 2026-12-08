@@ -406,7 +406,11 @@ class Database:
                     """
                     UPDATE public.scans
                     SET status = 'stopped',
-                        reasoning = %s,
+                        reasoning = CASE
+                            WHEN jsonb_typeof(reasoning -> 'continuations') = 'array'
+                            THEN jsonb_build_object('continuations', reasoning -> 'continuations')
+                            ELSE '{}'::jsonb
+                        END || %s::jsonb,
                         updated_at = now()
                     WHERE id = %s
                       AND status IN ('prewarming_cache', 'running', 'post_processing')
@@ -897,11 +901,16 @@ class Database:
         if int((running or {}).get("count") or 0) > 0:
             return False
         reasoning = {"code": "job_limit_reached", "limit": limit, "used": started, **record}
+        # ``continuations`` (written by the backend "continue" action) is history and is kept.
         row = conn.execute(
             """
             UPDATE public.scans
             SET status = %s,
-                reasoning = %s,
+                reasoning = CASE
+                    WHEN jsonb_typeof(reasoning -> 'continuations') = 'array'
+                    THEN jsonb_build_object('continuations', reasoning -> 'continuations')
+                    ELSE '{}'::jsonb
+                END || %s::jsonb,
                 updated_at = now()
             WHERE id = %s
             RETURNING id

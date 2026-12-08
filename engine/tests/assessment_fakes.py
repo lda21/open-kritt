@@ -100,6 +100,11 @@ class InMemoryAssessmentStore:
     def touch(self, conn, assessment_id):
         pass
 
+    def set_configuration_value(self, conn, assessment_id, key, value):
+        configuration = dict(self.assessments[assessment_id].get("configuration") or {})
+        configuration[key] = copy.deepcopy(value)
+        self.assessments[assessment_id]["configuration"] = configuration
+
     def fail_assessment(self, conn, assessment_id, error):
         row = self.assessments[assessment_id]
         if row["status"] in ("pending", "running"):

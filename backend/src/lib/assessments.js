@@ -971,6 +971,8 @@ export function configurationView(configuration) {
     codexAccessProgram: storedCodexAccessProgram(value),
     attackerModel: typeof value.attacker_model === 'string' ? value.attacker_model : '',
     launch: launchView(value),
+    // Refresh rounds (see assessmentRefresh.js): request, state and the job limit they ran under.
+    refreshes: Array.isArray(value.refreshes) ? value.refreshes.filter(isObject) : [],
   };
 }
 

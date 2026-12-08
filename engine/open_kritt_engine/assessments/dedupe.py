@@ -695,6 +695,136 @@ def build_global_clusters(
 
 
 # ---------------------------------------------------------------------------
+# Incremental de-duplication (assessment refresh)
+# ---------------------------------------------------------------------------
+
+
+def refresh_candidates(
+    records: list[dict[str, Any]], new_ids: Iterable[int]
+) -> tuple[dict[int, int], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split the new findings of a refresh for de-duplication against the decided ones.
+
+    Returns ``(attached, representatives, anchors)``: ``attached`` maps each new finding
+    whose fingerprint equals a decided finding's to that finding's canonical id;
+    ``representatives`` are the remaining new findings; ``anchors`` the decided
+    canonical findings they are compared with.
+    """
+
+    by_id = {int(record["id"]): record for record in records}
+    new = sorted({int(item) for item in new_ids if int(item) in by_id})
+    new_set = set(new)
+    anchors = [record for record in records if int(record["id"]) not in new_set and record.get("is_canonical") is True]
+    canonical_by_fingerprint: dict[str, int] = {}
+    for record in sorted(records, key=lambda item: int(item["id"])):
+        if int(record["id"]) in new_set or record.get("is_canonical") is None:
+            continue
+        canonical = int(record.get("canonical_id") or record["id"])
+        fingerprint = str(record.get("fingerprint") or finding_fingerprint(record))
+        canonical_by_fingerprint.setdefault(fingerprint, canonical)
+    attached: dict[int, int] = {}
+    representatives: list[dict[str, Any]] = []
+    for finding_id in new:
+        record = by_id[finding_id]
+        fingerprint = str(record.get("fingerprint") or finding_fingerprint(record))
+        if fingerprint in canonical_by_fingerprint:
+            attached[finding_id] = canonical_by_fingerprint[fingerprint]
+        else:
+            representatives.append(record)
+    return attached, representatives, anchors
+
+
+def refresh_clusters(
+    records: list[dict[str, Any]],
+    new_ids: Iterable[int],
+    *,
+    confirmed: list[dict[str, Any]],
+    cluster_prefix: str,
+    control_gap_groups: list[dict[str, Any]] | None = None,
+    related: list[dict[str, Any]] | None = None,
+) -> tuple[dict[int, dict[str, Any]], dict[int, list[int]], list[dict[str, Any]]]:
+    """De-duplicate the new findings of a refresh without changing any decided finding.
+
+    A new finding joins the cluster of a decided canonical finding (exact fingerprint,
+    same location and CWE, or a model-confirmed cluster), or forms a new cluster with
+    other new findings. Decided findings keep their cluster, canonical status, verdict
+    and rank: two decided clusters are never merged, and a decided canonical finding is
+    never replaced by a new one. A new finding linked to more than one decided cluster
+    joins the one with the lowest canonical id; the others are reported in ``notes``.
+
+    Returns ``(fields, extended, notes)``: the dedupe fields to store per new finding,
+    the new member ids added to each decided canonical finding, and notes.
+    """
+
+    by_id = {int(record["id"]): record for record in records}
+    attached, representatives, anchors = refresh_candidates(records, new_ids)
+    decided = {int(record["id"]) for record in anchors}
+    rest = {int(record["id"]) for record in representatives}
+    subset = [*anchors, *representatives]
+    clustered = (
+        build_global_clusters(
+            subset,
+            exact=exact_groups(subset),
+            confirmed=confirmed,
+            cluster_prefix=cluster_prefix,
+            control_gap_groups=control_gap_groups,
+            related=related,
+        )
+        if subset
+        else {}
+    )
+    fields: dict[int, dict[str, Any]] = {}
+    extended: dict[int, list[int]] = {}
+    notes: list[dict[str, Any]] = []
+
+    def attach(finding_id: int, canonical_id: int, method: str, reason: str) -> None:
+        canonical = by_id[canonical_id]
+        cluster_id = str(canonical.get("cluster_id") or f"{cluster_prefix}:{canonical_id}")
+        fields[finding_id] = {
+            "cluster_id": cluster_id,
+            "canonical_id": canonical_id,
+            "is_canonical": False,
+            "dedupe_method": method,
+            "dedupe_reason": reason,
+            "dedupe_details": {
+                "version": DEDUPE_DETAILS_VERSION,
+                "canonical_id": canonical_id,
+                "cluster_id": cluster_id,
+                "added_by_refresh": True,
+            },
+        }
+        extended.setdefault(canonical_id, []).append(finding_id)
+
+    for finding_id, canonical_id in sorted(attached.items()):
+        attach(finding_id, canonical_id, "exact", "identical fingerprint (location, line bucket, CWE and class)")
+    groups: dict[int, list[int]] = {}
+    for item in clustered.values():
+        groups.setdefault(int(item["canonical_id"]), list(item["member_ids"]))
+    for group in sorted(groups.values(), key=lambda members: min(members)):
+        new_members = sorted(item for item in group if item in rest)
+        if not new_members:
+            continue
+        old_members = sorted(item for item in group if item in decided)
+        if old_members:
+            target = old_members[0]
+            if len(old_members) > 1:
+                notes.append(
+                    {
+                        "finding_ids": new_members,
+                        "joined": target,
+                        "also_linked": old_members[1:],
+                        "reason": "linked to more than one decided cluster; decided clusters are never merged",
+                    }
+                )
+            for item in new_members:
+                method = clustered[item]["dedupe_method"]
+                attach(item, target, "llm" if method == "singleton" else method, clustered[item]["dedupe_reason"])
+            continue
+        for item in new_members:
+            fields[item] = {key: value for key, value in clustered[item].items() if key != "member_ids"}
+    return fields, extended, notes
+
+
+# ---------------------------------------------------------------------------
 # Model confirmation job
 # ---------------------------------------------------------------------------
 

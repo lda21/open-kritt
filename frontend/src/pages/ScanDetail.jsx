@@ -28,6 +28,8 @@ import { usePagination } from '../lib/usePagination.js';
 import Pagination from '../components/Pagination.jsx';
 import { saveBrowserDownload } from '../lib/download.js';
 import OperationsSummary from '../components/operations/OperationsSummary.jsx';
+import { ContinueScanButton } from '../components/JobLimitControls.jsx';
+import { scanJobLimitNotice } from '../lib/jobLimits.js';
 
 // Scan states in which the engine status chip is shown.
 const OPERATIONS_SUMMARY_STATUSES = new Set(['prewarming_cache', 'running', 'rate_limited', 'post_processing']);
@@ -252,6 +254,7 @@ export default function ScanDetail() {
         ? [{ id: scan.postScriptId, name: scan.postScriptName, primary: true }]
         : [];
   const rateLimit = rateLimitPresentation(scan.reasoning);
+  const jobLimitNotice = scanJobLimitNotice(scan);
   const providerAutoscale = providerCapacityAutoscalePresentation(scan.reasoning);
   const storageWarning = storageWarningPresentation(scan.reasoning);
 
@@ -433,8 +436,9 @@ export default function ScanDetail() {
           </div>
         )}
 
-        {scan.status === 'stopped' && scan.reasoning?.code === 'job_limit_reached' && (
+        {jobLimitNotice && (
           <div
+            role="status"
             style={{
               marginTop: 14,
               padding: '10px 12px',
@@ -442,10 +446,15 @@ export default function ScanDetail() {
               color: 'var(--pend)',
               background: 'var(--pend-bg)',
               fontSize: 12.5,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+              flexWrap: 'wrap',
             }}
           >
-            This scan reached its {scan.reasoning.limit}-job limit after starting {scan.reasoning.used} jobs. Increase
-            or remove the limit in Run config, then resume.
+            <span>{jobLimitNotice.text}</span>
+            {jobLimitNotice.continuable && <ContinueScanButton scan={scan} onContinued={reload} />}
           </div>
         )}
 
