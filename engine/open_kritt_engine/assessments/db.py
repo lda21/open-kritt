@@ -35,6 +35,7 @@ TOOL_RUN_COLUMNS = (
 JOB_UPDATE_FIELDS = frozenset(
     {
         "status",
+        "target",
         "attempts",
         "available_at",
         "rate_limit_deferrals",
@@ -504,6 +505,20 @@ class PostgresAssessmentStore:
             (now, row["id"]),
         )
         return {**row, "status": "running", "started_at": now}
+
+    def load_job_targets(self, conn, assessment_id: int, stage: str) -> list[dict[str, Any]]:
+        """The jobs of a stage without their prompts and outputs (which can be large)."""
+
+        return conn.execute(
+            """
+            SELECT id, assessment_id, stage, target_key, kind, target, status, error,
+                   CASE WHEN kind = 'plan' THEN output_json END AS plan_output
+            FROM workflows.assessment_jobs
+            WHERE assessment_id = %s AND stage = %s
+            ORDER BY id ASC
+            """,
+            (assessment_id, stage),
+        ).fetchall()
 
     def count_open_jobs(self, conn, assessment_id: int, stage: str) -> int:
         row = conn.execute(
