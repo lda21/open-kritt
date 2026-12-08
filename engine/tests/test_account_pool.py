@@ -517,6 +517,36 @@ def test_wait_beyond_the_maximum_asks_for_a_decision(logins, clock):
     assert error.value.wait_exceeded is False, "a resumed run gets a fresh maximum wait"
 
 
+def test_failed_probes_do_not_restart_the_maximum_wait(logins, clock):
+    # Only login a holds the program; it stays out of usage. Each cooldown ends in a probe that
+    # fails again: the work must still be paused once it has waited longer than the maximum.
+    with pytest.raises(HarnessError):
+        _run(logins, logins.prepare(1), _fails("account_quota_limited", "usage_limit"))
+    exceeded = False
+    for step in range(account_pool.DEFAULT_WAIT_MAX_SECONDS // account_pool.DEFAULT_EXHAUSTED_COOLDOWN_SECONDS + 1):
+        clock.now += account_pool.DEFAULT_EXHAUSTED_COOLDOWN_SECONDS
+        probe = logins.prepare(10 + step)
+        assert probe.provider_account_home == logins.homes["a"], "one probe after each cooldown"
+        with pytest.raises(HarnessError) as error:
+            _run(logins, probe, _fails("account_quota_limited", "usage_limit"))
+        if error.value.wait_exceeded:
+            exceeded = True
+            break
+    assert exceeded, "a login that never recovers pauses the work after ENGINE_ACCOUNT_WAIT_MAX_SECONDS"
+    assert clock.now - 1_000_000.0 >= account_pool.DEFAULT_WAIT_MAX_SECONDS
+
+
+def test_a_successful_probe_ends_the_wait(logins, clock):
+    with pytest.raises(HarnessError):
+        _run(logins, logins.prepare(1), _fails("account_quota_limited", "usage_limit"))
+    clock.now += account_pool.DEFAULT_WAIT_MAX_SECONDS - 60
+    assert _run(logins, logins.prepare(2), _ok) == "ok"
+    clock.now += 120
+    with pytest.raises(HarnessError) as error:
+        _run(logins, logins.prepare(3), _fails("account_quota_limited", "usage_limit"))
+    assert error.value.wait_exceeded is False, "the wait starts again after usage returned"
+
+
 def test_wait_maximum_zero_waits_indefinitely(logins, clock):
     (logins.data_dir / "engine-runtime.env").write_text(
         (logins.data_dir / "engine-runtime.env").read_text() + "ENGINE_ACCOUNT_WAIT_MAX_SECONDS=0\n"

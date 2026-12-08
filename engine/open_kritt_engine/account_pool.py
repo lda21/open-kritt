@@ -324,7 +324,10 @@ class AccountPool:
                 selected, probe_homes = [], set()
             key = requirement.key(provider) if requirement is not None else (provider, "", "")
             if selected:
-                self._waiting.pop(key, None)
+                if not probe_homes:
+                    self._waiting.pop(key, None)
+                # A probe is not usage returning: the wait (and its maximum) carries on until the
+                # probe succeeds (record_success ends it) or fails (the wait is renewed).
                 return selected, probe_homes, None
             self._touch_wait(key, now)
         return [], set(), self._wait_message(requirement, len(homes), counts, next_ready)
