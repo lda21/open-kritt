@@ -4,13 +4,19 @@ import test from 'node:test';
 import {
   activeRefreshRound,
   planAssessmentRefresh,
+  planIntegrityAcknowledgement,
   refreshAvailability,
   refreshRoundJobFilter,
+  validateIntegrityAcknowledgement,
   validateRefreshRequest,
 } from '../src/lib/assessmentRefresh.js';
 import { serializeAssessment } from '../src/lib/assessments.js';
 import { ValidationError } from '../src/lib/validation.js';
-import { assessmentRefreshAvailability, refreshAssessment } from '../src/routes/assessments.js';
+import {
+  acknowledgeRefreshIntegrity,
+  assessmentRefreshAvailability,
+  refreshAssessment,
+} from '../src/routes/assessments.js';
 
 const NOW = new Date('2026-12-08T10:00:00Z');
 
@@ -207,4 +213,117 @@ test('activeRefreshRound names the requested last round only', () => {
     target: { path: ['refresh'], equals: 3 },
   });
   assert.deepEqual(refreshRoundJobFilter({}), {});
+});
+
+const FAILED_INTEGRITY = {
+  checked: true,
+  passed: false,
+  checked_at: '2026-12-08T09:00:00Z',
+  violations: 3,
+  lost_rank: 2,
+  changed_verdict: 1,
+  findings_before: 70,
+};
+
+function integrityFailed(overrides = {}) {
+  return completed({
+    status: 'failed',
+    stage: 'report',
+    error: 'refresh 2 integrity check failed: ...',
+    configuration: {
+      job_limit: 3000,
+      refreshes: [
+        { round: 1, state: 'completed', integrity: { checked: true, passed: true } },
+        { round: 2, state: 'requested', integrity: FAILED_INTEGRITY },
+      ],
+    },
+    ...overrides,
+  });
+}
+
+const ACK = {
+  reason: 'Findings 12 and 13 were re-validated by mistake; accepted after review.',
+  acknowledgedBy: 'ops-lead',
+};
+
+test('validateIntegrityAcknowledgement requires a typed reason and who acknowledges', () => {
+  assert.deepEqual(validateIntegrityAcknowledgement({ ...ACK, reason: `  ${ACK.reason}  ` }), ACK);
+  assert.throws(() => validateIntegrityAcknowledgement({}), ValidationError);
+  assert.throws(() => validateIntegrityAcknowledgement({ ...ACK, reason: 'ok' }), ValidationError);
+  assert.throws(() => validateIntegrityAcknowledgement({ ...ACK, acknowledgedBy: '  ' }), ValidationError);
+  assert.throws(() => validateIntegrityAcknowledgement({ ...ACK, force: true }), ValidationError);
+});
+
+test('planIntegrityAcknowledgement records who, when, why and the counts on the active round', () => {
+  const plan = planIntegrityAcknowledgement({
+    assessment: integrityFailed(),
+    request: ACK,
+    requestId: 'req-1',
+    now: NOW,
+  });
+  assert.equal(plan.kind, 'ok');
+  assert.equal(plan.round, 2);
+  assert.equal(plan.data.status, 'pending');
+  assert.equal(plan.data.error, null);
+  const [first, second] = plan.data.configuration.refreshes;
+  assert.deepEqual(first, { round: 1, state: 'completed', integrity: { checked: true, passed: true } });
+  assert.equal(second.state, 'requested');
+  assert.equal(second.integrity.passed, false, 'the check result itself is kept');
+  assert.deepEqual(second.integrity.overridden, {
+    by: 'ops-lead',
+    at: NOW.toISOString(),
+    reason: ACK.reason,
+    request_id: 'req-1',
+    checked_at: '2026-12-08T09:00:00Z',
+    counts: {
+      violations: 3,
+      disappeared: 0,
+      lost_rank: 2,
+      lost_severity: 0,
+      lost_impact_level: 0,
+      changed_severity: 0,
+      changed_impact_level: 0,
+      changed_verdict: 1,
+      changed_canonical: 0,
+    },
+  });
+  assert.deepEqual(second.integrity.overrides, [second.integrity.overridden]);
+
+  for (const assessment of [
+    integrityFailed({ status: 'running' }),
+    integrityFailed({ stage: 'validation' }),
+    completed(),
+    integrityFailed({
+      configuration: { refreshes: [{ round: 1, state: 'requested', integrity: { checked: true, passed: true } }] },
+    }),
+    integrityFailed({ configuration: { refreshes: [{ round: 1, state: 'requested' }] } }),
+  ]) {
+    assert.equal(planIntegrityAcknowledgement({ assessment, request: ACK, now: NOW }).kind, 'conflict');
+  }
+});
+
+test('acknowledgeRefreshIntegrity requeues only the round report job and resumes the assessment', async () => {
+  const requeued = [];
+  const tx = refreshTx(integrityFailed());
+  tx.assessmentJob.updateMany = async (args) => {
+    requeued.push(args);
+    return { count: 1 };
+  };
+  const result = await acknowledgeRefreshIntegrity(tx, 8n, ACK, { requestId: 'req-9', now: NOW });
+  assert.equal(result.kind, 'ok');
+  assert.equal(result.assessment.status, 'pending');
+  assert.equal(tx.updates[0].configuration.refreshes[1].integrity.overridden.request_id, 'req-9');
+  assert.deepEqual(requeued[0].where, {
+    assessmentId: 8n,
+    stage: 'report',
+    status: 'failed',
+    kind: { not: 'plan' },
+    target: { path: ['refresh'], equals: 2 },
+  });
+
+  const refused = refreshTx(integrityFailed({ status: 'completed' }));
+  refused.assessmentJob.updateMany = async () => assert.fail('nothing is requeued on a conflict');
+  assert.equal((await acknowledgeRefreshIntegrity(refused, 8n, ACK)).kind, 'conflict');
+  assert.equal(refused.updates.length, 0);
+  await assert.rejects(acknowledgeRefreshIntegrity(refreshTx(integrityFailed()), 8n, {}), ValidationError);
 });

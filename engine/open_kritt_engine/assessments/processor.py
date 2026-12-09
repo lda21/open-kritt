@@ -116,7 +116,7 @@ from .dedupe import (
     validate_dedupe_output,
 )
 from .evidence import EvidenceRoot, mask_secret_like_tokens
-from .integrity import SNAPSHOT_KEY, check_integrity, failure_message, take_snapshot
+from .integrity import SNAPSHOT_KEY, check_integrity, failure_message, override_covers, take_snapshot
 from .normalize import bounded_text, is_collectable, normalize_scan_finding
 from .ranking import (
     RANKING_BATCH_SIZE,
@@ -1523,6 +1523,16 @@ class AssessmentProcessor:
         result["checked_at"] = self.clock().isoformat()
         self.store.lock_assessment(conn, assessment_id)
         current = self.store.load_assessment(conn, assessment_id) or assessment
+        held = next(
+            (item for item in refresh_rounds(current.get("configuration")) if item.get("round") == round_number), {}
+        )
+        held_integrity = held.get("integrity") if isinstance(held.get("integrity"), dict) else {}
+        for key in ("overridden", "overrides"):
+            # The operator's acknowledgement (and earlier ones) stay on the round.
+            if key in held_integrity:
+                result[key] = held_integrity[key]
+        if not result["passed"] and override_covers(held_integrity.get("overridden"), result):
+            result["override_applied"] = True
         rounds = [
             {**item, "integrity": result} if item.get("round") == round_number else item
             for item in refresh_rounds(current.get("configuration"))
@@ -1540,6 +1550,18 @@ class AssessmentProcessor:
                 )
             else:
                 LOGGER.warning("assessment %s refresh %s: %s", assessment_id, round_number, result.get("reason"))
+            return result
+        if result.get("override_applied"):
+            override = result.get("overridden") or {}
+            LOGGER.warning(
+                "assessment %s refresh %s integrity check failed (%s violation(s)) but was acknowledged by %s at %s; "
+                "the round completes",
+                assessment_id,
+                round_number,
+                result.get("violations"),
+                override.get("by"),
+                override.get("at"),
+            )
             return result
         message = failure_message(round_number, result)
         LOGGER.error("assessment %s: %s", assessment_id, message)

@@ -858,6 +858,13 @@ def render_refreshes_markdown(refreshes: list[dict[str, Any]]) -> list[str]:
                 f"{int(integrity.get('findings_before') or 0)} finding(s) held before the refresh compared, "
                 f"{int(integrity.get('violations') or 0)} changed or lost without being a target of the refresh."
             )
+            override = integrity.get("overridden") if isinstance(integrity.get("overridden"), dict) else None
+            if override and integrity.get("override_applied"):
+                lines.append(
+                    f"  - Integrity failure acknowledged by {md_cell(override.get('by'))} at "
+                    f"{md_cell(override.get('at'))}; the round completed without restoring the affected "
+                    f"findings. Reason: {md_cell(override.get('reason'))}"
+                )
         elif integrity:
             lines.append(f"  - Integrity check not run: {md_cell(integrity.get('reason'))}")
         for stage, entry in stages.items():

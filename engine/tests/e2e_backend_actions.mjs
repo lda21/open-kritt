@@ -93,6 +93,13 @@ async function main() {
       const result = await prisma.$transaction((tx) => changeAssessmentStatus(tx, BigInt(args[0]), 'pending'));
       return { kind: result.kind, error: result.error ?? null };
     }
+    if (action === 'acknowledge-integrity') {
+      const { acknowledgeRefreshIntegrity } = await import(join(backend, 'routes', 'assessments.js'));
+      const result = await prisma.$transaction((tx) =>
+        acknowledgeRefreshIntegrity(tx, BigInt(args[0]), { reason: args[1], acknowledgedBy: args[2] })
+      );
+      return { kind: result.kind, error: result.error ?? null, round: result.round ?? null };
+    }
     if (action === 'refresh-availability') {
       const { assessmentRefreshAvailability } = await import(join(backend, 'routes', 'assessments.js'));
       const row = await prisma.securityAssessment.findUnique({ where: { id: BigInt(args[0]) } });

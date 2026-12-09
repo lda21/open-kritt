@@ -26,6 +26,7 @@ from open_kritt_engine.assessments.integrity import (
     SNAPSHOT_KEY,
     check_integrity,
     failure_message,
+    override_covers,
     severity_hash,
     take_snapshot,
 )
@@ -235,3 +236,69 @@ def test_a_refresh_that_loses_ranks_fails_and_keeps_the_previous_report(repo, tm
     assert report_job["status"] == "failed" and "integrity check failed" in report_job["error"]
     # The snapshot stays for the investigation (and for a retry after a repair).
     assert SNAPSHOT_KEY in collect_job(store, 1)["output_json"]
+
+
+def test_an_acknowledgement_covers_only_the_counts_it_acknowledged():
+    failed = {"checked": True, "passed": False, "violations": 2, "lost_rank": 2, "lost_severity": 1}
+    counts = {"violations": 2, "lost_rank": 2, "lost_severity": 1}
+    assert override_covers({"counts": counts}, failed)
+    assert override_covers({"counts": {**counts, "violations": 5, "lost_rank": 5}}, failed)
+    # More was lost than the operator saw: the acknowledgement does not cover it.
+    assert not override_covers({"counts": {**counts, "lost_severity": 0}}, failed)
+    assert not override_covers({"counts": {**counts, "violations": 1}}, failed)
+    assert not override_covers(None, failed)
+    assert not override_covers({"by": "x"}, failed)
+
+
+def test_the_failure_message_says_how_to_recover():
+    message = failure_message(3, {"violations": 1, "lost_rank": 1})
+    assert message.startswith("refresh 3 integrity check failed:")
+    assert "restore the assessment's findings from a backup" in message
+    assert "/refresh-integrity/acknowledge" in message
+    assert json.loads(message.split("counts=", 1)[1]) == {"violations": 1, "lost_rank": 1}
+
+
+def test_an_acknowledged_failure_completes_the_round_and_a_larger_loss_fails_again(repo, tmp_path):  # noqa: F811
+    store = make_store()
+    processor, _ = make_processor(store, repo, tmp_path)
+    harness = harness_for_refresh()
+    run_until_idle(processor, store, harness)
+    broken = DropsRanksInRefresh(
+        store=store,
+        config=processor.config,
+        catalog=processor.catalog,
+        prepare_workspace=processor.prepare_workspace,
+        engine_started_at=processor.engine_started_at,
+        audit_enabled=False,
+    )
+    add_vulnerabilities(store, new_rows())
+    request_refresh(store)
+    run_until_idle(broken, store, harness)
+    assessment = store.assessments[1]
+    assert assessment["status"] == "failed"
+    integrity = assessment["configuration"]["refreshes"][0]["integrity"]
+
+    def acknowledge(counts):
+        # What the backend's acknowledgement records (see backend/src/lib/assessmentRefresh.js).
+        override = {"by": "ops", "at": "2026-12-09T12:00:00Z", "reason": "accepted after review", "counts": counts}
+        round_1 = assessment["configuration"]["refreshes"][0]
+        round_1["integrity"] = {**round_1["integrity"], "overridden": override, "overrides": [override]}
+        report_job = next(job for job in store.jobs if job["target_key"] == "refresh-1:report")
+        report_job.update(status="pending", error=None)
+        assessment.update(status="pending", error=None)
+
+    # Acknowledged counts below what the check finds: the round fails again.
+    acknowledge({"violations": integrity["violations"] - 1, "lost_rank": integrity["lost_rank"] - 1})
+    run_until_idle(broken, store, harness)
+    assert assessment["status"] == "failed"
+    assert "override_applied" not in assessment["configuration"]["refreshes"][0]["integrity"]
+
+    acknowledge(
+        {key: integrity.get(key, 0) for key in ("violations", "lost_rank", "lost_severity", "lost_impact_level")}
+    )
+    run_until_idle(broken, store, harness)
+    assert assessment["status"] == "completed", assessment["error"]
+    round_1 = assessment["configuration"]["refreshes"][0]
+    assert round_1["state"] == "completed"
+    assert round_1["integrity"]["override_applied"] is True and round_1["integrity"]["passed"] is False
+    assert "Integrity failure acknowledged by ops" in assessment["report_markdown"]

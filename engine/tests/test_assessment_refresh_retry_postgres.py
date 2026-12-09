@@ -19,6 +19,7 @@ from test_assessment_refresh_round2_postgres import (
     add_round_2,
     completed,
     production_state,
+    stored_report,
 )
 
 
@@ -125,3 +126,38 @@ def test_engine_does_not_claim_an_earlier_run_job_inside_a_round(database, repo,
     assert by_id[victim["id"]]["status"] == "pending", "the original run's job was not claimed inside the round"
     integrity = row["configuration"]["refreshes"][-1]["integrity"]
     assert integrity["passed"] is True and integrity["violations"] == 0, integrity
+
+
+def test_an_acknowledged_integrity_failure_lets_the_round_complete(database, repo, tmp_path):  # noqa: F811
+    """Recovery: the operator acknowledges the reported losses with a reason; the round completes."""
+
+    db, created = database
+    state = production_state(db, created, repo, tmp_path, remove_rerank=False)
+    state.processor.legacy = True
+    state.processor.legacy_with_check = True
+    add_round_2(db, state)
+    row = run_workers(state.processor, db, state.id, state.harness, until=completed, workers=WORKERS)
+    assert (row["status"], row["stage"]) == ("failed", "report")
+    assert "refresh-integrity/acknowledge" in row["error"] and "restore" in row["error"]
+    violations = row["configuration"]["refreshes"][1]["integrity"]["violations"]
+
+    refused = backend("acknowledge-integrity", state.id, "too short", "ops-lead")
+    assert refused["ok"] is False
+    reason = "Ranks lost by the earlier engine; accepted after review, re-rank planned."
+    answer = backend("acknowledge-integrity", state.id, reason, "ops-lead")
+    assert answer["ok"] and answer["result"] == {"kind": "ok", "error": None, "round": 2}, answer
+
+    row = run_workers(state.processor, db, state.id, state.harness, until=completed, workers=WORKERS)
+    assert row["status"] == "completed", (row["status"], row["stage"], row["error"])
+    rounds = row["configuration"]["refreshes"]
+    assert [item["state"] for item in rounds] == ["completed", "completed"]
+    integrity = rounds[1]["integrity"]
+    assert integrity["passed"] is False and integrity["override_applied"] is True
+    assert integrity["overridden"]["by"] == "ops-lead"
+    assert integrity["overridden"]["reason"] == reason
+    assert integrity["overridden"]["counts"]["violations"] == violations
+    assert "Integrity failure acknowledged by ops-lead" in stored_report(db, state.id)["report_markdown"]
+
+    # A second acknowledgement is refused: the round is no longer failed.
+    again = backend("acknowledge-integrity", state.id, reason, "ops-lead")
+    assert again["ok"] and again["result"]["kind"] == "conflict"

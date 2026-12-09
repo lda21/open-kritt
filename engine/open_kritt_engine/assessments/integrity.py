@@ -15,7 +15,9 @@ their rank is dropped and decided again) and findings that were already a false
 positive when the round started (a false positive is not ranked).
 
 When the comparison finds a violation the round fails loudly and the previous report is
-kept (see ``AssessmentProcessor._run_report``).
+kept (see ``AssessmentProcessor._run_report``). An operator can acknowledge the failure with a
+reason (``integrity.overridden``, written by the backend); the round then completes as long as
+no violation count grew beyond what was acknowledged.
 """
 
 from __future__ import annotations
@@ -149,29 +151,49 @@ def check_integrity(
     return result
 
 
+VIOLATION_KINDS = (
+    "disappeared",
+    "lost_rank",
+    "lost_severity",
+    "lost_impact_level",
+    "changed_severity",
+    "changed_impact_level",
+    "changed_verdict",
+    "changed_canonical",
+)
+
+
+def override_covers(override: Any, result: dict[str, Any]) -> bool:
+    """Whether an operator's acknowledgement (``integrity.overridden``) covers a failed ``result``.
+
+    The acknowledgement records the counts of the failure the operator saw. It covers a later
+    check only when no count grew: a round that loses more than was acknowledged fails again.
+    """
+
+    if not isinstance(override, dict) or not isinstance(override.get("counts"), dict):
+        return False
+    counts = override["counts"]
+    try:
+        return all(
+            int(result.get(kind) or 0) <= int(counts.get(kind) or 0) for kind in ("violations", *VIOLATION_KINDS)
+        )
+    except (TypeError, ValueError):
+        return False
+
+
 def failure_message(round_number: int, result: dict[str, Any]) -> str:
-    """The assessment error of a failed check: what happened, then the counts as JSON."""
+    """The assessment error of a failed check: what happened, what to do, then the counts as JSON."""
 
     counts = {
         key: result[key]
-        for key in (
-            "violations",
-            "findings_before",
-            "ranked_before",
-            "ranked_now",
-            "disappeared",
-            "lost_rank",
-            "lost_severity",
-            "lost_impact_level",
-            "changed_severity",
-            "changed_impact_level",
-            "changed_verdict",
-            "changed_canonical",
-        )
+        for key in ("violations", "findings_before", "ranked_before", "ranked_now", *VIOLATION_KINDS)
         if key in result
     }
     return (
         f"refresh {round_number} integrity check failed: {result.get('violations', 0)} finding(s) decided before "
         "the refresh were changed or lost although the refresh did not target them; the report was not replaced "
-        f"(the previous report is kept). counts={json.dumps(counts, sort_keys=True)}"
+        "(the previous report is kept). To recover, either restore the assessment's findings from a backup and "
+        "retry, or acknowledge the loss with a reason (POST /api/assessments/<id>/refresh-integrity/acknowledge) "
+        "so the round completes with the acknowledgement recorded in its report. "
+        f"counts={json.dumps(counts, sort_keys=True)}"
     )
