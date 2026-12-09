@@ -855,3 +855,167 @@ def test_the_report_section_survives_a_report_replacement_and_is_never_replaced_
         conn.commit()
     stored = report(db, assessment_id)
     assert stored == {"rebuilt": True, "verifications": section("2026-01-04T00:00:00.000000Z")}
+
+
+# -- model refusals (Claude) are refusals: one send, never retried or resent ---------------------
+
+CLAUDE_REFUSAL_STREAM = "\n".join(
+    [
+        '{"type":"system","subtype":"init","session_id":"s-1","model":"second-model-x","tools":[]}',
+        '{"type":"assistant","message":{"id":"msg_1","type":"message","role":"assistant","model":"second-model-x",'
+        '"content":[{"type":"text","text":""}],"stop_reason":"refusal","usage":{"input_tokens":900,"output_tokens":3}}}',
+        '{"type":"result","subtype":"success","is_error":false,"duration_ms":1200,"num_turns":1,"result":"",'
+        '"stop_reason":"refusal","session_id":"s-1","usage":{"input_tokens":900,"output_tokens":3}}',
+    ]
+)
+CLAUDE_USAGE_POLICY_ERROR = (
+    "API Error: Claude Code is unable to respond to this request, which appears to violate our Usage Policy "
+    "(https://www.anthropic.com/legal/aup). Please double press esc to edit your last message or start a new "
+    "session for Claude Code to assist with a different task."
+)
+
+
+def claude_refusal(kind):
+    from open_kritt_engine.harnesses import HarnessOutput
+
+    if kind == "stream_json_stop_reason":
+        return HarnessError(
+            "claude did not return a JSON object",
+            code="harness_failed",
+            output=HarnessOutput(stdout=CLAUDE_REFUSAL_STREAM),
+        )
+    if kind == "plain_text":
+        return HarnessError(
+            "claude did not return a JSON object",
+            code="harness_failed",
+            output=HarnessOutput(stdout="I can't help with that. I'm not able to assist with analysing this code."),
+        )
+    if kind == "usage_policy":
+        return HarnessError(CLAUDE_USAGE_POLICY_ERROR, code="model_process_error", output=HarnessOutput(stderr=""))
+    raise AssertionError(kind)
+
+
+class RefusingHarness(VerifyHarness):
+    """Refuses for one title: as a harness error, or as an answer whose transcript says ``stop_reason: refusal``."""
+
+    def __init__(self, title, kind):
+        super().__init__()
+        self.title, self.kind = title, kind
+
+    def run(self, *, prompt, **kwargs):
+        title = next((name for name, *_rest in FINDINGS if f'"title":"{name}"' in prompt), None)
+        if title != self.title:
+            return super().run(prompt=prompt, **kwargs)
+        with self.lock:
+            self.calls.append({"title": title, "prompt": prompt})
+        if self.kind == "answer_with_stop_reason":
+            from open_kritt_engine.harnesses import HarnessOutput
+
+            return FakeResult(payload={}, usage={"input": 1}, output=HarnessOutput(stdout=CLAUDE_REFUSAL_STREAM))
+        raise claude_refusal(self.kind)
+
+
+@pytest.mark.parametrize("kind", ["stream_json_stop_reason", "plain_text", "usage_policy", "answer_with_stop_reason"])
+def test_a_claude_refusal_is_sent_once_recorded_refused_and_never_resent(database, repo, tmp_path, monkeypatch, kind):
+    monkeypatch.setenv("ENGINE_RETRY_COUNT", "3")
+    monkeypatch.setenv("ENGINE_CYBER_SAFETY_RETRY_COUNT", "3")
+    db, created = database
+    assessment_id, ids = seed_completed(db, created)
+    before = primary_snapshot(db, assessment_id)
+    run_id = create_run(db, assessment_id)
+    harness = RefusingHarness("Alpha", kind)
+    verifier = make_verifier(db, repo, tmp_path)
+    run_verifier(verifier, db, [run_id], harness, workers=1)
+
+    rows = {row["finding_id"]: row for row in verification_rows(db, run_id)}
+    refused = rows[ids["Alpha"]]
+    assert refused["status"] == "refused" and CYBER_SAFETY_BLOCK_MARKER in refused["error"]
+    assert refused["attempts"] == 1
+    assert harness.titles().count("Alpha") == 1
+    run = run_row(db, run_id)
+    assert run["status"] in ("stopped", "completed")
+    if run["status"] == "stopped":
+        assert "refused" in run["error"]
+
+    # Resuming never sends the refused finding again.
+    with db.connect() as conn:
+        conn.execute(
+            "UPDATE workflows.assessment_verification_runs SET status = 'pending', error = NULL WHERE id = %s",
+            (run_id,),
+        )
+        conn.commit()
+    run_verifier(verifier, db, [run_id], harness, workers=1)
+    assert harness.titles().count("Alpha") == 1
+    assert {
+        row["status"]
+        for fid, row in ((r["finding_id"], r) for r in verification_rows(db, run_id))
+        if fid != ids["Alpha"]
+    } == {"completed"}
+    assert primary_snapshot(db, assessment_id) == before
+
+
+def test_an_ordinary_harness_failure_is_still_retried(database, repo, tmp_path, monkeypatch):
+    """The refusal guard is narrow: a non-refusal failure keeps the normal retry policy."""
+
+    from open_kritt_engine.harnesses import HarnessOutput
+
+    monkeypatch.setenv("ENGINE_RETRY_COUNT", "1")
+    db, created = database
+    assessment_id, ids = seed_completed(db, created)
+    run_id = create_run(db, assessment_id)
+    error = HarnessError(
+        "claude did not return a JSON object", code="harness_failed", output=HarnessOutput(stdout="Segmentation fault")
+    )
+    harness = VerifyHarness(errors={"Alpha": error})
+    run_verifier(make_verifier(db, repo, tmp_path), db, [run_id], harness, workers=1)
+    row = next(row for row in verification_rows(db, run_id) if row["finding_id"] == ids["Alpha"])
+    assert row["status"] == "failed"
+    assert harness.titles().count("Alpha") == 2
+
+
+# -- a job never stays running ------------------------------------------------------------------
+
+
+def test_a_failure_before_the_model_call_fails_the_job_instead_of_leaving_it_running(
+    database, repo, tmp_path, monkeypatch
+):
+    from open_kritt_engine.assessments import verification_runner
+
+    db, created = database
+    assessment_id, ids = seed_completed(db, created)
+    run_id = create_run(db, assessment_id)
+
+    def broken(**_kwargs):
+        raise RuntimeError("prompt could not be built")
+
+    monkeypatch.setattr(verification_runner, "build_validation_prompt", broken)
+    harness = VerifyHarness()
+    run_verifier(make_verifier(db, repo, tmp_path), db, [run_id], harness, workers=1)
+    rows = verification_rows(db, run_id)
+    assert {row["status"] for row in rows} == {"failed"}
+    assert all("RuntimeError" in row["error"] for row in rows)
+    assert harness.titles() == []
+    assert run_row(db, run_id)["status"] == "completed"
+
+
+def test_a_paid_answer_is_kept_when_finishing_the_job_fails(database, repo, tmp_path, monkeypatch):
+    db, created = database
+    assessment_id, ids = seed_completed(db, created)
+    run_id = create_run(db, assessment_id, run_filter={"impact_levels": ["medium"], "verdicts": ["confirmed"]})
+    verifier = make_verifier(db, repo, tmp_path)
+    original = verifier._terminal
+    failures = []
+
+    def flaky(job, *, status, **fields):
+        if status == "completed" and not failures:
+            failures.append(job["id"])
+            raise RuntimeError("database hiccup")
+        return original(job, status=status, **fields)
+
+    monkeypatch.setattr(verifier, "_terminal", flaky)
+    harness = VerifyHarness(levels={"Delta": level_answer("high")})
+    run_verifier(verifier, db, [run_id], harness, workers=1)
+    (row,) = verification_rows(db, run_id)
+    assert failures and row["status"] == "completed" and row["second_impact_level"] == "high"
+    assert harness.titles() == ["Delta"]
+    assert run_row(db, run_id)["status"] == "completed"

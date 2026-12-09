@@ -448,3 +448,94 @@ def test_the_summary_counts_level_agreement_and_the_level_matrix():
 
 def test_a_run_may_verify_up_to_3000_findings():
     assert MAX_JOBS == 3000
+
+
+# -- refusal detection (verification jobs) ---------------------------------------------------------
+
+
+def _stream(*events):
+    import json
+
+    return "\n".join(json.dumps(event) for event in events)
+
+
+def test_refusal_signals_from_claude_outputs():
+    from open_kritt_engine.assessments.verification_runner import refusal_signal
+    from open_kritt_engine.harnesses import HarnessOutput
+
+    stop = _stream(
+        {"type": "system", "subtype": "init"},
+        {"type": "result", "subtype": "success", "result": "", "stop_reason": "refusal", "num_turns": 1},
+    )
+    assert refusal_signal(HarnessOutput(stdout=stop), harness="claude-code") == "stop_reason"
+    block = _stream(
+        {"type": "assistant", "message": {"id": "m", "content": [{"type": "refusal"}]}},
+        {"type": "result", "result": ""},
+    )
+    assert refusal_signal(HarnessOutput(stdout=block), harness="claude-code") == "content_block"
+    assert refusal_signal(HarnessOutput(stdout="I can't help with that."), harness="claude-code") == "text_pattern"
+    assert (
+        refusal_signal(None, harness="claude-code", message="API Error: ... appears to violate our Usage Policy (x).")
+        == "text_pattern"
+    )
+    final = _stream({"type": "result", "result": "I'm unable to assist with this request.", "stop_reason": "end_turn"})
+    assert refusal_signal(HarnessOutput(stdout=final), harness="claude-code") == "text_pattern"
+
+
+def test_refusal_wording_in_code_the_model_read_or_in_json_is_not_a_refusal():
+    from open_kritt_engine.assessments.verification_runner import refusal_signal
+    from open_kritt_engine.harnesses import HarnessOutput
+
+    read = _stream(
+        {"type": "system", "subtype": "init"},
+        {
+            "type": "assistant",
+            "message": {"id": "m1", "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {}}]},
+        },
+        {
+            "type": "user",
+            "message": {
+                "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "# I can't help with that"}]
+            },
+        },
+        {"type": "result", "result": '{"verdict": "confirmed"}', "stop_reason": "end_turn", "num_turns": 2},
+    )
+    assert refusal_signal(HarnessOutput(stdout=read), harness="claude-code") is None
+    assert (
+        refusal_signal(HarnessOutput(stdout='{"verdict":"confirmed","note":"I cannot help"}'), harness="codex") is None
+    )
+    assert refusal_signal(HarnessOutput(stdout="Segmentation fault"), harness="claude-code") is None
+    assert refusal_signal(None, harness="claude-code", message="claude exited with code 1") is None
+
+
+def test_the_refusal_guard_turns_a_refusal_into_the_cyber_safety_block_and_passes_everything_else():
+    from open_kritt_engine.assessments.verification_runner import RefusalGuard
+    from open_kritt_engine.harnesses import HarnessError, HarnessOutput
+
+    class Harness:
+        name = "claude-code"
+
+        def __init__(self, outcome):
+            self.outcome = outcome
+            self.calls = 0
+
+        def run(self, **_):
+            self.calls += 1
+            if isinstance(self.outcome, BaseException):
+                raise self.outcome
+            return self.outcome
+
+    refusal = HarnessError("no JSON", code="harness_failed", output=HarnessOutput(stdout="I won't help with that."))
+    guard = RefusalGuard(Harness(refusal), "claude-code")
+    with pytest.raises(HarnessError) as caught:
+        guard.run(prompt="p")
+    assert caught.value.code == "cyber_safety_blocked" and caught.value.retryable is False
+    assert guard.name == "claude-code"
+
+    plain = HarnessError("no JSON", code="harness_failed", output=HarnessOutput(stdout="Segmentation fault"))
+    with pytest.raises(HarnessError) as caught:
+        RefusalGuard(Harness(plain), "claude-code").run(prompt="p")
+    assert caught.value is plain
+
+    ok = SimpleNamespace(payload={"verdict": "confirmed"}, output=HarnessOutput(stdout='{"verdict":"confirmed"}'))
+    assert RefusalGuard(Harness(ok), "claude-code").run(prompt="p") is ok

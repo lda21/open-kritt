@@ -880,6 +880,7 @@ router.get('/:id/jobs/:jobId', async (req, res, next) => {
 });
 
 // GET /api/assessments/:id/audit-events — engine job audit trail for assessment jobs.
+const VERIFICATION_AUDIT_JOB_KIND = 'assessment_verification';
 router.get('/:id/audit-events', async (req, res, next) => {
   try {
     const id = routeId(req, res);
@@ -890,7 +891,9 @@ router.get('/:id/audit-events', async (req, res, next) => {
       where: {
         assessmentId: id,
         ...(jobId !== undefined ? { jobId } : {}),
-        ...(jobKind !== undefined ? { jobKind } : {}),
+        // Verification runs (second opinions) have their own job ids; they stay out of the
+        // assessment timeline unless asked for by job kind.
+        ...(jobKind !== undefined ? { jobKind } : { jobKind: { not: VERIFICATION_AUDIT_JOB_KIND } }),
         ...(event !== undefined ? { event } : {}),
         ...(cursor !== undefined ? { id: order === 'desc' ? { lt: cursor } : { gt: cursor } } : {}),
       },

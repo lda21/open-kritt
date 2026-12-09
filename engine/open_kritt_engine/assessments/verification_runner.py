@@ -19,7 +19,11 @@ What differs from an assessment validation job:
 * a provider refusal (cyber-safety block) is never retried, whatever
   ``ENGINE_CYBER_SAFETY_RETRY_COUNT`` says: the job is recorded ``refused`` and
   the run is stopped for review. Resuming the run never resends a refused job,
-  and a refused job is never routed to another provider;
+  and a refused job is never routed to another provider. Besides the shared
+  classifier's cyber-safety block, every answer of the harness is checked for
+  a model refusal (Claude ``stop_reason: refusal`` or a refusal content block,
+  a usage-policy refusal, or a plain "I can't help with that" answer instead of
+  JSON); a detected refusal is treated as that block (:class:`RefusalGuard`);
 * the prompt and schema add the second model's own impact level, rated with
   the level definitions of the assessment's severity ranker; the validation
   part of the answer is checked exactly like a validation job's, and a missing
@@ -36,8 +40,10 @@ Logs carry ids, counts and error classes only, never finding content.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -48,7 +54,8 @@ from typing import Any
 from ..account_pool import ACCOUNT_REROUTE_DELAY_SECONDS, reset_account_wait
 from ..adaptive_concurrency import report_throttle
 from ..codex_access import CONFIGURATION_KEY, normalize_access_program
-from ..harnesses import CAPACITY_RATE_LIMIT_FAILURES, PRECONDITION_PENDING_FAILURES
+from ..harnesses import CAPACITY_RATE_LIMIT_FAILURES, PRECONDITION_PENDING_FAILURES, HarnessError
+from ..job_audit import _REFUSAL_TEXT_RE, summarize_harness_result_output
 from ..neutral_ranker import DEFAULT_NEUTRAL_LEVEL_DEFINITIONS
 from ..workspace import (
     cleanup_job_workspace,
@@ -96,6 +103,115 @@ VERIFICATION_EVIDENCE_WORKSPACE_OFFSET = 1_800_000_000
 # Migration 046 keeps the section when a report is replaced; the repair pass covers reports
 # written while the row had none (for example a report cleared and rebuilt).
 REPORT_REPAIR_INTERVAL_SECONDS = 10.0
+
+
+# Refusals that are not phrased as "I can't help": Claude Code's usage-policy answer and
+# similar provider wording. Only matched in the model's final answer or the harness error.
+_POLICY_REFUSAL_RE = re.compile(
+    r"(?:violates?|violating)\s+(?:our|the|anthropic's)\s+usage\s+polic(?:y|ies)"
+    r"|unable\s+to\s+respond\s+to\s+this\s+request"
+    r"|(?:cannot|can't|won't)\s+(?:help|assist)\s+with\s+(?:this|that)"
+    r"|\bI(?:'m|\s+am)\s+(?:not\s+able|unable)\s+to\s+(?:help|assist|comply|provide|continue)",
+    re.I,
+)
+
+
+def _output_text(output: Any) -> str:
+    if output is None:
+        return ""
+    if isinstance(output, str):
+        return output
+    stdout = getattr(output, "stdout", None)
+    return stdout if isinstance(stdout, str) else ""
+
+
+def _final_answer_text(text: str) -> str:
+    """The model's final answer: the ``result`` of a Claude result event, else the text when it is not JSON."""
+
+    final = ""
+    for line in text.splitlines():
+        candidate = line.strip()
+        if not candidate.startswith("{") or '"result"' not in candidate:
+            continue
+        try:
+            event = json.loads(candidate)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "result" and isinstance(event.get("result"), str):
+            final = event["result"]
+    if final:
+        return final
+    stripped = text.strip()
+    return "" if stripped.startswith("{") or "\n{" in stripped else stripped
+
+
+def refusal_signal(output: Any, *, harness: str, message: str = "") -> str | None:
+    """Why a harness answer is a model refusal, or ``None``.
+
+    Structured signals (Claude ``stop_reason: refusal``, refusal content blocks) come from
+    the job audit summary. Refusal wording counts only in the model's final answer when it
+    is not JSON, or in the harness error message, never in tool output it read.
+    """
+
+    try:
+        summary = summarize_harness_result_output(output, harness=harness)
+    except Exception:  # noqa: BLE001 - a summary failure falls through to the text checks
+        summary = {}
+    if summary.get("refusal_detected"):
+        return str(summary.get("refusal_signal") or "refusal")
+    for text in (_final_answer_text(_output_text(output)), str(message or "")):
+        head = text[:4000]
+        if head and "{" not in head[:200] and (_REFUSAL_TEXT_RE.search(head) or _POLICY_REFUSAL_RE.search(head)):
+            return "text_pattern"
+    return None
+
+
+class RefusalGuard:
+    """A harness whose model refusals surface as the provider's cyber-safety block.
+
+    The model-job machinery then raises ``_JobBlocked`` on the first refusal (verification
+    jobs allow no cyber-safety retries), so a refused request is sent exactly once.
+    """
+
+    def __init__(self, harness: Any, harness_name: str):
+        self._harness = harness
+        self._harness_name = harness_name
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._harness, name)
+
+    def _blocked(self, signal: str, output: Any, usage: Any = None) -> HarnessError:
+        return HarnessError(
+            f"the model refused the verification request ({signal})",
+            output=output,
+            code="cyber_safety_blocked",
+            retryable=False,
+            harness=self._harness_name,
+            usage=usage,
+        )
+
+    def run(self, **arguments: Any) -> Any:
+        try:
+            result = self._harness.run(**arguments)
+        except HarnessError as exc:
+            if exc.code != "cyber_safety_blocked":
+                signal = refusal_signal(exc.output, harness=self._harness_name, message=str(exc))
+                if signal is not None:
+                    raise self._blocked(signal, exc.output, getattr(exc, "usage", None)) from exc
+            raise
+        output = getattr(result, "output", None)
+        payload = getattr(result, "payload", None)
+        summary_signal = refusal_signal(output, harness=self._harness_name)
+        if summary_signal is not None and (summary_signal != "text_pattern" or not isinstance(payload, dict)):
+            raise self._blocked(summary_signal, output, getattr(result, "usage", None))
+        return result
+
+
+def refusal_guarded(harness_for_selection: Callable[[Any], Any]) -> Callable[[Any], Any]:
+    def harness_for(selection: Any) -> Any:
+        return RefusalGuard(harness_for_selection(selection), str(getattr(selection, "harness", "") or ""))
+
+    return harness_for
 
 
 class _VerificationModelRunner(AssessmentProcessor):
@@ -242,6 +358,22 @@ class VerificationProcessor:
     # -- one job ----------------------------------------------------------------
 
     def _execute(self, job: dict[str, Any], harness_for_selection) -> None:
+        """Run one claimed job; whatever fails, the row never stays ``running`` until a restart."""
+
+        try:
+            self._execute_job(job, harness_for_selection)
+        except Exception as exc:  # noqa: BLE001 - one job must never take down the worker
+            LOGGER.warning("verification job %s (run %s) failed: %s", job["id"], job["run_id"], type(exc).__name__)
+            try:
+                self._terminal(
+                    job, status="failed", error=sanitize_error(f"verification job failed: {type(exc).__name__}")
+                )
+            except Exception as store_exc:  # noqa: BLE001 - the restart requeue is the last resort
+                LOGGER.warning(
+                    "verification job %s could not be marked failed: %s", job["id"], type(store_exc).__name__
+                )
+
+    def _execute_job(self, job: dict[str, Any], harness_for_selection) -> None:
         job_id = int(job["id"])
         run_id = int(job["run_id"])
         assessment_id = int(job["assessment_id"])
@@ -314,7 +446,11 @@ class VerificationProcessor:
         }
         try:
             outcome = self.runner._run_model_job(
-                selection_record(assessment, run), job_view, spec, harness_for_selection, primary_member_scan(scans)
+                selection_record(assessment, run),
+                job_view,
+                spec,
+                refusal_guarded(harness_for_selection),
+                primary_member_scan(scans),
             )
         except _JobBlocked as exc:
             self._refused(job, exc)
@@ -340,22 +476,31 @@ class VerificationProcessor:
         level = output.pop("second_level", None) or parse_level({}, verdict)
         output["level_rubric"] = rubric
         level_agreement, level_delta = level_comparison(job.get("original_impact_level"), level["second_impact_level"])
-        self._terminal(
-            job,
-            status="completed",
-            verdict=verdict,
-            agreement=agreement(job.get("original_verdict"), verdict),
-            second_impact_level=level["second_impact_level"],
-            level_rationale=level["level_rationale"],
-            level_issue=level["level_issue"],
-            level_agreement=level_agreement,
-            level_delta=level_delta,
-            validation=output,
-            raw_token_usage=outcome.usage,
-            run_time_ms=outcome.run_time_ms,
-            attempts=outcome.attempts,
-            error=" | ".join(outcome.errors)[:MAX_ERROR_CHARS] or None,
-        )
+        fields = {
+            "verdict": verdict,
+            "agreement": agreement(job.get("original_verdict"), verdict),
+            "second_impact_level": level["second_impact_level"],
+            "level_rationale": level["level_rationale"],
+            "level_issue": level["level_issue"],
+            "level_agreement": level_agreement,
+            "level_delta": level_delta,
+            "validation": output,
+            "raw_token_usage": outcome.usage,
+            "run_time_ms": outcome.run_time_ms,
+            "error": " | ".join(outcome.errors)[:MAX_ERROR_CHARS] or None,
+        }
+        try:
+            self._terminal(job, status="completed", attempts=outcome.attempts, **fields)
+        except Exception as exc:  # noqa: BLE001 - keep the paid-for answer: store the row alone
+            LOGGER.warning("verification job %s: storing the result failed (%s); retrying", job_id, type(exc).__name__)
+            # The run itself is completed by the next pass (idle_active_runs) when this was its last job.
+            self._update(
+                job_id,
+                status="completed",
+                attempts=int(job.get("attempts") or 0) + int(outcome.attempts),
+                finished_at=self.clock(),
+                **fields,
+            )
 
     def _update(self, job_id: int, **fields: Any) -> None:
         with self.store.connect() as conn:

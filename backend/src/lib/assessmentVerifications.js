@@ -205,12 +205,20 @@ export function primarySelection(assessment, storedProgram) {
   };
 }
 
-/** Whether the requested second model is the assessment's own (same provider, model and program). */
-export function sameAsPrimary(primary, { selection, accessProgram }) {
+function normalizedModelId(value) {
+  return String(value ?? '')
+    .trim()
+    .toLowerCase();
+}
+
+/**
+ * Whether the requested second model is the assessment's own. The provider or the model must
+ * differ: the same model under another access program is not an independent opinion.
+ */
+export function sameAsPrimary(primary, { selection }) {
   return (
-    primary.modelProvider === selection.modelProvider &&
-    primary.model === selection.model &&
-    (primary.accessProgram ?? null) === (accessProgram ?? null)
+    normalizedModelId(primary.modelProvider) === normalizedModelId(selection.modelProvider) &&
+    normalizedModelId(primary.model) === normalizedModelId(selection.model)
   );
 }
 
@@ -294,7 +302,8 @@ export function planVerificationRun({ assessment, primary, request, targets }) {
   if (sameAsPrimary(primary, request)) {
     return {
       kind: 'conflict',
-      error: 'Choose a second model that differs from the assessment model (provider, model or access program).',
+      error:
+        'Choose a second model that differs from the assessment model (provider or model; another access program is not enough).',
       preview,
     };
   }

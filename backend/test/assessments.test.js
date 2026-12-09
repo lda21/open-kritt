@@ -1434,3 +1434,18 @@ test('requirement and job listings paginate; job details include the prompt and 
     assert.deepEqual(detail.outputJson, { verdict: 'confirmed' });
   });
 });
+
+test('GET /api/assessments/:id/audit-events leaves verification jobs out unless asked for', async (t) => {
+  const calls = [];
+  stub(t, prisma.securityAssessment, 'findUnique', async () => ({ id: 1n }));
+  stub(t, prisma.jobAuditEvent, 'findMany', async (args) => {
+    calls.push(args.where);
+    return [];
+  });
+  await withServer(async (base) => {
+    assert.equal((await fetch(`${base}/api/assessments/1/audit-events`)).status, 200);
+    assert.equal((await fetch(`${base}/api/assessments/1/audit-events?jobKind=assessment_verification`)).status, 200);
+  });
+  assert.deepEqual(calls[0].jobKind, { not: 'assessment_verification' });
+  assert.equal(calls[1].jobKind, 'assessment_verification');
+});

@@ -66,13 +66,13 @@ export function selectablePrograms(catalog, form) {
   return (model?.accessPrograms || []).filter((program) => program !== 'standard');
 }
 
+/** The assessment's own model: same provider and model (another access program is not a second opinion). */
 export function sameAsAssessment(assessment, form) {
-  const primaryProgram = assessment?.configuration?.codexAccessProgram || '';
-  return (
-    form.modelProvider === assessment?.modelProvider &&
-    form.model === assessment?.model &&
-    (form.accessProgram || '') === primaryProgram
-  );
+  const norm = (value) =>
+    String(value ?? '')
+      .trim()
+      .toLowerCase();
+  return norm(form.modelProvider) === norm(assessment?.modelProvider) && norm(form.model) === norm(assessment?.model);
 }
 
 /** Problems that keep the dialog from previewing, or [] when the request can be sent. */
@@ -87,7 +87,7 @@ export function verificationFormErrors(form, assessment) {
     errors.push(`Max jobs must be a whole number from 1 to ${MAX_JOBS}.`);
   }
   if (form.modelProvider && form.model && sameAsAssessment(assessment, form)) {
-    errors.push('The second model must differ from the assessment model.');
+    errors.push('The second model must differ from the assessment model (another access program is not enough).');
   }
   return errors;
 }

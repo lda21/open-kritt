@@ -175,10 +175,16 @@ test('the second model must differ from the assessment model', () => {
     sameAsPrimary(primary, { selection: { model: 'm', modelProvider: 'codex' }, accessProgram: 'daybreak_blue' }),
     true
   );
+  // Another access program alone is not an independent opinion; names are compared normalized.
   assert.equal(
     sameAsPrimary(primary, { selection: { model: 'm', modelProvider: 'codex' }, accessProgram: null }),
-    false
+    true
   );
+  assert.equal(
+    sameAsPrimary(primary, { selection: { model: ' M ', modelProvider: 'Codex' }, accessProgram: 'daybreak_red' }),
+    true
+  );
+  assert.equal(sameAsPrimary(primary, { selection: { model: 'm', modelProvider: 'claude' } }), false);
   assert.equal(
     sameAsPrimary(primary, { selection: { model: 'm2', modelProvider: 'codex' }, accessProgram: 'daybreak_blue' }),
     false
@@ -267,7 +273,7 @@ test('create is refused for a changed count, too many findings, the same model o
   }
 });
 
-test('the same model with a different access program counts as a second model', async () => {
+test('the same model with a different access program is not a second model', async () => {
   const db = fakeDb({ configuration: { codex_access_program: 'daybreak_red' } });
   db.modelCatalog.rows.push({
     provider: 'codex',
@@ -282,9 +288,10 @@ test('the same model with a different access program counts as a second model', 
     { ...PRIMARY, accessProgram: 'daybreak_blue', confirmCount: 4 },
     { assertAvailable: async (selection) => checked.push(selection) }
   );
-  assert.equal(result.kind, 'ok');
-  assert.equal(result.run.accessProgram, 'daybreak_blue');
-  assert.equal(checked.length, 1);
+  assert.equal(result.kind, 'conflict');
+  assert.match(result.error, /another access program is not enough/);
+  assert.equal(checked.length, 0);
+  assert.equal(db.assessmentVerificationRun.rows.length, 0);
 });
 
 test('the access program is checked against the catalog and fails closed', async () => {

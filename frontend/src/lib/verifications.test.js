@@ -43,7 +43,7 @@ describe('verification form', () => {
     expect(verificationFormErrors(form, ASSESSMENT)).toContain('Choose the provider of the second model.');
   });
 
-  it('refuses the assessment model and accepts it with a different access program', () => {
+  it('refuses the assessment model, also under another access program', () => {
     const same = {
       ...initialVerificationForm(),
       modelProvider: 'codex',
@@ -52,9 +52,11 @@ describe('verification form', () => {
     };
     expect(sameAsAssessment(ASSESSMENT, same)).toBe(true);
     expect(verificationFormErrors(same, ASSESSMENT)).toContain(
-      'The second model must differ from the assessment model.'
+      'The second model must differ from the assessment model (another access program is not enough).'
     );
-    expect(verificationFormErrors({ ...same, accessProgram: 'daybreak_red' }, ASSESSMENT)).toEqual([]);
+    expect(sameAsAssessment(ASSESSMENT, { ...same, accessProgram: 'daybreak_red' })).toBe(true);
+    expect(sameAsAssessment(ASSESSMENT, { ...same, model: ' Primary-Model ' })).toBe(true);
+    expect(sameAsAssessment(ASSESSMENT, { ...same, modelProvider: 'claude' })).toBe(false);
   });
 
   it('validates the filter and the job limit', () => {
