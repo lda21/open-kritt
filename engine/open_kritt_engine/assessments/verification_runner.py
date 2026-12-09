@@ -102,8 +102,9 @@ VERIFICATION_STAGE = "verification"
 VERIFICATION_JOB_WORKSPACE_OFFSET = 1_600_000_000
 VERIFICATION_EVIDENCE_WORKSPACE_OFFSET = 1_800_000_000
 # Migration 046 keeps the section when a report is replaced; the repair pass covers reports
-# written while the row had none (for example a report cleared and rebuilt).
-REPORT_REPAIR_INTERVAL_SECONDS = 10.0
+# written while the row had none (for example a report cleared and rebuilt). It is a safety net,
+# driven from the runs table (only assessments that have a run are looked at).
+REPORT_REPAIR_INTERVAL_SECONDS = 30.0
 # Credential-lock contention (many Claude jobs preparing credentials at once) is transient: the
 # job goes back to the queue after a short, per-job staggered delay, a bounded number of times,
 # without counting as an attempt. Counted per engine process (a restart starts the count again).
@@ -334,6 +335,9 @@ class VerificationProcessor:
         self._evidence: dict[int, EvidenceRoot] = {}
         self._evidence_lock = threading.Lock()
         self._last_repair: float | None = None
+        # run id -> (level definitions, rubric): the ranker is resolved once per run, not per job.
+        self._level_definitions: dict[int, tuple[str, dict[str, Any]]] = {}
+        self._level_definitions_lock = threading.Lock()
         # job id -> credential-busy deferrals in this process (see MAX_CREDENTIAL_BUSY_DEFERRALS)
         self._credential_busy: dict[int, int] = {}
         self._credential_busy_lock = threading.Lock()
@@ -402,7 +406,7 @@ class VerificationProcessor:
                 if assessment
                 else []
             )
-            definitions, rubric = level_definitions(self.assessment_store, conn, assessment) if assessment else ("", {})
+            definitions, rubric = self._run_level_definitions(conn, run_id, assessment) if assessment else ("", {})
         if run is None or assessment is None:
             return  # deleted meanwhile (the rows cascade)
         if run["status"] not in ("pending", "running"):
@@ -522,6 +526,22 @@ class VerificationProcessor:
                 finished_at=self.clock(),
                 **fields,
             )
+
+    def _run_level_definitions(self, conn, run_id: int, assessment: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        """The level definitions of the run, resolved on its first job and kept until the run is released.
+
+        A fallback because the ranker could not be read is not kept: the next job tries again.
+        """
+
+        with self._level_definitions_lock:
+            cached = self._level_definitions.get(run_id)
+        if cached is not None:
+            return cached
+        definitions, rubric = level_definitions(self.assessment_store, conn, assessment)
+        if not str(rubric.get("source") or "").startswith("default (ranker unavailable"):
+            with self._level_definitions_lock:
+                self._level_definitions.setdefault(run_id, (definitions, rubric))
+        return definitions, rubric
 
     def _update(self, job_id: int, **fields: Any) -> None:
         with self.store.connect() as conn:
@@ -806,5 +826,7 @@ class VerificationProcessor:
     def _release_evidence(self, run_id: int) -> None:
         with self._evidence_lock:
             self._evidence.pop(run_id, None)
+        with self._level_definitions_lock:
+            self._level_definitions.pop(run_id, None)
         if self.data_dir:
             cleanup_job_workspace(self.data_dir, VERIFICATION_EVIDENCE_WORKSPACE_OFFSET + run_id)

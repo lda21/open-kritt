@@ -1135,3 +1135,82 @@ def test_other_credential_errors_still_fail_the_job(database, repo, tmp_path):
     assert verifier.process_once(lambda selection: VerifyHarness()) is True
     (row,) = verification_rows(db, run_id)
     assert row["status"] == "failed" and "ClaudeCredentialError" in row["error"]
+
+
+# -- reviewer follow-ups: repair pass and per-run level definitions -------------------------------
+
+
+def test_the_repair_pass_reads_only_assessments_with_a_run_and_a_report_missing_the_section(database):
+    from psycopg.types.json import Jsonb
+
+    from open_kritt_engine.assessments.verification_runner import REPORT_REPAIR_INTERVAL_SECONDS
+
+    assert REPORT_REPAIR_INTERVAL_SECONDS >= 30
+    db, created = database
+    with_run, _ = seed_completed(db, created)
+    without_run, _ = seed_completed(db, created)
+    create_run(db, with_run)
+    store = PostgresVerificationStore(db)
+    with db.connect() as conn:
+        missing = store.assessments_missing_report_section(conn, limit=1000)
+        assert with_run in missing and without_run not in missing
+        store.store_report_section(conn, with_run, {"generated_at": "2026-01-01T00:00:00.000000Z"})
+        conn.execute("UPDATE public.security_assessments SET report = %s WHERE id = %s", (Jsonb({}), without_run))
+        missing = store.assessments_missing_report_section(conn, limit=1000)
+        assert with_run not in missing and without_run not in missing
+        conn.rollback()
+
+
+def test_the_ranker_is_resolved_once_per_run_not_per_job(database, repo, tmp_path, monkeypatch):
+    from open_kritt_engine.assessments import verification_runner
+
+    db, created = database
+    assessment_id, ids = seed_completed(db, created)
+    first = create_run(
+        db, assessment_id, run_filter={"impact_levels": ["critical", "high"], "verdicts": list(DEFAULT_VERDICTS)}
+    )
+    assert len(verification_rows(db, first)) > 2
+    calls = []
+    original = verification_runner.level_definitions
+
+    def counting(assessment_store, conn, assessment):
+        calls.append(int(assessment["id"]))
+        return original(assessment_store, conn, assessment)
+
+    monkeypatch.setattr(verification_runner, "level_definitions", counting)
+    verifier = make_verifier(db, repo, tmp_path)
+    harness = VerifyHarness()
+    run_verifier(verifier, db, [first], harness, workers=1)
+    assert run_row(db, first)["status"] == "completed"
+    assert calls == [assessment_id]
+    assert all("<level_definitions>" in call["prompt"] for call in harness.calls)
+    # Released with the run: a new run resolves the ranker again (it may have changed since).
+    assert verifier._level_definitions == {}
+    second = create_run(db, assessment_id, run_filter={"impact_levels": ["medium"], "verdicts": ["confirmed"]})
+    run_verifier(verifier, db, [second], harness, workers=1)
+    assert calls == [assessment_id, assessment_id]
+
+
+def test_a_ranker_that_could_not_be_read_is_not_cached_for_the_run(database, repo, tmp_path, monkeypatch):
+    from open_kritt_engine.assessments import verification_runner
+
+    db, created = database
+    assessment_id, ids = seed_completed(db, created)
+    run_id = create_run(
+        db, assessment_id, run_filter={"impact_levels": ["critical", "high"], "verdicts": list(DEFAULT_VERDICTS)}
+    )
+    calls = []
+    original = verification_runner.level_definitions
+
+    def flaky(assessment_store, conn, assessment):
+        calls.append(1)
+        if len(calls) == 1:
+            text, _info = original(assessment_store, conn, assessment)
+            return text, {"source": "default (ranker unavailable: OperationalError)"}
+        return original(assessment_store, conn, assessment)
+
+    monkeypatch.setattr(verification_runner, "level_definitions", flaky)
+    run_verifier(make_verifier(db, repo, tmp_path), db, [run_id], VerifyHarness(), workers=1)
+    assert len(calls) == 2
+    rubrics = [row["validation"]["level_rubric"]["source"] for row in verification_rows(db, run_id)]
+    assert rubrics[0].startswith("default (ranker unavailable") and len(set(rubrics[1:])) == 1

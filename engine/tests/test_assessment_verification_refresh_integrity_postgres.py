@@ -95,7 +95,9 @@ def _verification_state(db, assessment_id):
 
 
 def test_a_refresh_with_verification_rows_passes_the_integrity_check_and_keeps_the_section(
-    database, repo, tmp_path  # noqa: F811
+    database,
+    repo,
+    tmp_path,  # noqa: F811
 ):
     from test_assessment_plan_extension_postgres import run_workers as run_assessment_workers
     from test_assessment_refresh_postgres import INITIAL, insert_vulnerabilities, request_refresh, vulnerability_answer
@@ -204,7 +206,9 @@ def _insert_job(conn, assessment_id, stage, target_key, target, status="pending"
 
 
 def test_verification_claims_are_independent_of_the_round_scoped_assessment_claim(
-    database, repo, tmp_path  # noqa: F811
+    database,
+    repo,
+    tmp_path,  # noqa: F811
 ):
     """(c) Both queues inside one active refresh round: neither claim sees the other's jobs."""
 
