@@ -189,6 +189,7 @@ def test_a_refresh_that_keeps_its_findings_records_a_passed_check(repo, tmp_path
     assert integrity["ranked_now"] == ranked_before + 1
     stored = assessment["configuration"]["refreshes"][0]
     assert stored["state"] == "completed" and stored["integrity"]["passed"] is True
+    assert "  - Integrity check passed: " in assessment["report_markdown"]
     # The snapshot is dropped once the round is complete; what it collected stays.
     output = collect_job(store, 1)["output_json"]
     assert SNAPSHOT_KEY not in output and output["new_finding_ids"]

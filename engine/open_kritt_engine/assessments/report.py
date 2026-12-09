@@ -851,6 +851,15 @@ def render_refreshes_markdown(refreshes: list[dict[str, Any]]) -> list[str]:
             f"({md_cell(requirements.get('affected_section_ids') or [])}). "
             "Earlier verdicts, ranks and section results were kept."
         )
+        integrity = item.get("integrity") if isinstance(item.get("integrity"), dict) else None
+        if integrity and integrity.get("checked"):
+            lines.append(
+                f"  - Integrity check {'passed' if integrity.get('passed') else 'FAILED'}: "
+                f"{int(integrity.get('findings_before') or 0)} finding(s) held before the refresh compared, "
+                f"{int(integrity.get('violations') or 0)} changed or lost without being a target of the refresh."
+            )
+        elif integrity:
+            lines.append(f"  - Integrity check not run: {md_cell(integrity.get('reason'))}")
         for stage, entry in stages.items():
             unprocessed = [
                 *(entry.get("skipped_finding_ids") or []),
