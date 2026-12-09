@@ -27,13 +27,19 @@ RUN_COLUMNS = (
 JOB_COLUMNS = (
     "id, run_id, assessment_id, finding_id, provider, model, access_program, original_verdict, "
     "original_impact_level, original_cwe, status, verdict, agreement, validation, attempts, available_at, "
-    "rate_limit_deferrals, prompt_sha256, error, raw_token_usage, run_time_ms, harness, started_at, finished_at"
+    "rate_limit_deferrals, prompt_sha256, error, raw_token_usage, run_time_ms, harness, started_at, finished_at, "
+    "second_impact_level, level_rationale, level_agreement, level_delta, level_issue"
 )
 JOB_UPDATE_FIELDS = frozenset(
     {
         "status",
         "verdict",
         "agreement",
+        "second_impact_level",
+        "level_rationale",
+        "level_agreement",
+        "level_delta",
+        "level_issue",
         "validation",
         "attempts",
         "available_at",
@@ -334,17 +340,38 @@ class PostgresVerificationStore:
 
     # -- report -----------------------------------------------------------------
 
-    def store_report_section(self, conn, assessment_id: int, section: dict[str, Any]) -> bool:
-        """Set ``report.verifications``; every other report key is left as it is. No-op without a report."""
+    def store_report_section(
+        self, conn, assessment_id: int, section: dict[str, Any], *, only_if_missing: bool = False
+    ) -> bool:
+        """Set ``report.verifications``; every other report key is left as it is. No-op without a report.
+
+        One atomic ``jsonb_set`` on the row as it is when the update runs (no read-modify-write of the
+        report), so a newer report written meanwhile keeps all its other keys. A section is never
+        replaced by one generated earlier (``generated_at``), and ``only_if_missing`` (the repair pass)
+        writes only where the key is absent.
+        """
 
         row = conn.execute(
             """
             UPDATE public.security_assessments
-            SET report = jsonb_set(report, ARRAY[%s]::text[], %s::jsonb, true)
-            WHERE id = %s AND report IS NOT NULL AND jsonb_typeof(report) = 'object'
+            SET report = jsonb_set(report, ARRAY[%(key)s]::text[], %(section)s::jsonb, true)
+            WHERE id = %(id)s AND report IS NOT NULL AND jsonb_typeof(report) = 'object'
+              AND (
+                NOT (report ? %(key)s)
+                OR (
+                  NOT %(only_if_missing)s
+                  AND COALESCE(report -> %(key)s ->> 'generated_at', '') <= COALESCE(%(generated_at)s, '')
+                )
+              )
             RETURNING id
             """,
-            (REPORT_KEY, Jsonb(section), assessment_id),
+            {
+                "key": REPORT_KEY,
+                "section": Jsonb(section),
+                "id": assessment_id,
+                "only_if_missing": only_if_missing,
+                "generated_at": section.get("generated_at"),
+            },
         ).fetchone()
         return row is not None
 

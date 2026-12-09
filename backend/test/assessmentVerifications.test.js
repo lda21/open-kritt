@@ -415,3 +415,74 @@ test('results serialize with an agreement flag and no prompt in lists', () => {
   });
   assert.throws(() => parseVerificationQuery(8n, { agreement: 'maybe' }), ValidationError);
 });
+
+test('results carry the second impact level and can be filtered by level agreement', () => {
+  const item = serializeFindingVerification({
+    id: 3n,
+    runId: 2n,
+    assessmentId: 8n,
+    findingId: 1n,
+    status: 'completed',
+    originalImpactLevel: 'medium',
+    secondImpactLevel: 'critical',
+    levelAgreement: 'higher',
+    levelDelta: 2,
+    levelRationale: 'Unauthenticated.',
+    levelIssue: null,
+  });
+  assert.deepEqual(
+    [item.secondImpactLevel, item.levelAgreement, item.levelDelta, item.levelRationale, item.levelIssue],
+    ['critical', 'higher', 2, 'Unauthenticated.', null]
+  );
+  assert.deepEqual(parseVerificationQuery(8n, { levelAgreement: 'lower' }), {
+    assessmentId: 8n,
+    levelAgreement: 'lower',
+  });
+  assert.deepEqual(parseVerificationQuery(8n, { levelAgreement: 'differs' }).levelAgreement, {
+    in: ['higher', 'lower'],
+  });
+  assert.equal(parseVerificationQuery(8n, { levelAgreement: 'n/a' }).levelAgreement, 'n/a');
+  assert.throws(() => parseVerificationQuery(8n, { levelAgreement: 'bigger' }), ValidationError);
+});
+
+test('run progress counts level agreement and the original x second level matrix', () => {
+  const group = (status, levelAgreement, originalImpactLevel, secondImpactLevel, n) => ({
+    status,
+    agreement: 'agree',
+    levelAgreement,
+    originalImpactLevel,
+    secondImpactLevel,
+    _count: { _all: n },
+  });
+  const progress = runProgress([
+    group('completed', 'same', 'critical', 'critical', 2),
+    group('completed', 'lower', 'critical', 'high', 1),
+    group('completed', 'higher', 'medium', 'critical', 1),
+    group('completed', 'n/a', 'high', null, 3),
+    group('completed', 'n/a', null, 'low', 1),
+    group('pending', null, 'high', null, 4),
+  ]);
+  assert.deepEqual(progress.byLevelAgreement, { same: 2, higher: 1, lower: 1, 'n/a': 4 });
+  assert.deepEqual(progress.levelMatrix, {
+    critical: { critical: 2, high: 1 },
+    medium: { critical: 1 },
+    high: { none: 3 },
+    unrated: { low: 1 },
+  });
+  assert.equal(progress.open, 4);
+});
+
+test('a run may verify up to 3000 findings, still with a confirmed count', () => {
+  assert.equal(MAX_VERIFICATION_JOBS, 3000);
+  const request = validateVerificationRequest(
+    { ...SECOND, maxJobs: 3000, confirmCount: 2200 },
+    { requireConfirmCount: true }
+  );
+  assert.equal(request.maxJobs, 3000);
+  assert.equal(request.confirmCount, 2200);
+  assert.throws(() => validateVerificationRequest({ ...SECOND, maxJobs: 3001 }), ValidationError);
+  assert.throws(
+    () => validateVerificationRequest({ ...SECOND, maxJobs: 3000 }, { requireConfirmCount: true }),
+    ValidationError
+  );
+});

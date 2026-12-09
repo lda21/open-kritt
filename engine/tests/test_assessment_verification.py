@@ -12,17 +12,24 @@ from open_kritt_engine.assessments.processor import ASSESSMENT_WORKSPACE_ID_OFFS
 from open_kritt_engine.assessments.verification import (
     DEFAULT_IMPACT_LEVELS,
     DEFAULT_VERDICTS,
+    MAX_JOBS,
     agreement,
     finding_entry,
     is_major_disagreement,
+    level_comparison,
+    level_instructions,
     normalize_filter,
+    parse_level,
     report_section,
+    split_level_fields,
     summarize,
+    verification_schema,
 )
 from open_kritt_engine.assessments.verification_runner import (
     VERIFICATION_EVIDENCE_WORKSPACE_OFFSET,
     VERIFICATION_JOB_WORKSPACE_OFFSET,
     _VerificationModelRunner,
+    level_definitions,
     selection_problem,
     selection_record,
 )
@@ -284,3 +291,160 @@ def test_fake_stores_get_no_default_verifier(tmp_path):
     hook = AssessmentScheduler(FakeWorker(tmp_path), store=FakeStore(), processor=FakeProcessor())
     assert hook.verifier is None and hook.verification_capacity() == 0
     assert hook.run_verification_once(0) is False
+
+
+# -- the second model's impact level -----------------------------------------------------------
+
+
+def test_the_verification_schema_extends_the_validation_contract_which_stays_unchanged():
+    from open_kritt_engine.assessments.validation import validation_schema
+
+    primary = validation_schema()
+    schema = verification_schema()
+    assert "assessed_impact_level" not in primary["properties"] and "level_rationale" not in primary["properties"]
+    assert schema["properties"]["assessed_impact_level"]["enum"] == [
+        "critical",
+        "high",
+        "medium",
+        "low",
+        "informational",
+        "none",
+    ]
+    assert set(schema["required"]) == set(primary["required"]) | {"assessed_impact_level", "level_rationale"}
+    assert {key: schema["properties"][key] for key in primary["properties"]} == primary["properties"]
+    assert schema["additionalProperties"] is False
+    assert validation_schema() == primary  # not mutated
+
+
+def test_level_fields_are_split_from_the_strictly_checked_validation_part():
+    rest, level = split_level_fields({"verdict": "confirmed", "assessed_impact_level": "high", "level_rationale": "x"})
+    assert rest == {"verdict": "confirmed"}
+    assert level == {"assessed_impact_level": "high", "level_rationale": "x"}
+    assert split_level_fields(["not", "a", "dict"]) == (["not", "a", "dict"], {})
+
+
+@pytest.mark.parametrize(
+    ("raw", "verdict", "level", "issue"),
+    [
+        ({"assessed_impact_level": "high", "level_rationale": " Reachable. "}, "confirmed", "high", None),
+        ({"assessed_impact_level": "Critical", "level_rationale": ""}, "confirmed", "critical", None),
+        ({"assessed_impact_level": "none", "level_rationale": ""}, "false_positive", None, "not rated"),
+        ({"assessed_impact_level": "none", "level_rationale": ""}, "confirmed", None, "gave no level"),
+        ({"assessed_impact_level": "severe", "level_rationale": "x"}, "confirmed", None, "invalid"),
+        ({"assessed_impact_level": 3}, "confirmed", None, "invalid"),
+        ({}, "confirmed", None, "returned no"),
+    ],
+)
+def test_a_missing_or_invalid_level_is_none_with_a_reason(raw, verdict, level, issue):
+    parsed = parse_level(raw, verdict)
+    assert parsed["second_impact_level"] == level
+    if issue is None:
+        assert parsed["level_issue"] is None
+    else:
+        assert issue in parsed["level_issue"]
+    if raw.get("level_rationale", "").strip():
+        assert parsed["level_rationale"] == raw["level_rationale"].strip()
+
+
+def test_the_level_rationale_is_bounded():
+    assert (
+        len(
+            parse_level({"assessed_impact_level": "low", "level_rationale": "y" * 9000}, "confirmed")["level_rationale"]
+        )
+        == 2000
+    )
+
+
+@pytest.mark.parametrize(
+    ("original", "second", "expected"),
+    [
+        ("high", "high", ("same", 0)),
+        ("medium", "critical", ("higher", 2)),
+        ("critical", "informational", ("lower", -4)),
+        ("critical", "high", ("lower", -1)),
+        (None, "high", ("n/a", None)),
+        ("high", None, ("n/a", None)),
+        ("unrated", "low", ("n/a", None)),
+    ],
+)
+def test_level_comparison(original, second, expected):
+    assert level_comparison(original, second) == expected
+
+
+def test_the_level_prompt_uses_the_given_definitions_verbatim():
+    text = level_instructions("  - Critical: the house definition.\n")
+    assert "<level_definitions>\n- Critical: the house definition.\n</level_definitions>" in text
+    assert "assessed_impact_level" in text and "level_rationale" in text
+
+
+def test_level_definitions_come_from_the_ranker_and_fall_back_to_the_ranker_default():
+    from open_kritt_engine.neutral_ranker import DEFAULT_NEUTRAL_LEVEL_DEFINITIONS
+
+    assessment = {"id": 4, "configuration": {"severity_ranker_id": 9}}
+
+    class Store:
+        def __init__(self, ranker):
+            self.ranker = ranker
+
+        def load_severity_ranker(self, conn, ranker_id):
+            return self.ranker
+
+        def load_jobs(self, conn, assessment_id, stage):
+            return []
+
+    text, info = level_definitions(
+        Store({"id": 9, "name": "House", "content": "HOUSE LEVELS", "scoring": "definitions"}), None, assessment
+    )
+    assert text == "HOUSE LEVELS" and info == {
+        "source": "ranker",
+        "ranker_id": 9,
+        "ranker_name": "House",
+        "scoring": "definitions",
+    }
+    # The configured ranker was deleted: the ranking stage would fail; the level uses the default definitions.
+    text, info = level_definitions(Store(None), None, assessment)
+    assert (
+        text == DEFAULT_NEUTRAL_LEVEL_DEFINITIONS and info["source"].startswith("default") and info["ranker_id"] is None
+    )
+    text, info = level_definitions(
+        Store({"id": 1, "name": "Empty", "content": " "}), None, {"id": 4, "configuration": {}}
+    )
+    assert text == DEFAULT_NEUTRAL_LEVEL_DEFINITIONS and info["source"] == "default"
+
+
+def test_the_summary_counts_level_agreement_and_the_level_matrix():
+    def row(level, second, agreement_value, status="completed"):
+        return {
+            "status": status,
+            "original_impact_level": level,
+            "original_verdict": "confirmed",
+            "verdict": "confirmed",
+            "agreement": "agree",
+            "second_impact_level": second,
+            "level_agreement": agreement_value,
+        }
+
+    summary = summarize(
+        [
+            row("critical", "critical", "same"),
+            row("critical", "high", "lower"),
+            row("high", "critical", "higher"),
+            row("high", None, "n/a"),
+            row(None, "low", "n/a"),
+            row("high", None, None, status="pending"),
+        ]
+    )
+    assert summary["by_level_agreement"] == {"same": 1, "higher": 1, "lower": 1, "n/a": 2}
+    assert summary["level_matrix"] == {
+        "critical": {"critical": 1, "high": 1},
+        "high": {"critical": 1, "none": 1},
+        "unrated": {"low": 1},
+    }
+    section = report_section([], [{**row("medium", "high", "higher"), "run_id": 1, "finding_id": 2, "level_delta": 1}])
+    assert section["summary"]["by_level_agreement"]["higher"] == 1
+    assert section["findings"][0]["second_impact_level"] == "high"
+    assert section["findings"][0]["level_agreement"] == "higher" and section["findings"][0]["level_delta"] == 1
+
+
+def test_a_run_may_verify_up_to_3000_findings():
+    assert MAX_JOBS == 3000

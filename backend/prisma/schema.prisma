@@ -622,11 +622,17 @@ model AssessmentFindingVerification {
   finishedAt          DateTime? @map("finished_at") @db.Timestamptz(6)
   createdAt           DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt           DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  secondImpactLevel   String?   @map("second_impact_level")
+  levelRationale      String?   @map("level_rationale")
+  levelAgreement      String?   @map("level_agreement")
+  levelDelta          Int?      @map("level_delta")
+  levelIssue          String?   @map("level_issue")
 
   @@unique([runId, findingId], map: "assessment_finding_verifications_target")
   @@index([status, availableAt, id], map: "assessment_finding_verifications_queue_idx")
   @@index([runId, id], map: "assessment_finding_verifications_run_idx")
   @@index([assessmentId, findingId, id], map: "assessment_finding_verifications_finding_idx")
+  @@index([assessmentId, levelAgreement, id], map: "assessment_finding_verifications_level_agreement_idx")
   @@map("assessment_finding_verifications")
   @@schema("workflows")
 }

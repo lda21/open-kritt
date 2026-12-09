@@ -53,6 +53,11 @@ const VERIFICATION_LIST_SELECT = Object.freeze({
   status: true,
   verdict: true,
   agreement: true,
+  secondImpactLevel: true,
+  levelRationale: true,
+  levelAgreement: true,
+  levelDelta: true,
+  levelIssue: true,
   validation: true,
   attempts: true,
   availableAt: true,
@@ -178,7 +183,7 @@ export async function applyRunAction(tx, assessmentId, runId, body, { assertAvai
 async function progressFor(runIds) {
   if (!runIds.length) return new Map();
   const groups = await prisma.assessmentFindingVerification.groupBy({
-    by: ['runId', 'status', 'agreement'],
+    by: ['runId', 'status', 'agreement', 'originalImpactLevel', 'secondImpactLevel', 'levelAgreement'],
     where: { runId: { in: runIds } },
     _count: { _all: true },
   });

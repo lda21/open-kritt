@@ -10,7 +10,11 @@ model is a stub; no network is used. The tests check that:
 * the access program is fail closed and never taken from the assessment;
 * a provider refusal is recorded once and never resent or re-routed;
 * a run resumes after an engine restart without rerunning completed jobs;
-* verification jobs run concurrently, also while the assessment is refreshed.
+* verification jobs run concurrently, also while the assessment is refreshed;
+* the second model's impact level is stored next to the verdict (rated with the
+  ranker's level definitions), and a missing or invalid level never fails it;
+* report.verifications survives a report replacement and is never replaced by an
+  older section.
 
 Skipped unless ``OPENKRITT_TEST_DATABASE_URL`` points at a database with the
 ``database/init`` migrations applied. Every row the tests create is deleted afterwards.
@@ -32,6 +36,7 @@ from test_assessment_processor import APP_SOURCE, contract_finding, validation_p
 from open_kritt_engine.assessments.catalog import load_catalog
 from open_kritt_engine.assessments.db import PostgresAssessmentStore
 from open_kritt_engine.assessments.processor import CYBER_SAFETY_BLOCK_MARKER
+from open_kritt_engine.assessments.verification import DEFAULT_VERDICTS
 from open_kritt_engine.assessments.verification_runner import VerificationProcessor
 from open_kritt_engine.assessments.verification_store import (
     PostgresVerificationStore,
@@ -179,8 +184,10 @@ def seed_completed(db, created, *, configuration=None):
 class VerifyHarness:
     """Thread-safe stub second model: a verdict per title, optional refusals, limits and a delay."""
 
-    def __init__(self, verdicts=None, *, refuse=(), errors=None, delay=0.0):
+    def __init__(self, verdicts=None, *, refuse=(), errors=None, delay=0.0, levels=None):
         self.lock = threading.Lock()
+        # title -> level fields added to the answer (a title without an entry answers without them)
+        self.levels = dict(levels or {})
         self.calls: list[dict] = []
         self.verdicts = verdicts or {}
         self.refuse = tuple(refuse)
@@ -192,7 +199,9 @@ class VerifyHarness:
     def run(self, *, prompt, schema, repo_dir, model, thinking_effort, env, runner_image=None, **_):
         title = next((name for name, *_rest in FINDINGS if f'"title":"{name}"' in prompt), None)
         with self.lock:
-            self.calls.append({"stage": stage_of(prompt), "title": title, "prompt": prompt, "env": dict(env)})
+            self.calls.append(
+                {"stage": stage_of(prompt), "title": title, "prompt": prompt, "env": dict(env), "schema": schema}
+            )
             self.active += 1
             self.max_active = max(self.max_active, self.active)
         try:
@@ -203,7 +212,8 @@ class VerifyHarness:
             error = self.errors.get(title)
             if error is not None:
                 raise error
-            return FakeResult(payload=validation_payload(self.verdicts.get(title, "confirmed")), usage={"input": 1})
+            payload = {**validation_payload(self.verdicts.get(title, "confirmed")), **self.levels.get(title, {})}
+            return FakeResult(payload=payload, usage={"input": 1})
         finally:
             with self.lock:
                 self.active -= 1
@@ -691,3 +701,157 @@ def test_a_refresh_while_a_run_is_active_is_safe(database, repo, tmp_path):
     assert stored["refreshes"][0]["state"] == "completed"
     assert stored["verifications"]["runs"][0]["id"] == run_id
     assert len(stored["verifications"]["findings"]) == INITIAL
+
+
+# -- the second model's impact level ---------------------------------------------------------
+
+
+def level_answer(level, rationale="Rated against the house definitions."):
+    return {"assessed_impact_level": level, "level_rationale": rationale}
+
+
+def test_the_second_model_rates_the_level_with_the_ranker_definitions(database, repo, tmp_path):
+    db, created = database
+    with db.connect() as conn:
+        ranker_id = conn.execute(
+            """
+            INSERT INTO public.severity_rankers (name, content, mode, scoring)
+            VALUES ('House levels', '- Critical: HOUSE-RUBRIC-CRITICAL.\n- High: HOUSE-RUBRIC-HIGH.', 'neutral',
+                    'definitions')
+            RETURNING id
+            """
+        ).fetchone()["id"]
+    assessment_id, ids = seed_completed(db, created, configuration={"job_limit": 300, "severity_ranker_id": ranker_id})
+    before = primary_snapshot(db, assessment_id)
+    run_id = create_run(
+        db,
+        assessment_id,
+        run_filter={"impact_levels": ["critical", "high", "medium", "unrated"], "verdicts": list(DEFAULT_VERDICTS)},
+    )
+    harness = VerifyHarness(
+        {"Bravo": "false_positive"},
+        levels={
+            "Hotel": level_answer("high"),
+            "Alpha": level_answer("critical"),
+            "Bravo": level_answer("none", ""),
+            # Foxtrot answers without level fields.
+            "Delta": level_answer("critical"),
+            "Golf": level_answer("severe"),
+        },
+    )
+    run_verifier(make_verifier(db, repo, tmp_path), db, [run_id], harness)
+
+    # The primary result is untouched: levels, severities, ranks, verdicts and the report.
+    assert primary_snapshot(db, assessment_id) == before
+    rows = {row["finding_id"]: row for row in verification_rows(db, run_id)}
+    by_title = {title: rows[ids[title]] for title in ("Hotel", "Alpha", "Bravo", "Foxtrot", "Delta", "Golf")}
+    assert len(rows) == 6 and all(row["status"] == "completed" for row in rows.values())
+    got = {
+        title: (row["second_impact_level"], row["level_agreement"], row["level_delta"])
+        for title, row in by_title.items()
+    }
+    assert got == {
+        "Hotel": ("high", "lower", -1),
+        "Alpha": ("critical", "same", 0),
+        "Bravo": (None, "n/a", None),
+        "Foxtrot": (None, "n/a", None),
+        "Delta": ("critical", "higher", 2),
+        "Golf": (None, "n/a", None),
+    }
+    # A missing or invalid level never fails the verdict part.
+    assert by_title["Bravo"]["verdict"] == "false_positive" and "not rated" in by_title["Bravo"]["level_issue"]
+    assert by_title["Foxtrot"]["verdict"] == "confirmed" and "returned no" in by_title["Foxtrot"]["level_issue"]
+    assert by_title["Golf"]["verdict"] == "confirmed" and "invalid" in by_title["Golf"]["level_issue"]
+    assert by_title["Hotel"]["level_rationale"] == "Rated against the house definitions."
+    assert by_title["Hotel"]["level_issue"] is None
+    assert "assessed_impact_level" not in by_title["Hotel"]["validation"]
+    assert by_title["Hotel"]["validation"]["level_rubric"] == {
+        "source": "ranker",
+        "ranker_id": ranker_id,
+        "ranker_name": "House levels",
+        "scoring": "definitions",
+    }
+
+    # One call per finding: the ranker's definitions are in the prompt and the level is in the schema.
+    assert sorted(harness.titles()) == sorted(by_title)
+    for call in harness.calls:
+        assert "HOUSE-RUBRIC-CRITICAL" in call["prompt"] and "<level_definitions>" in call["prompt"]
+        assert "assessed_impact_level" in call["schema"]["required"]
+
+    summary = run_row(db, run_id)["summary"]
+    assert summary["by_level_agreement"] == {"same": 1, "higher": 1, "lower": 1, "n/a": 3}
+    assert summary["level_matrix"] == {
+        "critical": {"high": 1, "critical": 1},
+        "high": {"none": 2},
+        "medium": {"critical": 1},
+        "unrated": {"none": 1},
+    }
+    section = report(db, assessment_id)["verifications"]
+    assert section["summary"]["by_level_agreement"] == summary["by_level_agreement"]
+    entry = next(item for item in section["findings"] if item["finding_id"] == ids["Delta"])
+    assert (entry["second_impact_level"], entry["level_agreement"], entry["level_delta"]) == ("critical", "higher", 2)
+
+
+def test_the_assessment_validation_contract_is_unchanged_by_verification(database, repo, tmp_path):
+    """Normal assessment validation jobs still use the plain validation prompt and schema."""
+
+    from open_kritt_engine.assessments.validation import build_validation_prompt, validation_schema
+
+    assert "assessed_impact_level" not in validation_schema()["properties"]
+    record = {"finding": contract_finding(title="Alpha"), "cwe": "CWE-89", "finding_class": "vulnerability"}
+    prompt = build_validation_prompt(target_context="t", record=record, catalog=load_catalog(), asvs_level=2)
+    assert "<level_definitions>" not in prompt and "assessed_impact_level" not in prompt
+
+
+# -- report.verifications ------------------------------------------------------------------------
+
+
+def test_the_report_section_survives_a_report_replacement_and_is_never_replaced_by_an_older_one(database):
+    from psycopg.types.json import Jsonb
+
+    db, created = database
+    assessment_id, _ids = seed_completed(db, created)
+    store = PostgresVerificationStore(db)
+
+    def section(stamp):
+        return {"generated_at": stamp, "runs": [], "findings": []}
+
+    with db.connect() as conn:
+        assert store.store_report_section(conn, assessment_id, section("2026-01-02T00:00:00.000000Z"))
+        conn.commit()
+    # Another writer (a refresh) replaces the report without the section: it is kept, atomically.
+    with db.connect() as conn:
+        conn.execute(
+            "UPDATE public.security_assessments SET report = %s WHERE id = %s",
+            (Jsonb({"findings": {"items": []}, "refreshes": [{"state": "completed"}]}), assessment_id),
+        )
+        conn.commit()
+    stored = report(db, assessment_id)
+    assert stored["refreshes"] == [{"state": "completed"}]
+    assert stored["verifications"]["generated_at"] == "2026-01-02T00:00:00.000000Z"
+
+    with db.connect() as conn:
+        # An older section never replaces a newer one; the repair pass writes only where it is missing.
+        assert not store.store_report_section(conn, assessment_id, section("2026-01-01T00:00:00.000000Z"))
+        assert not store.store_report_section(
+            conn, assessment_id, section("2026-01-03T00:00:00.000000Z"), only_if_missing=True
+        )
+        assert store.store_report_section(conn, assessment_id, section("2026-01-03T00:00:00.000000Z"))
+        conn.commit()
+    stored = report(db, assessment_id)
+    assert stored["verifications"]["generated_at"] == "2026-01-03T00:00:00.000000Z"
+    assert stored["refreshes"] == [{"state": "completed"}]
+
+    # A report cleared and written again has no section: the repair adds it.
+    with db.connect() as conn:
+        conn.execute("UPDATE public.security_assessments SET report = NULL WHERE id = %s", (assessment_id,))
+        conn.execute(
+            "UPDATE public.security_assessments SET report = %s WHERE id = %s",
+            (Jsonb({"rebuilt": True}), assessment_id),
+        )
+        assert store.store_report_section(
+            conn, assessment_id, section("2026-01-04T00:00:00.000000Z"), only_if_missing=True
+        )
+        conn.commit()
+    stored = report(db, assessment_id)
+    assert stored == {"rebuilt": True, "verifications": section("2026-01-04T00:00:00.000000Z")}

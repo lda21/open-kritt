@@ -9,13 +9,20 @@ export const VERIFICATION_VERDICTS = ['confirmed', 'needs_human', 'needs_runtime
 export const DEFAULT_LEVELS = ['critical', 'high'];
 export const DEFAULT_VERDICTS = ['confirmed', 'needs_human', 'needs_runtime', 'inconclusive'];
 export const DEFAULT_MAX_JOBS = 100;
-export const MAX_JOBS = 1000;
+export const MAX_JOBS = 3000;
 export const PROVIDER_HARNESS = { codex: 'codex', claude: 'claude-code', openrouter: 'claude-code' };
 
 export const AGREEMENT_LABELS = {
   agree: 'Agrees',
   disagree: 'Disagrees',
   inconclusive: 'Second model inconclusive',
+};
+
+export const LEVEL_AGREEMENT_LABELS = {
+  same: 'Same level',
+  higher: 'Rated higher',
+  lower: 'Rated lower',
+  'n/a': 'No comparison',
 };
 
 export const VERDICT_LABELS = {
@@ -131,15 +138,46 @@ export function agreementCounts(run) {
   return run?.progress?.byAgreement || run?.summary?.by_agreement || { agree: 0, disagree: 0, inconclusive: 0 };
 }
 
+export function levelAgreementCounts(run) {
+  return (
+    run?.progress?.byLevelAgreement || run?.summary?.by_level_agreement || { same: 0, higher: 0, lower: 0, 'n/a': 0 }
+  );
+}
+
+/** Level changes of a run, e.g. "critical→high 2 · medium→critical 1" (same-level cells left out). */
+export function levelShiftText(run) {
+  const matrix = run?.progress?.levelMatrix || run?.summary?.level_matrix || {};
+  const parts = [];
+  for (const [original, seconds] of Object.entries(matrix)) {
+    for (const [second, count] of Object.entries(seconds || {})) {
+      if (second !== original && second !== 'none' && original !== 'unrated' && count) {
+        parts.push(`${original}→${second} ${count}`);
+      }
+    }
+  }
+  return parts.join(' · ');
+}
+
+/** The second model's level for one result: "high (lower, -1)", or why there is none. */
+export function secondLevelText(item) {
+  if (!item?.secondImpactLevel) return item?.status === 'completed' ? '—' : '';
+  if (item.levelAgreement === 'higher' || item.levelAgreement === 'lower') {
+    const delta = item.levelDelta > 0 ? `+${item.levelDelta}` : String(item.levelDelta);
+    return `${item.secondImpactLevel} (${item.levelAgreement}, ${delta})`;
+  }
+  return item.secondImpactLevel;
+}
+
 export function isRunActive(run) {
   return run?.status === 'pending' || run?.status === 'running';
 }
 
-/** Query for the results list: all, or disagreements only. */
-export function resultsQuery({ runId, disagreementsOnly, page = 1, pageSize = 50 }) {
+/** Query for the results list: all, disagreements only, and/or results whose level differs. */
+export function resultsQuery({ runId, disagreementsOnly, levelDiffersOnly, page = 1, pageSize = 50 }) {
   return {
     runId: runId || undefined,
     agreement: disagreementsOnly ? 'disagree' : undefined,
+    levelAgreement: levelDiffersOnly ? 'differs' : undefined,
     page: String(page),
     pageSize: String(pageSize),
   };

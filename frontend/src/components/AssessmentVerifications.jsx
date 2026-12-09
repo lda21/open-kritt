@@ -11,9 +11,12 @@ import {
   agreementCounts,
   initialVerificationForm,
   isRunActive,
+  levelAgreementCounts,
+  levelShiftText,
   previewText,
   resultsQuery,
   runProgressText,
+  secondLevelText,
   selectableModels,
   selectablePrograms,
   selectableProviders,
@@ -246,6 +249,8 @@ export function AgreementBadge({ agreement, status }) {
 
 export function RunCard({ run, onAction, busy }) {
   const counts = agreementCounts(run);
+  const levels = levelAgreementCounts(run);
+  const shifts = levelShiftText(run);
   return (
     <div style={{ border: '1px solid var(--border)', borderRadius: 8, padding: 12, marginBottom: 10 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
@@ -273,6 +278,10 @@ export function RunCard({ run, onAction, busy }) {
         Levels {run.filter.impactLevels.join(', ')} · verdicts {run.filter.verdicts.map(verdictLabel).join(', ')} ·{' '}
         {runProgressText(run)} · agree {counts.agree} · disagree {counts.disagree} · inconclusive {counts.inconclusive}
       </div>
+      <div style={{ fontSize: 12.5, color: 'var(--text-2)', marginTop: 4 }}>
+        Level: same {levels.same} · higher {levels.higher} · lower {levels.lower} · n/a {levels['n/a']}
+        {shifts ? ` · ${shifts}` : ''}
+      </div>
       {run.error && <div style={{ fontSize: 12.5, color: 'var(--fail)', marginTop: 6 }}>{run.error}</div>}
     </div>
   );
@@ -289,6 +298,7 @@ export function ResultsTable({ items }) {
           <th>Original verdict</th>
           <th>Second opinion</th>
           <th>Agreement</th>
+          <th>Second level</th>
           <th>Run</th>
         </tr>
       </thead>
@@ -305,6 +315,7 @@ export function ResultsTable({ items }) {
               <AgreementBadge agreement={item.agreement} status={item.status} />
               {item.majorDisagreement ? ' (major)' : ''}
             </td>
+            <td title={item.levelRationale || item.levelIssue || ''}>{secondLevelText(item)}</td>
             <td className="mono">#{item.runId}</td>
           </tr>
         ))}
@@ -316,12 +327,13 @@ export function ResultsTable({ items }) {
 /** The "Second opinions" tab: runs with their progress, and results with a disagreement filter. */
 export function VerificationsTab({ assessment }) {
   const [disagreementsOnly, setDisagreementsOnly] = useState(false);
+  const [levelDiffersOnly, setLevelDiffersOnly] = useState(false);
   const [actionError, setActionError] = useState(null);
   const [busy, setBusy] = useState(false);
   const runs = useFetch(() => api.verificationRuns(assessment.id), [assessment.id], { pollMs: 5000 });
   const results = useFetch(
-    () => api.findingVerifications(assessment.id, resultsQuery({ disagreementsOnly })),
-    [assessment.id, disagreementsOnly],
+    () => api.findingVerifications(assessment.id, resultsQuery({ disagreementsOnly, levelDiffersOnly })),
+    [assessment.id, disagreementsOnly, levelDiffersOnly],
     { pollMs: 5000 }
   );
   const onAction = async (run, action) => {
@@ -353,14 +365,24 @@ export function VerificationsTab({ assessment }) {
       )}
       {items.length > 0 && (
         <>
-          <label style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 13, margin: '14px 0 8px' }}>
-            <input
-              type="checkbox"
-              checked={disagreementsOnly}
-              onChange={(event) => setDisagreementsOnly(event.target.checked)}
-            />
-            Disagreements only
-          </label>
+          <div style={{ display: 'flex', gap: 18, margin: '14px 0 8px' }}>
+            <label style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 13 }}>
+              <input
+                type="checkbox"
+                checked={disagreementsOnly}
+                onChange={(event) => setDisagreementsOnly(event.target.checked)}
+              />
+              Disagreements only
+            </label>
+            <label style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 13 }}>
+              <input
+                type="checkbox"
+                checked={levelDiffersOnly}
+                onChange={(event) => setLevelDiffersOnly(event.target.checked)}
+              />
+              Level differs
+            </label>
+          </div>
           {results.error && !results.data ? (
             <ErrorState error={results.error} onRetry={results.reload} />
           ) : (

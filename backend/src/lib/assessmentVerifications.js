@@ -34,10 +34,15 @@ export const DEFAULT_VERIFICATION_VERDICTS = Object.freeze([
   'inconclusive',
 ]);
 export const DEFAULT_VERIFICATION_MAX_JOBS = 100;
-export const MAX_VERIFICATION_JOBS = 1000;
+export const MAX_VERIFICATION_JOBS = 3000;
 export const VERIFICATION_RUN_STATUSES = Object.freeze(['pending', 'running', 'completed', 'stopped', 'failed']);
 export const VERIFICATION_STATUSES = Object.freeze(['pending', 'running', 'completed', 'failed', 'refused', 'skipped']);
 export const VERIFICATION_AGREEMENTS = Object.freeze(['agree', 'disagree', 'inconclusive']);
+// The second model's impact level against the finding's level when the run was created.
+export const VERIFICATION_LEVEL_AGREEMENTS = Object.freeze(['same', 'higher', 'lower', 'n/a']);
+// levelAgreement query values: one of the above, or `differs` (higher or lower).
+export const LEVEL_AGREEMENT_FILTERS = Object.freeze([...VERIFICATION_LEVEL_AGREEMENTS, 'differs']);
+const SECOND_LEVELS = Object.freeze(['critical', 'high', 'medium', 'low', 'informational']);
 export const VERIFICATION_RUN_ACTIONS = Object.freeze(['stop', 'resume']);
 // Written by the engine into a refused job's error; resuming never resends such a job.
 export const VERIFICATION_REFUSAL_MARKER = 'Diagnostic: cyber_safety_blocked';
@@ -379,6 +384,16 @@ export function parseVerificationQuery(assessmentId, query = {}) {
       where.agreement = query.agreement;
     }
   }
+  if (query.levelAgreement !== undefined && query.levelAgreement !== '') {
+    if (!LEVEL_AGREEMENT_FILTERS.includes(query.levelAgreement)) {
+      errors.push({
+        field: 'levelAgreement',
+        message: `levelAgreement must be one of: ${LEVEL_AGREEMENT_FILTERS.join(', ')}.`,
+      });
+    } else {
+      where.levelAgreement = query.levelAgreement === 'differs' ? { in: ['higher', 'lower'] } : query.levelAgreement;
+    }
+  }
   if (query.status !== undefined && query.status !== '') {
     if (!VERIFICATION_STATUSES.includes(query.status)) {
       errors.push({ field: 'status', message: `status must be one of: ${VERIFICATION_STATUSES.join(', ')}.` });
@@ -427,18 +442,41 @@ export function serializeVerificationRun(row, extras = {}) {
   };
 }
 
-/** Live counts for a run from a groupBy over (status, agreement). */
+/**
+ * Live counts for a run from a groupBy over (status, agreement, originalImpactLevel,
+ * secondImpactLevel, levelAgreement). Level counts cover completed jobs:
+ * `byLevelAgreement` (same/higher/lower/n/a) and `levelMatrix`, original level ->
+ * second level (`unrated` / `none` when a level is missing) -> count.
+ */
 export function runProgress(groups = []) {
   const byStatus = Object.fromEntries(VERIFICATION_STATUSES.map((status) => [status, 0]));
   const byAgreement = Object.fromEntries(VERIFICATION_AGREEMENTS.map((agreement) => [agreement, 0]));
+  const byLevelAgreement = Object.fromEntries(VERIFICATION_LEVEL_AGREEMENTS.map((value) => [value, 0]));
+  const levelMatrix = {};
   let total = 0;
   for (const group of groups) {
     const count = group._count?._all ?? 0;
     total += count;
     if (group.status in byStatus) byStatus[group.status] += count;
-    if (group.status === 'completed' && group.agreement in byAgreement) byAgreement[group.agreement] += count;
+    if (group.status !== 'completed') continue;
+    if (group.agreement in byAgreement) byAgreement[group.agreement] += count;
+    if ('levelAgreement' in group) {
+      const value = group.levelAgreement in byLevelAgreement ? group.levelAgreement : 'n/a';
+      byLevelAgreement[value] += count;
+      const original = group.originalImpactLevel || 'unrated';
+      const second = SECOND_LEVELS.includes(group.secondImpactLevel) ? group.secondImpactLevel : 'none';
+      levelMatrix[original] ??= {};
+      levelMatrix[original][second] = (levelMatrix[original][second] ?? 0) + count;
+    }
   }
-  return { total, byStatus, byAgreement, open: byStatus.pending + byStatus.running };
+  return {
+    total,
+    byStatus,
+    byAgreement,
+    byLevelAgreement,
+    levelMatrix,
+    open: byStatus.pending + byStatus.running,
+  };
 }
 
 export function serializeFindingVerification(row, { detail = false, finding = null } = {}) {
@@ -459,6 +497,11 @@ export function serializeFindingVerification(row, { detail = false, finding = nu
     agreement: row.agreement ?? null,
     majorDisagreement:
       row.agreement === 'disagree' && (row.originalVerdict === 'false_positive') !== (row.verdict === 'false_positive'),
+    secondImpactLevel: row.secondImpactLevel ?? null,
+    levelAgreement: row.levelAgreement ?? null,
+    levelDelta: row.levelDelta ?? null,
+    levelRationale: row.levelRationale ?? null,
+    levelIssue: row.levelIssue ?? null,
     verdictReason: validation.verdict_reason ?? null,
     verdictReasoning: validation.verdict_reasoning ?? null,
     secondCwe: validation.cwe ?? null,

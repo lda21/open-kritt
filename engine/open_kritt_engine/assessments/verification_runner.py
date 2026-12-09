@@ -20,6 +20,11 @@ What differs from an assessment validation job:
   ``ENGINE_CYBER_SAFETY_RETRY_COUNT`` says: the job is recorded ``refused`` and
   the run is stopped for review. Resuming the run never resends a refused job,
   and a refused job is never routed to another provider;
+* the prompt and schema add the second model's own impact level, rated with
+  the level definitions of the assessment's severity ranker; the validation
+  part of the answer is checked exactly like a validation job's, and a missing
+  or invalid level is stored as ``None`` with a reason without failing the
+  verdict (the primary validation prompt and contract are not changed);
 * systemic failures (authentication, unverified access program, model not
   available) fail the run, not the assessment.
 
@@ -37,12 +42,14 @@ import threading
 import time
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any
 
 from ..account_pool import ACCOUNT_REROUTE_DELAY_SECONDS, reset_account_wait
 from ..adaptive_concurrency import report_throttle
 from ..codex_access import CONFIGURATION_KEY, normalize_access_program
 from ..harnesses import CAPACITY_RATE_LIMIT_FAILURES, PRECONDITION_PENDING_FAILURES
+from ..neutral_ranker import DEFAULT_NEUTRAL_LEVEL_DEFINITIONS
 from ..workspace import (
     cleanup_job_workspace,
     mark_provider_account_rate_limited,
@@ -68,8 +75,17 @@ from .processor import (
     sanitize_error,
     target_context,
 )
-from .validation import build_validation_prompt, check_validation_output, validation_schema
-from .verification import agreement, report_section, summarize
+from .validation import build_validation_prompt, check_validation_output
+from .verification import (
+    agreement,
+    level_comparison,
+    level_instructions,
+    parse_level,
+    report_section,
+    split_level_fields,
+    summarize,
+    verification_schema,
+)
 
 LOGGER = logging.getLogger("open_kritt_engine.assessments.verification")
 
@@ -77,7 +93,9 @@ VERIFICATION_STAGE = "verification"
 # Workspace id ranges (``jobs/metadata-<id>``) next to the assessment ones (1.5e9 jobs, 1.9e9 evidence).
 VERIFICATION_JOB_WORKSPACE_OFFSET = 1_600_000_000
 VERIFICATION_EVIDENCE_WORKSPACE_OFFSET = 1_800_000_000
-REPORT_REPAIR_INTERVAL_SECONDS = 30.0
+# Migration 046 keeps the section when a report is replaced; the repair pass covers reports
+# written while the row had none (for example a report cleared and rebuilt).
+REPORT_REPAIR_INTERVAL_SECONDS = 10.0
 
 
 class _VerificationModelRunner(AssessmentProcessor):
@@ -107,6 +125,38 @@ def selection_problem(run: dict[str, Any]) -> str | None:
     if normalize_access_program(program) is None:
         return f"unknown access program {str(program)[:40]!r}; the run will not use another program or standard access"
     return None
+
+
+def level_definitions(assessment_store, conn, assessment: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """The level definitions the assessment's severity ranker applies, and where they came from.
+
+    The ranker is resolved as the ranking stage resolves it (configured ranker, else the one earlier
+    ranking batches used, else the default); without ranker text the neutral ranker's default
+    definitions apply, as they do for the primary ranking.
+    """
+
+    ranker = None
+    source = "ranker"
+    try:
+        # Only ``self.store`` is read by the resolution.
+        ranker = AssessmentProcessor._resolve_ranker(
+            SimpleNamespace(store=assessment_store), conn, assessment, assessment_configuration(assessment)
+        )
+    except Exception as exc:  # noqa: BLE001 - the level falls back to the default definitions
+        source = f"default (ranker unavailable: {type(exc).__name__})"
+    text = str((ranker or {}).get("content") or "").strip()
+    if not text:
+        text = DEFAULT_NEUTRAL_LEVEL_DEFINITIONS
+        if source == "ranker":
+            source = "default"
+    used = source == "ranker"
+    info = {
+        "source": source,
+        "ranker_id": (ranker or {}).get("id") if used else None,
+        "ranker_name": (ranker or {}).get("name") if used else None,
+        "scoring": (ranker or {}).get("scoring") if used else None,
+    }
+    return text, info
 
 
 def selection_record(assessment: dict[str, Any], run: dict[str, Any]) -> dict[str, Any]:
@@ -204,6 +254,7 @@ class VerificationProcessor:
                 if assessment
                 else []
             )
+            definitions, rubric = level_definitions(self.assessment_store, conn, assessment) if assessment else ("", {})
         if run is None or assessment is None:
             return  # deleted meanwhile (the rows cascade)
         if run["status"] not in ("pending", "running"):
@@ -224,6 +275,20 @@ class VerificationProcessor:
         evidence_root = self.evidence_root(run, scans)
         config = assessment_configuration(assessment)
         known = self.runner.known_cwe_ids()
+
+        def check(payload: Any, final: bool) -> dict[str, Any]:
+            # The validation part is checked strictly, as for a validation job; the level never fails it.
+            validation_part, level_fields = split_level_fields(payload)
+            output = check_validation_output(
+                validation_part,
+                record=record,
+                catalog=self.catalog,
+                known_cwe_ids=known,
+                evidence_root=evidence_root,
+                final_attempt=final,
+            )
+            return {**output, "second_level": parse_level(level_fields, output.get("verdict"))}
+
         spec = ModelJobSpec(
             prompt=build_validation_prompt(
                 target_context=target_context(assessment),
@@ -232,16 +297,10 @@ class VerificationProcessor:
                 asvs_level=int(assessment.get("asvs_level") or 2),
                 deployment_context=config["deployment_context"],
                 attacker_model=config["attacker_model"],
-            ),
-            schema=validation_schema(),
-            check=lambda payload, final: check_validation_output(
-                payload,
-                record=record,
-                catalog=self.catalog,
-                known_cwe_ids=known,
-                evidence_root=evidence_root,
-                final_attempt=final,
-            ),
+            )
+            + level_instructions(definitions),
+            schema=verification_schema(),
+            check=check,
             apply=lambda conn, output: None,
         )
         job_view = {
@@ -278,11 +337,19 @@ class VerificationProcessor:
         output = dict(outcome.output)
         output["evidence_available"] = evidence_root.available
         verdict = output.get("verdict")
+        level = output.pop("second_level", None) or parse_level({}, verdict)
+        output["level_rubric"] = rubric
+        level_agreement, level_delta = level_comparison(job.get("original_impact_level"), level["second_impact_level"])
         self._terminal(
             job,
             status="completed",
             verdict=verdict,
             agreement=agreement(job.get("original_verdict"), verdict),
+            second_impact_level=level["second_impact_level"],
+            level_rationale=level["level_rationale"],
+            level_issue=level["level_issue"],
+            level_agreement=level_agreement,
+            level_delta=level_delta,
             validation=output,
             raw_token_usage=outcome.usage,
             run_time_ms=outcome.run_time_ms,
@@ -459,11 +526,13 @@ class VerificationProcessor:
         LOGGER.info("verification run %s %s", run_id, status)
         return True
 
-    def _store_report_section(self, conn, assessment_id: int) -> None:
+    def _store_report_section(self, conn, assessment_id: int, *, only_if_missing: bool = False) -> None:
         runs = self.store.load_runs(conn, assessment_id)
         rows = self.store.load_assessment_jobs(conn, assessment_id)
+        # Fixed-width UTC so stored sections compare by time (an older one never replaces a newer one).
+        generated_at = self.clock().astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         self.store.store_report_section(
-            conn, assessment_id, report_section(runs, rows, generated_at=self.clock().isoformat())
+            conn, assessment_id, report_section(runs, rows, generated_at=generated_at), only_if_missing=only_if_missing
         )
 
     def _repair_report_sections(self) -> None:
@@ -475,7 +544,7 @@ class VerificationProcessor:
         self._last_repair = now
         with self.store.connect() as conn:
             for assessment_id in self.store.assessments_missing_report_section(conn):
-                self._store_report_section(conn, assessment_id)
+                self._store_report_section(conn, assessment_id, only_if_missing=True)
             conn.commit()
 
     # -- evidence workspace -----------------------------------------------------------

@@ -20,7 +20,14 @@ const RUN = {
   model: 'second-model',
   accessProgram: null,
   filter: { impactLevels: ['critical', 'high'], verdicts: ['confirmed', 'needs_human'] },
-  progress: { total: 4, open: 1, byStatus: { refused: 1 }, byAgreement: { agree: 1, disagree: 1, inconclusive: 0 } },
+  progress: {
+    total: 4,
+    open: 1,
+    byStatus: { refused: 1 },
+    byAgreement: { agree: 1, disagree: 1, inconclusive: 0 },
+    byLevelAgreement: { same: 1, higher: 1, lower: 0, 'n/a': 0 },
+    levelMatrix: { high: { high: 1, critical: 1 } },
+  },
   error: null,
 };
 
@@ -51,6 +58,7 @@ describe('AssessmentVerifications', () => {
     expect(markup).toContain('Run #3');
     expect(markup).toContain('3/4 done · 1 refused');
     expect(markup).toContain('disagree 1');
+    expect(markup).toContain('Level: same 1 · higher 1 · lower 0 · n/a 0 · high→critical 1');
     expect(markup).toContain('Stop');
     expect(html(<RunCard run={{ ...RUN, status: 'stopped' }} onAction={noop} />)).toContain('Resume');
   });
@@ -69,6 +77,10 @@ describe('AssessmentVerifications', () => {
             agreement: 'disagree',
             majorDisagreement: true,
             status: 'completed',
+            secondImpactLevel: 'high',
+            levelAgreement: 'lower',
+            levelDelta: -1,
+            levelRationale: 'Needs an authenticated user.',
             finding: { title: 'SQL injection in item lookup' },
           },
         ]}
@@ -79,6 +91,9 @@ describe('AssessmentVerifications', () => {
     expect(markup).toContain('False positive');
     expect(markup).toContain('Disagrees');
     expect(markup).toContain('(major)');
+    expect(markup).toContain('Second level');
+    expect(markup).toContain('high (lower, -1)');
+    expect(markup).toContain('title="Needs an authenticated user."');
     expect(html(<AgreementBadge agreement="inconclusive" />)).toContain('Second model inconclusive');
   });
 });

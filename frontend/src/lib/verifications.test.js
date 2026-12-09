@@ -3,10 +3,13 @@ import {
   DEFAULT_LEVELS,
   DEFAULT_VERDICTS,
   initialVerificationForm,
+  levelAgreementCounts,
+  levelShiftText,
   previewText,
   resultsQuery,
   runProgressText,
   sameAsAssessment,
+  secondLevelText,
   selectablePrograms,
   selectableProviders,
   toggled,
@@ -59,7 +62,7 @@ describe('verification form', () => {
     expect(verificationFormErrors({ ...form, impactLevels: [] }, ASSESSMENT)).toEqual([
       'Choose at least one impact level.',
     ]);
-    expect(verificationFormErrors({ ...form, maxJobs: '1001' }, ASSESSMENT)[0]).toMatch(/Max jobs/);
+    expect(verificationFormErrors({ ...form, maxJobs: '0' }, ASSESSMENT)[0]).toMatch(/Max jobs/);
   });
 
   it('builds the request with the provider harness, the program only for Codex, and the confirmed count', () => {
@@ -120,5 +123,40 @@ describe('verification display', () => {
       page: '1',
       pageSize: '50',
     });
+  });
+});
+
+describe('second impact level', () => {
+  it('shows the level opinion and filters results whose level differs', () => {
+    expect(
+      secondLevelText({ status: 'completed', secondImpactLevel: 'critical', levelAgreement: 'higher', levelDelta: 2 })
+    ).toBe('critical (higher, +2)');
+    expect(
+      secondLevelText({ status: 'completed', secondImpactLevel: 'high', levelAgreement: 'lower', levelDelta: -1 })
+    ).toBe('high (lower, -1)');
+    expect(
+      secondLevelText({ status: 'completed', secondImpactLevel: 'low', levelAgreement: 'same', levelDelta: 0 })
+    ).toBe('low');
+    expect(secondLevelText({ status: 'completed', secondImpactLevel: null })).toBe('—');
+    expect(resultsQuery({ levelDiffersOnly: true }).levelAgreement).toBe('differs');
+    expect(resultsQuery({}).levelAgreement).toBeUndefined();
+  });
+
+  it('summarizes level agreement and the level changes of a run', () => {
+    const run = {
+      progress: {
+        byLevelAgreement: { same: 2, higher: 1, lower: 1, 'n/a': 3 },
+        levelMatrix: { critical: { critical: 2, high: 1 }, medium: { critical: 1 }, high: { none: 3 } },
+      },
+    };
+    expect(levelAgreementCounts(run)).toEqual({ same: 2, higher: 1, lower: 1, 'n/a': 3 });
+    expect(levelShiftText(run)).toBe('critical→high 1 · medium→critical 1');
+    expect(levelAgreementCounts({})).toEqual({ same: 0, higher: 0, lower: 0, 'n/a': 0 });
+  });
+
+  it('allows runs of up to 3000 findings', () => {
+    const form = { ...initialVerificationForm(), modelProvider: 'claude', model: 'second-model', maxJobs: '3000' };
+    expect(verificationFormErrors(form, ASSESSMENT)).toEqual([]);
+    expect(verificationFormErrors({ ...form, maxJobs: '3001' }, ASSESSMENT)[0]).toMatch(/Max jobs/);
   });
 });
