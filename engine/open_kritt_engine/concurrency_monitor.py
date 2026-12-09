@@ -199,44 +199,42 @@ def operations_counts(db, *, window_seconds: float = THROUGHPUT_WINDOW_SECONDS) 
         result["active_scans"] = {str(row.get("scan_id")): row.get("status") for row in rows if row.get("scan_id")}
         rows = conn.execute(
             """
-            SELECT m.scan_id::text AS scan_id,
-                   count(*) FILTER (WHERE m.status = 'completed') AS done,
+            SELECT u.scan_id::text AS scan_id,
+                   sum(u.done) AS done,
                    -- Units (job keys) that failed and never completed; a failure a retry or a
-                   -- resume superseded is counted under ``retried``, not as a failure.
-                   count(DISTINCT (coalesce(m.kind, 'step'), m.step_id, coalesce(m.prev_id, 0), m.prev_table,
-                                   coalesce(m.repeat_run, 1), m.post_script_id, m.batch_index))
-                       FILTER (WHERE m.status = 'failed' AND NOT m.superseded) AS failed,
-                   count(DISTINCT (coalesce(m.kind, 'step'), m.step_id, coalesce(m.prev_id, 0), m.prev_table,
-                                   coalesce(m.repeat_run, 1), m.post_script_id, m.batch_index))
-                       FILTER (WHERE m.status = 'failed' AND m.superseded) AS retried,
-                   count(*) FILTER (WHERE m.status = 'failed') AS failed_attempts,
-                   count(*) FILTER (WHERE m.status = 'running') AS running,
-                   count(*) FILTER (WHERE m.status = 'running' AND coalesce(m.kind, 'step') = 'step') AS running_step,
-                   count(*) FILTER (WHERE m.status = 'completed' AND m.updated_at >= now() - make_interval(secs => %s))
-                       AS recent_completed,
-                   count(*) FILTER (WHERE m.status = 'completed' AND coalesce(m.kind, 'step') = 'step'
-                                     AND m.updated_at >= now() - make_interval(secs => %s)) AS recent_completed_step,
-                   extract(epoch FROM now() - min(m.run_started_at)) AS first_started_seconds_ago
+                   -- resume superseded is counted under ``retried``, not as a failure. One pass
+                   -- grouped by unit key (no correlated lookup per failed row).
+                   count(*) FILTER (WHERE u.has_failed AND NOT u.has_completed) AS failed,
+                   count(*) FILTER (WHERE u.has_failed AND u.has_completed) AS retried,
+                   sum(u.failed_attempts) AS failed_attempts,
+                   sum(u.running) AS running,
+                   sum(u.running_step) AS running_step,
+                   sum(u.recent_completed) AS recent_completed,
+                   sum(u.recent_completed_step) AS recent_completed_step,
+                   extract(epoch FROM now() - min(u.first_started)) AS first_started_seconds_ago
             FROM (
-                SELECT m.*,
-                       m.status = 'failed' AND EXISTS (
-                           SELECT 1 FROM workflows.step_metadata c
-                           WHERE c.scan_id = m.scan_id
-                             AND coalesce(c.kind, 'step') = coalesce(m.kind, 'step')
-                             AND c.step_id = m.step_id
-                             AND coalesce(c.prev_id, 0) = coalesce(m.prev_id, 0)
-                             AND c.prev_table IS NOT DISTINCT FROM m.prev_table
-                             AND coalesce(c.repeat_run, 1) = coalesce(m.repeat_run, 1)
-                             AND c.post_script_id IS NOT DISTINCT FROM m.post_script_id
-                             AND c.batch_index IS NOT DISTINCT FROM m.batch_index
-                             AND c.status = 'completed'
-                       ) AS superseded
+                SELECT m.scan_id,
+                       count(*) FILTER (WHERE m.status = 'completed') AS done,
+                       bool_or(m.status = 'failed') AS has_failed,
+                       bool_or(m.status = 'completed') AS has_completed,
+                       count(*) FILTER (WHERE m.status = 'failed') AS failed_attempts,
+                       count(*) FILTER (WHERE m.status = 'running') AS running,
+                       count(*) FILTER (WHERE m.status = 'running' AND coalesce(m.kind, 'step') = 'step')
+                           AS running_step,
+                       count(*) FILTER (WHERE m.status = 'completed'
+                                         AND m.updated_at >= now() - make_interval(secs => %s)) AS recent_completed,
+                       count(*) FILTER (WHERE m.status = 'completed' AND coalesce(m.kind, 'step') = 'step'
+                                         AND m.updated_at >= now() - make_interval(secs => %s))
+                           AS recent_completed_step,
+                       min(m.run_started_at) AS first_started
                 FROM workflows.step_metadata m
-            ) m
-            JOIN public.scans s ON s.id = m.scan_id
-            WHERE s.status = ANY(%s)
-            GROUP BY m.scan_id
-            ORDER BY m.scan_id
+                JOIN public.scans s ON s.id = m.scan_id
+                WHERE s.status = ANY(%s)
+                GROUP BY m.scan_id, coalesce(m.kind, 'step'), m.step_id, coalesce(m.prev_id, 0), m.prev_table,
+                         coalesce(m.repeat_run, 1), m.post_script_id, m.batch_index
+            ) u
+            GROUP BY u.scan_id
+            ORDER BY u.scan_id
             """,
             (window, window, list(ACTIVE_SCAN_STATUSES)),
         ).fetchall()

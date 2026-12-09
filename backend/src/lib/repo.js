@@ -606,44 +606,53 @@ function scanReasoningError(scan) {
 // writes one metadata row per attempt, so a unit that failed once and completed on a retry or
 // after a resume has `failed` rows next to its `completed` row. Failure figures count units
 // that have no completed row; failures a later attempt superseded are counted as retried.
-const UNIT_KEY_MATCH = Prisma.sql`
-  c.scan_id = m.scan_id
-  AND coalesce(c.kind, 'step') = coalesce(m.kind, 'step')
-  AND c.step_id = m.step_id
-  AND coalesce(c.prev_id, 0) = coalesce(m.prev_id, 0)
-  AND c.prev_table IS NOT DISTINCT FROM m.prev_table
-  AND coalesce(c.repeat_run, 1) = coalesce(m.repeat_run, 1)
-  AND c.post_script_id IS NOT DISTINCT FROM m.post_script_id
-  AND c.batch_index IS NOT DISTINCT FROM m.batch_index
-  AND c.status = 'completed'`;
+// The unit key of a metadata row (see the engine's job keys). Queries group by it in one pass
+// instead of looking up a completed row per failed row, which the lineage index cannot serve.
+const UNIT_KEY = Prisma.sql`scan_id, coalesce(kind, 'step'), step_id, coalesce(prev_id, 0), prev_table,
+  coalesce(repeat_run, 1), post_script_id, batch_index`;
 
 /** Per scan and kind: units whose failures were never superseded, and units that failed and then completed. */
 export async function loadUnitOutcomes(db, scanIds) {
   if (!scanIds.length) return [];
   return db.$queryRaw`
-    SELECT m.scan_id AS "scanId",
-           coalesce(m.kind, 'step') AS kind,
-           count(DISTINCT (m.step_id, coalesce(m.prev_id, 0), m.prev_table, coalesce(m.repeat_run, 1),
-                           m.post_script_id, m.batch_index))
-             FILTER (WHERE NOT superseded)::int AS "failedUnits",
-           count(DISTINCT (m.step_id, coalesce(m.prev_id, 0), m.prev_table, coalesce(m.repeat_run, 1),
-                           m.post_script_id, m.batch_index))
-             FILTER (WHERE superseded)::int AS "retriedUnits"
+    SELECT u.scan_id AS "scanId",
+           u.kind,
+           count(*) FILTER (WHERE NOT u.has_completed)::int AS "failedUnits",
+           count(*) FILTER (WHERE u.has_completed)::int AS "retriedUnits"
     FROM (
-      SELECT m.*, EXISTS (SELECT 1 FROM workflows.step_metadata c WHERE ${UNIT_KEY_MATCH}) AS superseded
-      FROM workflows.step_metadata m
-      WHERE m.scan_id = ANY(${scanIds}::bigint[]) AND m.status = 'failed'
-    ) m
-    GROUP BY m.scan_id, coalesce(m.kind, 'step')`;
+      SELECT scan_id, coalesce(kind, 'step') AS kind,
+             bool_or(status = 'failed') AS has_failed,
+             bool_or(status = 'completed') AS has_completed
+      FROM workflows.step_metadata
+      WHERE scan_id = ANY(${scanIds}::bigint[]) AND status IN ('failed', 'completed')
+      GROUP BY ${UNIT_KEY}
+    ) u
+    WHERE u.has_failed
+    GROUP BY u.scan_id, u.kind`;
 }
+
+const UNIT_KEY_COLUMNS = Prisma.sql`scan_id, coalesce(kind, 'step') AS unit_kind, step_id,
+  coalesce(prev_id, 0) AS unit_prev_id, prev_table, coalesce(repeat_run, 1) AS unit_repeat_run,
+  post_script_id, batch_index`;
 
 /** Ids of failed metadata rows (of `ids`) whose unit completed in a later attempt. */
 export async function loadSupersededFailureIds(db, ids) {
   if (!ids.length) return new Set();
   const rows = await db.$queryRaw`
-    SELECT m.id FROM workflows.step_metadata m
-    WHERE m.id = ANY(${ids}::bigint[]) AND m.status = 'failed'
-      AND EXISTS (SELECT 1 FROM workflows.step_metadata c WHERE ${UNIT_KEY_MATCH})`;
+    WITH failed AS (
+      SELECT id, ${UNIT_KEY_COLUMNS} FROM workflows.step_metadata
+      WHERE id = ANY(${ids}::bigint[]) AND status = 'failed'
+    ),
+    completed AS (
+      SELECT DISTINCT ${UNIT_KEY_COLUMNS} FROM workflows.step_metadata
+      WHERE scan_id IN (SELECT scan_id FROM failed) AND status = 'completed'
+    )
+    SELECT f.id FROM failed f
+    JOIN completed c
+      ON c.scan_id = f.scan_id AND c.unit_kind = f.unit_kind AND c.step_id = f.step_id
+     AND c.unit_prev_id = f.unit_prev_id AND c.prev_table IS NOT DISTINCT FROM f.prev_table
+     AND c.unit_repeat_run = f.unit_repeat_run AND c.post_script_id IS NOT DISTINCT FROM f.post_script_id
+     AND c.batch_index IS NOT DISTINCT FROM f.batch_index`;
   return new Set(rows.map((row) => row.id.toString()));
 }
 

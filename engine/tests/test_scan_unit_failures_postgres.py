@@ -208,3 +208,62 @@ def test_a_unit_with_any_cyber_safety_block_is_never_retried(scan):
 
         abandoned = EngineDatabase(DATABASE_URL).load_abandoned_unit_keys(conn, scan_id)
     assert {key[1] for key in abandoned} == {201, 202}
+
+
+def insert_bulk(db, scan_id, *, units, failed_units, retried_units):
+    """``units`` completed units of one step, plus failure rows: two per unit, like a failed attempt."""
+
+    with db.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO workflows.step_metadata
+                (scan_id, workflow_id, step_id, prev_id, prev_table, repeat_run, status, phase, error, kind,
+                 run_started_at, inserted_at, updated_at)
+            SELECT %s, 1, %s, n, 'workflows.step_results', 1, 'completed', 'completed', NULL, 'step',
+                   now() - interval '1 hour', now() - interval '1 hour', now() - interval '1 hour'
+            FROM generate_series(1, %s) AS n
+            """,
+            (scan_id, STEP, units),
+        )
+        # Failures of units that never completed (prev ids above ``units``) and of units that did.
+        conn.execute(
+            """
+            INSERT INTO workflows.step_metadata
+                (scan_id, workflow_id, step_id, prev_id, prev_table, repeat_run, status, phase, error, kind,
+                 run_started_at, inserted_at, updated_at)
+            SELECT %s, 1, %s, n, 'workflows.step_results', 1, 'failed', 'failed', 'attempt failed', 'step',
+                   now() - interval '1 hour', now() - interval '1 hour', now() - interval '1 hour'
+            FROM (SELECT generate_series(%s + 1, %s + %s) AS n UNION ALL SELECT generate_series(1, %s)) AS ids,
+                 generate_series(1, 2)
+            """,
+            (scan_id, STEP, units, units, failed_units, retried_units),
+        )
+
+
+@requires_backend
+def test_unit_figures_of_a_large_scan_are_computed_in_one_pass(scan):
+    """A scan of tens of thousands of rows (thousands failed) is counted in one grouped pass.
+
+    The figures were computed with a correlated lookup per failed row that the lineage index could
+    not serve (about 30 s on a 53k-row scan, on every monitor tick). The bound below is generous;
+    the grouped queries take well under a second here.
+    """
+
+    import time
+
+    db, scan_id = scan
+    insert_bulk(db, scan_id, units=30000, failed_units=1500, retried_units=2500)
+
+    started = time.monotonic()
+    counts = operations_counts(db)["scan_jobs"][str(scan_id)]
+    monitor_seconds = time.monotonic() - started
+    assert (counts["failed"], counts["retried"], counts["failed_attempts"]) == (1500, 2500, 8000)
+    assert counts["done"] == 30000
+
+    started = time.monotonic()
+    answer = backend("scan-status-summary", scan_id)
+    backend_seconds = time.monotonic() - started
+    summary = answer["result"]
+    assert (summary["failedUnits"], summary["retriedUnits"]) == (1500, 2500), summary
+    assert monitor_seconds < 5, monitor_seconds
+    assert backend_seconds < 20, backend_seconds
