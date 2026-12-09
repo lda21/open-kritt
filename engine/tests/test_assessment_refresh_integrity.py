@@ -1,4 +1,4 @@
-"""Integrity check of a refresh round.
+"""Integrity check of a refresh round, and the status the stored report records.
 
 A refresh round must leave every decision taken before it as it was. The processor takes a
 snapshot of the findings when the round starts and compares before the round's report is
@@ -148,6 +148,25 @@ class DropsRanksInRefresh(AssessmentProcessor):
 
 def collect_job(store, round_number):
     return next(job for job in store.jobs if job["target_key"] == f"refresh-{round_number}:collect")
+
+
+def test_report_of_a_first_run_and_of_a_refresh_records_the_completed_status(repo, tmp_path):  # noqa: F811
+    store = make_store()
+    processor, _ = make_processor(store, repo, tmp_path)
+    harness = harness_for_refresh()
+    run_until_idle(processor, store, harness)
+    assessment = store.assessments[1]
+    assert assessment["status"] == "completed", assessment["error"]
+    assert assessment["report"]["assessment"]["status"] == "completed"
+    assert assessment["report"]["assessment"]["completed_at"]
+
+    add_vulnerabilities(store, new_rows())
+    request_refresh(store)
+    run_until_idle(processor, store, harness)
+
+    assessment = store.assessments[1]
+    assert assessment["status"] == "completed", assessment["error"]
+    assert assessment["report"]["assessment"]["status"] == "completed"
 
 
 def test_a_refresh_that_keeps_its_findings_records_a_passed_check(repo, tmp_path):  # noqa: F811

@@ -254,6 +254,8 @@ def production_state(db, created, repo, tmp_path, *, remove_rerank=True):
     harness.gate = raise_while_ranking
     row = run_workers(processor, db, assessment_id, harness, until=completed, workers=WORKERS)
     assert row["status"] == "completed", row["error"]
+    # The first run's report records the status the assessment ended with.
+    assert stored_report(db, assessment_id)["report"]["assessment"]["status"] == "completed"
     harness.gate = None
     validation = plan(db, assessment_id, "validation")
     assert validation["extensions"], "the validation plan was not extended"
@@ -493,8 +495,9 @@ def test_second_refresh_keeps_restored_ranks_and_ranks_new_findings_against_them
 
     assert row["status"] == "completed", row["error"]
     report = assert_round_2(db, state, mark)
-    # The report is built in the report stage, before the assessment is marked completed.
-    assert report["assessment"]["status"] == "running"
+    # The report is built in the report stage; completing the assessment sets the status it records.
+    assert report["assessment"]["status"] == "completed"
+    assert report["assessment"]["completed_at"]
     assert len(state.harness.of("ranking", mark)) == (ROUND_2 + RANKING_BATCH_SIZE - 1) // RANKING_BATCH_SIZE
     assert len(state.harness.of("applicability", mark)) == 0
 

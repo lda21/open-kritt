@@ -239,10 +239,20 @@ class PostgresAssessmentStore:
         )
 
     def complete_assessment(self, conn, assessment_id: int) -> None:
+        # The report is built in the report stage, while the assessment is still running: the
+        # status it records is set to completed here, in the transaction that completes it.
         conn.execute(
             """
             UPDATE public.security_assessments
-            SET status = 'completed', stage = 'completed', completed_at = now(), updated_at = now()
+            SET status = 'completed', stage = 'completed', completed_at = now(), updated_at = now(),
+                report = CASE
+                    WHEN jsonb_typeof(report -> 'assessment') = 'object'
+                    THEN jsonb_set(
+                        jsonb_set(report, '{assessment,status}', '"completed"'::jsonb),
+                        '{assessment,completed_at}', to_jsonb(now()::text)
+                    )
+                    ELSE report
+                END
             WHERE id = %s AND status = 'running'
             """,
             (assessment_id,),
