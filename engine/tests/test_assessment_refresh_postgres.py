@@ -14,6 +14,7 @@ Skipped unless ``OPENKRITT_TEST_DATABASE_URL`` points at a database with the
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 from contextlib import contextmanager
@@ -313,6 +314,78 @@ def test_refresh_on_postgres_costs_only_the_new_findings(database, repo, tmp_pat
     assert stages["validation"]["planned_findings"] == ADDED
     assert stages["requirements"]["planned"] == refresh_sections
     assert "## Refresh history" in report["report_markdown"]
+
+
+def severities(db, assessment_id):
+    return {
+        row["id"]: (row["severity"], row["impact_level"], row["rank"])
+        for row in findings(db, assessment_id)
+        if row["is_canonical"]
+    }
+
+
+def test_refresh_on_postgres_keeps_every_rank_after_a_plan_extension(database, repo, tmp_path):
+    """A completed assessment whose validation plan was extended in its run is refreshed.
+
+    Such a plan names the findings that were validated late in ``rerank_finding_ids``; they
+    were ranked again in that run. The refresh ranks only its new findings, so it must not
+    drop the severity, level and rank of any finding ranked before.
+    """
+
+    db, created = database
+    assessment_id, scan_id = seed(db, created)
+    processor = make_processor(db, repo, tmp_path)
+    processor.halt_after = None
+    harness = Harness()
+    row = run_workers(processor, db, assessment_id, harness, until=completed, workers=WORKERS)
+    assert row["status"] == "completed", row["error"]
+    before = severities(db, assessment_id)
+    assert len(before) == INITIAL
+    assert all(severity is not None and level and rank for severity, level, rank in before.values())
+    order_before, _ = ranks(db, assessment_id)
+    # The validation plan as a plan extension leaves it on an engine without the fix.
+    execute(
+        db,
+        """
+        UPDATE workflows.assessment_jobs
+        SET output_json = output_json || jsonb_build_object('rerank_finding_ids', %s::jsonb)
+        WHERE assessment_id = %s AND stage = 'validation' AND kind = 'plan'
+        """,
+        (json.dumps(sorted(before)), assessment_id),
+    )
+
+    with db.connect() as conn:
+        insert_vulnerabilities(
+            conn, scan_id, [vulnerability_answer(index) for index in range(INITIAL, INITIAL + ADDED)]
+        )
+    request_refresh(db, assessment_id)
+    ranking_before = harness.count("ranking")
+    row = run_workers(processor, db, assessment_id, harness, until=completed, workers=WORKERS)
+    assert row["status"] == "completed", row["error"]
+
+    after = severities(db, assessment_id)
+    lost = [finding_id for finding_id in before if after[finding_id][2] is None]
+    assert lost == [], f"{len(lost)} finding(s) ranked before the refresh lost their rank"
+    for finding_id, (severity, level, _rank) in before.items():
+        assert after[finding_id][:2] == (severity, level)
+    new_ids = set(after) - set(before)
+    assert len(new_ids) == ADDED
+    assert all(after[finding_id][0] is not None and after[finding_id][1] for finding_id in new_ids)
+    order, positions = ranks(db, assessment_id)
+    assert positions == list(range(1, INITIAL + ADDED + 1))
+    assert [item for item in order if item in before] == order_before
+    # Only the new findings cost ranking jobs.
+    assert harness.count("ranking") - ranking_before == (ADDED + 19) // 20
+
+    with db.connect() as conn:
+        report = conn.execute(
+            "SELECT report FROM public.security_assessments WHERE id = %s", (assessment_id,)
+        ).fetchone()["report"]
+    items = report["findings"]["items"]
+    assert len(items) == INITIAL + ADDED
+    assert all(item["rank"] is not None and item["impact_level"] for item in items)
+    assert report["refreshes"][0]["stages"]["ranking"]["ranked"] == ADDED
+    assert "ranks_reset_finding_ids" not in report["refreshes"][0]["stages"]["validation"]
 
 
 def test_refresh_block_on_postgres_is_never_resent(database, repo, tmp_path):

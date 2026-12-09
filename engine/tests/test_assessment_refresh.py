@@ -219,6 +219,81 @@ def test_refresh_processes_only_new_findings_and_keeps_earlier_results(repo, tmp
     assert "## Refresh history" in assessment["report_markdown"]
 
 
+def severity_snapshot(store):
+    return {
+        row["id"]: (copy.deepcopy(row["severity"]), row["impact_level"], row["rank"])
+        for row in store.findings
+        if row["rank"] is not None
+    }
+
+
+def validation_plan(store):
+    return next(job for job in store.jobs if job["stage"] == "validation" and job["kind"] == "plan")
+
+
+def test_refresh_keeps_ranks_of_findings_a_plan_extension_ranked_again(repo, tmp_path):
+    """The original run validated its findings late (plan extension) and ranked them again.
+
+    The plan of such a run names them in ``rerank_finding_ids``. A refresh must not drop their
+    ranks for it: the refresh ranks only its new findings, so they would stay unranked.
+    """
+
+    store = make_store()
+    processor, _ = make_processor(store, repo, tmp_path)
+    harness = harness_for_refresh()
+    run_until_idle(processor, store, harness)
+    assert store.assessments[1]["status"] == "completed"
+    before = severity_snapshot(store)
+    assert before and all(severity is not None and level for severity, level, _rank in before.values())
+    # What a plan extension leaves on the validation plan of an engine without the fix.
+    plan = validation_plan(store)
+    plan["output_json"] = {**plan["output_json"], "rerank_finding_ids": sorted(before)}
+
+    add_vulnerabilities(store, new_rows())
+    request_refresh(store)
+    first_calls = len(harness.calls)
+    run_until_idle(processor, store, harness)
+
+    assert store.assessments[1]["status"] == "completed", store.assessments[1]["error"]
+    after = severity_snapshot(store)
+    for finding_id, (severity, level, _rank) in before.items():
+        assert finding_id in after, f"finding {finding_id} lost its rank in the refresh"
+        assert after[finding_id][:2] == (severity, level)
+    new_ranked = set(after) - set(before)
+    assert len(new_ranked) == 1
+    assert all(after[finding_id][0] is not None and after[finding_id][1] for finding_id in new_ranked)
+    assert sorted(rank for _severity, _level, rank in after.values()) == list(range(1, len(after) + 1))
+    order = sorted(before, key=lambda finding_id: before[finding_id][2])
+    assert sorted(before, key=lambda finding_id: after[finding_id][2]) == order
+    # Only the new finding was ranked, and nothing was reset.
+    assert calls_by_stage(harness, first_calls)["ranking"] == 1
+    entry = next(item for item in validation_plan(store)["output_json"]["refreshes"] if item["round"] == 1)
+    assert "ranks_reset_finding_ids" not in entry
+    items = {item["id"]: item for item in store.assessments[1]["report"]["findings"]["items"]}
+    assert all(items[finding_id]["rank"] is not None and items[finding_id]["impact_level"] for finding_id in after)
+
+
+def test_refresh_drops_the_rank_of_a_finding_that_is_a_false_positive_now(repo, tmp_path):
+    """The one rank a refresh may drop: a ranked finding that validation says is a false positive."""
+
+    store = make_store()
+    processor, _ = make_processor(store, repo, tmp_path)
+    harness = harness_for_refresh()
+    run_until_idle(processor, store, harness)
+    ranked = next(row for row in store.findings if row["rank"] is not None)
+    ranked["validation_verdict"] = "false_positive"
+
+    add_vulnerabilities(store, new_rows())
+    request_refresh(store)
+    run_until_idle(processor, store, harness)
+
+    assert store.assessments[1]["status"] == "completed", store.assessments[1]["error"]
+    assert (ranked["rank"], ranked["impact_level"], ranked["severity"]) == (None, None, None)
+    entry = next(item for item in validation_plan(store)["output_json"]["refreshes"] if item["round"] == 1)
+    assert entry["ranks_reset_finding_ids"] == [ranked["id"]]
+    assert sorted(row["rank"] for row in store.findings if row["rank"] is not None) == [1]
+
+
 def test_refresh_without_new_findings_runs_no_model_job(repo, tmp_path):
     store = make_store()
     processor, _ = make_processor(store, repo, tmp_path)

@@ -947,7 +947,7 @@ class AssessmentProcessor:
                     dedupe_details=fields["dedupe_details"],
                 )
         elif stage == "validation":
-            self._reset_stale_ranks(conn, assessment_id)
+            self._reset_stale_ranks(conn, assessment_id, refresh_round=refresh["round"] if refresh else None)
         elif stage == "ranking":
             self._note_unranked(conn, assessment_id)
         elif stage == "requirements":
@@ -2141,17 +2141,37 @@ class AssessmentProcessor:
         # At least one unit was added, or the ranking plan is no longer cut and its pending jobs suffice.
         return max(1, len(added))
 
-    def _reset_stale_ranks(self, conn, assessment_id: int) -> None:
+    def _reset_stale_ranks(self, conn, assessment_id: int, *, refresh_round: int | None = None) -> None:
         """After validation: drop ranks that no longer hold, so ranking covers those findings again.
 
         That is a finding ranked before a validation planned later (``rerank_finding_ids``
         of the plan: its severity was decided without its verdict and evidence), and a
         ranked finding that is a false positive now (it is not ranked at all).
+
+        ``rerank_finding_ids`` is consumed here: it names the findings one plan extension
+        validated late, and they are ranked again in the ranking stage that follows. Kept on
+        the plan it would drop the same ranks at every later validation, when nothing ranks
+        those findings again.
+
+        In a refresh round (``refresh_round``) the ranks of the assessment are kept: the round
+        validates and ranks only its own findings. Only a ranked finding one of the round's
+        validation jobs targeted, or one that is a false positive now, loses its rank; a
+        ``rerank_finding_ids`` left by the original run is not applied.
         """
 
         plan = self._plan_rows(conn, assessment_id).get("validation")
         output = plan.get("output_json") if plan and isinstance(plan.get("output_json"), dict) else {}
-        rerank = {int(value) for value in output.get("rerank_finding_ids") or []}
+        if refresh_round is None:
+            rerank = {int(value) for value in output.get("rerank_finding_ids") or []}
+        else:
+            rerank = set()
+            for job in self._stage_jobs(conn, assessment_id, "validation"):
+                if job_refresh_round(job) != refresh_round:
+                    continue
+                rerank.update(job_target_ids(job))
+                target = job.get("target") if isinstance(job.get("target"), dict) else {}
+                if target.get("finding_id") is not None:
+                    rerank.add(int(target["finding_id"]))
         reset: list[int] = []
         for record in self.store.load_findings(conn, assessment_id):
             if record.get("rank") is None:
@@ -2160,8 +2180,19 @@ class AssessmentProcessor:
             if finding_id in rerank or record.get("validation_verdict") == "false_positive":
                 self.store.update_finding(conn, finding_id, rank=None, impact_level=None, severity=None)
                 reset.append(finding_id)
-        if reset and plan is not None:
-            self.store.update_job(conn, int(plan["id"]), output_json={**output, "ranks_reset_finding_ids": reset})
+        if plan is None:
+            return
+        if refresh_round is not None:
+            if reset:
+                entry = dict(plan_refresh_entry(output, refresh_round) or {"round": refresh_round})
+                entry["ranks_reset_finding_ids"] = reset
+                self.store.update_job(conn, int(plan["id"]), output_json=with_refresh_entry(output, entry))
+        elif reset or "rerank_finding_ids" in output:
+            updated = {key: value for key, value in output.items() if key != "rerank_finding_ids"}
+            if reset:
+                updated["ranks_reset_finding_ids"] = sorted({*(output.get("ranks_reset_finding_ids") or []), *reset})
+            self.store.update_job(conn, int(plan["id"]), output_json=updated)
+        if reset:
             LOGGER.info("assessment %s: %s finding(s) are ranked again after validation", assessment_id, len(reset))
 
     def _note_unranked(self, conn, assessment_id: int) -> None:

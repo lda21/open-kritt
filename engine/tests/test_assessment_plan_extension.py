@@ -148,6 +148,8 @@ def test_raising_the_limit_validates_everything_and_ranks_again_what_was_ranked_
     assert all(row["validation_verdict"] for row in store.findings)
     assert all(row["rank"] is None and row["severity"] is None for row in store.findings)
     assert len(plan_of(store, "validation")["output_json"]["ranks_reset_finding_ids"]) == 40
+    # The list of findings to rank again is used up: a later validation must not drop these ranks again.
+    assert "rerank_finding_ids" not in plan_of(store, "validation")["output_json"]
 
     run_until_stage(processor, store, harness, "applicability")
 
