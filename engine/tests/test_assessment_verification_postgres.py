@@ -1019,3 +1019,119 @@ def test_a_paid_answer_is_kept_when_finishing_the_job_fails(database, repo, tmp_
     assert failures and row["status"] == "completed" and row["second_impact_level"] == "high"
     assert harness.titles() == ["Delta"]
     assert run_row(db, run_id)["status"] == "completed"
+
+
+# -- transient credential-lock contention ------------------------------------------------------
+
+
+def _credential_busy_prepare(verifier, busy_calls):
+    """Wrap the job workspace preparation: the first ``busy_calls`` model jobs meet a busy credential lock."""
+
+    from open_kritt_engine.claude_auth import ClaudeCredentialBusy
+
+    original = verifier.runner.prepare_workspace
+    seen = {"busy": 0}
+
+    def prepare(**kwargs):
+        if kwargs.get("harness_name") != "none" and seen["busy"] < busy_calls:
+            seen["busy"] += 1
+            raise ClaudeCredentialBusy("Claude credentials are being updated. Try the scan again shortly.")
+        return original(**kwargs)
+
+    verifier.runner.prepare_workspace = prepare
+    return seen
+
+
+def _make_due(db, run_id):
+    with db.connect() as conn:
+        conn.execute(
+            "UPDATE workflows.assessment_finding_verifications SET available_at = now() - interval '1 second' "
+            "WHERE run_id = %s AND status = 'pending'",
+            (run_id,),
+        )
+
+
+def test_a_busy_claude_credential_lock_requeues_the_job_instead_of_failing_it(database, repo, tmp_path):
+    from open_kritt_engine.assessments.verification_runner import credential_busy_delay
+
+    db, created = database
+    assessment_id, ids = seed_completed(db, created)
+    run_id = create_run(db, assessment_id, run_filter={"impact_levels": ["medium"], "verdicts": ["confirmed"]})
+    verifier = make_verifier(db, repo, tmp_path)
+    seen = _credential_busy_prepare(verifier, busy_calls=2)
+    harness = VerifyHarness()
+
+    before = datetime.now(timezone.utc)
+    assert verifier.process_once(lambda selection: harness) is True
+    (row,) = verification_rows(db, run_id)
+    assert row["status"] == "pending" and row["attempts"] == 0 and row["finished_at"] is None
+    assert row["started_at"] is None
+    assert "Claude credentials were busy; retry 1 of 5" in row["error"]
+    delay = credential_busy_delay(1, row["id"])
+    assert 10 <= delay < 20
+    assert row["available_at"] >= before + timedelta(seconds=delay - 1)
+    assert run_row(db, run_id)["status"] == "running"
+    # Not due yet: nothing is claimed, nothing is sent.
+    assert verifier.process_once(lambda selection: harness) is False
+    assert harness.titles() == []
+
+    _make_due(db, run_id)
+    assert verifier.process_once(lambda selection: harness) is True
+    (row,) = verification_rows(db, run_id)
+    assert row["status"] == "pending" and "retry 2 of 5" in row["error"]
+    assert credential_busy_delay(2, row["id"]) > delay
+
+    _make_due(db, run_id)
+    assert verifier.process_once(lambda selection: harness) is True
+    (row,) = verification_rows(db, run_id)
+    assert row["status"] == "completed" and row["verdict"] == "confirmed" and row["error"] is None
+    assert row["attempts"] == 1
+    assert seen["busy"] == 2 and harness.titles() == ["Delta"]
+    assert run_row(db, run_id)["status"] == "completed"
+    assert verifier._credential_busy == {}
+
+
+def test_a_credential_lock_that_stays_busy_fails_the_job_after_a_few_retries(database, repo, tmp_path):
+    from open_kritt_engine.assessments.verification_runner import MAX_CREDENTIAL_BUSY_DEFERRALS
+
+    db, created = database
+    assessment_id, ids = seed_completed(db, created)
+    run_id = create_run(db, assessment_id, run_filter={"impact_levels": ["medium"], "verdicts": ["confirmed"]})
+    verifier = make_verifier(db, repo, tmp_path)
+    seen = _credential_busy_prepare(verifier, busy_calls=1000)
+    harness = VerifyHarness()
+
+    for _ in range(MAX_CREDENTIAL_BUSY_DEFERRALS):
+        assert verifier.process_once(lambda selection: harness) is True
+        (row,) = verification_rows(db, run_id)
+        assert row["status"] == "pending"
+        _make_due(db, run_id)
+    assert verifier.process_once(lambda selection: harness) is True
+    (row,) = verification_rows(db, run_id)
+    assert row["status"] == "failed"
+    assert f"stayed busy after {MAX_CREDENTIAL_BUSY_DEFERRALS} retries" in row["error"]
+    assert seen["busy"] == MAX_CREDENTIAL_BUSY_DEFERRALS + 1
+    assert harness.titles() == []
+    # One failed job of a finished run: the run completes (as for any failed job), not stopped or failed.
+    assert run_row(db, run_id)["status"] == "completed"
+    assert verifier._credential_busy == {}
+
+
+def test_other_credential_errors_still_fail_the_job(database, repo, tmp_path):
+    from open_kritt_engine.claude_auth import ClaudeCredentialError
+
+    db, created = database
+    assessment_id, ids = seed_completed(db, created)
+    run_id = create_run(db, assessment_id, run_filter={"impact_levels": ["medium"], "verdicts": ["confirmed"]})
+    verifier = make_verifier(db, repo, tmp_path)
+    original = verifier.runner.prepare_workspace
+
+    def prepare(**kwargs):
+        if kwargs.get("harness_name") != "none":
+            raise ClaudeCredentialError("Claude credentials could not be locked. Reconnect Claude in Accounts.")
+        return original(**kwargs)
+
+    verifier.runner.prepare_workspace = prepare
+    assert verifier.process_once(lambda selection: VerifyHarness()) is True
+    (row,) = verification_rows(db, run_id)
+    assert row["status"] == "failed" and "ClaudeCredentialError" in row["error"]

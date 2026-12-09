@@ -288,3 +288,20 @@ def test_claude_credential_symlink_is_rejected_without_launching_cli(tmp_path):
             harness_timeout_seconds=3600,
             run_process=lambda *_args, **_kwargs: pytest.fail("CLI must not run"),
         )
+
+
+def test_credential_lock_contention_raises_the_transient_busy_error(tmp_path, monkeypatch):
+    """A lock held past the wait is ``ClaudeCredentialBusy`` (still a ``ClaudeCredentialError``)."""
+
+    from open_kritt_engine import claude_auth
+
+    monkeypatch.setattr(claude_auth, "LOCK_WAIT_SECONDS", 0.1)
+    home = tmp_path / "claude-home"
+    with claude_auth._filesystem_lock(home):
+        with pytest.raises(claude_auth.ClaudeCredentialBusy, match="being updated") as raised:
+            with claude_auth._filesystem_lock(home):
+                pass
+    assert isinstance(raised.value, claude_auth.ClaudeCredentialError)
+    # Released: the next job takes the lock at once.
+    with claude_auth._filesystem_lock(home):
+        pass

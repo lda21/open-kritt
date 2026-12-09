@@ -33,6 +33,10 @@ class ClaudeCredentialError(RuntimeError):
     """A trusted Claude credential could not be safely prepared for a job."""
 
 
+class ClaudeCredentialBusy(ClaudeCredentialError):
+    """Another job held the Claude credential lock for too long: transient, the job can be tried again shortly."""
+
+
 class ClaudeCredentialRateLimited(RuntimeError):
     """Claude rejected the credential refresh probe because provider capacity was limited."""
 
@@ -404,7 +408,7 @@ def _filesystem_lock(home: Path):
                 else:
                     continue
             if time.monotonic() >= deadline:
-                raise ClaudeCredentialError(
+                raise ClaudeCredentialBusy(
                     "Claude credentials are being updated. Try the scan again shortly."
                 ) from None
             time.sleep(0.05)

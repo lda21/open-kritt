@@ -53,6 +53,7 @@ from typing import Any
 
 from ..account_pool import ACCOUNT_REROUTE_DELAY_SECONDS, reset_account_wait
 from ..adaptive_concurrency import report_throttle
+from ..claude_auth import ClaudeCredentialBusy
 from ..codex_access import CONFIGURATION_KEY, normalize_access_program
 from ..harnesses import CAPACITY_RATE_LIMIT_FAILURES, PRECONDITION_PENDING_FAILURES, HarnessError
 from ..job_audit import _REFUSAL_TEXT_RE, summarize_harness_result_output
@@ -103,6 +104,18 @@ VERIFICATION_EVIDENCE_WORKSPACE_OFFSET = 1_800_000_000
 # Migration 046 keeps the section when a report is replaced; the repair pass covers reports
 # written while the row had none (for example a report cleared and rebuilt).
 REPORT_REPAIR_INTERVAL_SECONDS = 10.0
+# Credential-lock contention (many Claude jobs preparing credentials at once) is transient: the
+# job goes back to the queue after a short, per-job staggered delay, a bounded number of times,
+# without counting as an attempt. Counted per engine process (a restart starts the count again).
+MAX_CREDENTIAL_BUSY_DEFERRALS = 5
+CREDENTIAL_BUSY_DELAY_SECONDS = 10.0
+CREDENTIAL_BUSY_SPREAD_SECONDS = 10
+
+
+def credential_busy_delay(deferrals: int, job_id: int) -> float:
+    """Seconds before a job that met a busy credential lock is tried again (grows, and is spread by job)."""
+
+    return CREDENTIAL_BUSY_DELAY_SECONDS * max(1, int(deferrals)) + float(int(job_id) % CREDENTIAL_BUSY_SPREAD_SECONDS)
 
 
 # Refusals that are not phrased as "I can't help": Claude Code's usage-policy answer and
@@ -321,6 +334,9 @@ class VerificationProcessor:
         self._evidence: dict[int, EvidenceRoot] = {}
         self._evidence_lock = threading.Lock()
         self._last_repair: float | None = None
+        # job id -> credential-busy deferrals in this process (see MAX_CREDENTIAL_BUSY_DEFERRALS)
+        self._credential_busy: dict[int, int] = {}
+        self._credential_busy_lock = threading.Lock()
 
     @property
     def data_dir(self) -> str:
@@ -465,11 +481,16 @@ class VerificationProcessor:
             # Systemic (authentication, unverified access program, model unavailable, account switched off).
             self._fail_run(job, sanitize_error(exc))
             return
+        except ClaudeCredentialBusy as exc:
+            # Nothing was sent: another job was updating the shared Claude credentials.
+            self._credential_busy_retry(job, exc)
+            return
         except Exception as exc:  # noqa: BLE001 - one job must never take down the worker
             LOGGER.warning("verification job %s (run %s) failed: %s", job_id, run_id, type(exc).__name__)
             self._terminal(job, status="failed", error=sanitize_error(f"verification job failed: {type(exc).__name__}"))
             return
 
+        self._forget_credential_busy(job_id)
         output = dict(outcome.output)
         output["evidence_available"] = evidence_root.available
         verdict = output.get("verdict")
@@ -532,6 +553,53 @@ class VerificationProcessor:
             self._release_evidence(run_id)
         else:
             self._release_if_idle(run_id)
+
+    def _forget_credential_busy(self, job_id: int) -> None:
+        with self._credential_busy_lock:
+            self._credential_busy.pop(int(job_id), None)
+
+    def _credential_busy_retry(self, job: dict[str, Any], exc: ClaudeCredentialBusy) -> None:
+        """Requeue a job that met a busy Claude credential lock; give up after a few tries."""
+
+        job_id = int(job["id"])
+        with self._credential_busy_lock:
+            deferrals = self._credential_busy.get(job_id, 0) + 1
+            self._credential_busy[job_id] = deferrals
+        if deferrals > MAX_CREDENTIAL_BUSY_DEFERRALS:
+            self._forget_credential_busy(job_id)
+            LOGGER.warning(
+                "verification job %s (run %s): Claude credentials stayed busy after %s retries; giving up",
+                job_id,
+                job["run_id"],
+                MAX_CREDENTIAL_BUSY_DEFERRALS,
+            )
+            self._terminal(
+                job,
+                status="failed",
+                error=sanitize_error(
+                    f"Claude credentials stayed busy after {MAX_CREDENTIAL_BUSY_DEFERRALS} retries: {exc}"
+                ),
+            )
+            return
+        delay = credential_busy_delay(deferrals, job_id)
+        self._update(
+            job_id,
+            status="pending",
+            started_at=None,
+            error=sanitize_error(
+                f"Claude credentials were busy; retry {deferrals} of {MAX_CREDENTIAL_BUSY_DEFERRALS} "
+                f"in {delay:.0f}s: {exc}"
+            ),
+            available_at=self.clock() + timedelta(seconds=delay),
+        )
+        LOGGER.info(
+            "verification job %s (run %s): Claude credentials busy; retry %s/%s in %.0fs",
+            job_id,
+            job["run_id"],
+            deferrals,
+            MAX_CREDENTIAL_BUSY_DEFERRALS,
+            delay,
+        )
 
     def _refused(self, job: dict[str, Any], exc: _JobBlocked) -> None:
         """The provider refused: record it, never resend it, and stop the run for review."""
