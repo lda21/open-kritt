@@ -2196,7 +2196,11 @@ class AssessmentProcessor:
             LOGGER.info("assessment %s: %s finding(s) are ranked again after validation", assessment_id, len(reset))
 
     def _note_unranked(self, conn, assessment_id: int) -> None:
-        """Record on the ranking plan which findings end the stage unranked, and why."""
+        """Record on the ranking plan which findings end the stage unranked, and why.
+
+        A note of an earlier ranking stage (the original run or a refresh round) is dropped
+        once every finding is ranked: the report shows the note of the plan as it is.
+        """
 
         jobs = self._ranking_jobs(conn, assessment_id)
         plan = next((job for job in jobs if job.get("kind") == "plan"), None)
@@ -2211,6 +2215,10 @@ class AssessmentProcessor:
         )
         unranked = [int(record["id"]) for record in ranking_candidates(findings) if record.get("rank") is None]
         if not unranked:
+            if "unranked_finding_ids" in plan_output:
+                plan_output.pop("unranked_finding_ids")
+                plan_output.pop("note", None)
+                self.store.update_job(conn, int(plan["id"]), output_json=plan_output)
             return
         reasons = sorted({excluded.get(finding_id, "no ranking job was run for it") for finding_id in unranked})
         plan_output["unranked_finding_ids"] = unranked

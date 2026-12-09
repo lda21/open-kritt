@@ -294,6 +294,36 @@ def test_refresh_drops_the_rank_of_a_finding_that_is_a_false_positive_now(repo, 
     assert sorted(row["rank"] for row in store.findings if row["rank"] is not None) == [1]
 
 
+def test_refresh_drops_a_not_ranked_note_that_no_longer_holds(repo, tmp_path):
+    """An earlier ranking stage left findings unranked and said so; they were ranked since (a repair).
+
+    The report shows the note of the ranking plan, so a refresh that ends with every finding
+    ranked must not carry it on.
+    """
+
+    store = make_store()
+    processor, _ = make_processor(store, repo, tmp_path)
+    harness = harness_for_refresh()
+    run_until_idle(processor, store, harness)
+    ranking_plan = next(job for job in store.jobs if job["stage"] == "ranking" and job["kind"] == "plan")
+    stale = [row["id"] for row in store.findings if row["rank"] is not None]
+    ranking_plan["output_json"] = {
+        **ranking_plan["output_json"],
+        "unranked_finding_ids": stale,
+        "note": f"{len(stale)} finding(s) were not ranked: no ranking job was run for it",
+    }
+
+    add_vulnerabilities(store, new_rows())
+    request_refresh(store)
+    run_until_idle(processor, store, harness)
+
+    assert store.assessments[1]["status"] == "completed", store.assessments[1]["error"]
+    assert "unranked_finding_ids" not in ranking_plan["output_json"]
+    assert "note" not in ranking_plan["output_json"]
+    assert "note" not in store.assessments[1]["report"]["stage_notes"].get("ranking", {})
+    assert "were not ranked" not in store.assessments[1]["report_markdown"]
+
+
 def test_refresh_without_new_findings_runs_no_model_job(repo, tmp_path):
     store = make_store()
     processor, _ = make_processor(store, repo, tmp_path)
