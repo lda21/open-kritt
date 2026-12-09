@@ -10,12 +10,14 @@ import { CoverageTab, FindingsTab, RequirementsTab, RunProgress, SummaryTab } fr
 import { LaunchPanel, RelaunchButton, ToolImport } from '../components/AssessmentControls.jsx';
 import AssessmentProgress from '../components/AssessmentProgress.jsx';
 import { RefreshAssessmentButton } from '../components/JobLimitControls.jsx';
+import { VerificationsTab, VerifyFindingsButton } from '../components/AssessmentVerifications.jsx';
 
 const TABS = [
   ['summary', 'Summary'],
   ['findings', 'Findings'],
   ['requirements', 'Requirements'],
   ['coverage', 'Coverage & run'],
+  ['verifications', 'Second opinions'],
 ];
 
 export function TabBar({ tab, onChange }) {
@@ -55,6 +57,7 @@ export function TabBar({ tab, onChange }) {
 export function ReportTabs({ report, assessment, tab }) {
   if (tab === 'findings') return <FindingsTab findings={report.findings} />;
   if (tab === 'requirements') return <RequirementsTab requirements={report.requirements} />;
+  if (tab === 'verifications') return <VerificationsTab assessment={assessment} />;
   if (tab === 'coverage') {
     return (
       <>
@@ -178,6 +181,7 @@ export default function AssessmentDetail() {
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           <RefreshAssessmentButton assessment={assessment} onRefreshed={reload} />
+          <VerifyFindingsButton assessment={assessment} onStarted={() => setTab('verifications')} />
           <RelaunchButton assessment={assessment} />
           {hasReport && (
             <Button variant="ghost" disabled={downloading} onClick={downloadMarkdown}>

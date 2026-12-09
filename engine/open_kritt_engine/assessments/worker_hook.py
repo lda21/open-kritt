@@ -18,6 +18,14 @@ Two small hooks in ``worker.py`` call into this module:
   :func:`retain_assessment_artifacts` so artifact cleanup keeps the job and
   evidence workspaces and the member-scan checkout caches that pending,
   running or recently stopped assessments still need.
+
+Verification runs (second opinions on assessment findings, see
+:mod:`.verification_runner`) run on the same threads, with the same admission
+checks and the same host-wide runner budget, as a third kind of work next to
+scans and assessments. At most ``ENGINE_VERIFICATION_WORKERS`` threads (default
+2, ``0`` disables verification runs) run verification jobs at the same time;
+they do not use the assessment slots, so a verification run neither waits for
+nor delays an assessment's own stages.
 """
 
 from __future__ import annotations
@@ -35,6 +43,12 @@ from ..db import Database, now_utc
 from ..runtime_config import runtime_int
 from .db import PostgresAssessmentStore
 from .processor import ASSESSMENT_WORKSPACE_ID_OFFSET, EVIDENCE_WORKSPACE_ID_OFFSET, AssessmentProcessor
+from .verification_runner import (
+    VERIFICATION_EVIDENCE_WORKSPACE_OFFSET,
+    VERIFICATION_JOB_WORKSPACE_OFFSET,
+    VerificationProcessor,
+)
+from .verification_store import PostgresVerificationStore
 
 LOGGER = logging.getLogger("open_kritt_engine.assessments")
 
@@ -45,6 +59,10 @@ CANDIDATES_PER_PASS = 5
 ERROR_LOG_INTERVAL_SECONDS = 60.0
 # How often waiting assessments (launched with their scans) are checked for hand-off.
 PROMOTION_INTERVAL_SECONDS = 5.0
+VERIFICATION_WORKERS_SETTING = "ENGINE_VERIFICATION_WORKERS"
+DEFAULT_VERIFICATION_WORKERS = 2
+# After a pass found no verification job, threads look again after this long.
+VERIFICATION_IDLE_SECONDS = 2.0
 
 
 def assessments_supported(db: Any) -> bool:
@@ -63,6 +81,7 @@ class AssessmentScheduler:
         store=None,
         processor: AssessmentProcessor | None = None,
         concurrency: EngineConcurrency | None = None,
+        verifier: VerificationProcessor | None = None,
     ):
         self.worker = worker
         self.store = store or PostgresAssessmentStore(worker.db)
@@ -75,6 +94,17 @@ class AssessmentScheduler:
         self._turn: dict[int, str] = {}
         self._last_error_log = 0.0
         self._last_promotion: float | None = None
+        if verifier is None and store is None and assessments_supported(getattr(worker, "db", None)):
+            verifier = VerificationProcessor(
+                store=PostgresVerificationStore(worker.db),
+                assessment_store=self.store,
+                config=worker.config,
+                catalog=self.processor.catalog,
+                engine_started_at=self.processor.engine_started_at,
+            )
+        self.verifier = verifier
+        self._verification_in_use = 0
+        self._verification_idle_until = 0.0
 
     def configured_capacity(self) -> int:
         return runtime_int(
@@ -187,17 +217,70 @@ class AssessmentScheduler:
             slot.did_work = bool(self.worker.run_scan_once(worker_id=worker_id))
             return slot.did_work
 
-    def iteration(self, worker_id: int) -> bool:
-        """Alternate scan and assessment work on one worker thread."""
+    def verification_capacity(self) -> int:
+        if self.verifier is None:
+            return 0
+        return runtime_int(
+            VERIFICATION_WORKERS_SETTING,
+            DEFAULT_VERIFICATION_WORKERS,
+            data_dir=getattr(self.worker.config, "data_dir", None),
+            minimum=0,
+            maximum=MAX_ASSESSMENT_WORKERS,
+        )
 
-        prefer_assessment = self._turn.get(worker_id) == "assessment"
+    def run_verification_once(self, worker_id: int) -> bool:
+        """One verification job, admitted like assessment work but on its own slots."""
+
+        worker = self.worker
+        if self.verifier is None or time.monotonic() < self._verification_idle_until:
+            return False
+        if self.verification_capacity() <= 0 or not worker._worker_can_pick_job(worker_id):
+            return False
+        with self._lock:
+            if self._verification_in_use >= self.verification_capacity():
+                return False
+            self._verification_in_use += 1
+        try:
+            with SlotGuard(self.concurrency.runners) as runner_slot:
+                if not runner_slot.acquired:
+                    return False
+                if not worker._memory_allows_new_runner() or not self._storage_allows():
+                    return False
+                did_work = runner_slot.did_work = self.verifier.process_once(worker._harness_for_model_selection)
+                if not did_work:
+                    self._verification_idle_until = time.monotonic() + VERIFICATION_IDLE_SECONDS
+                return did_work
+        except Exception:  # noqa: BLE001 - verification problems must never stop scan or assessment work
+            now = time.monotonic()
+            if now - self._last_error_log >= ERROR_LOG_INTERVAL_SECONDS:
+                self._last_error_log = now
+                LOGGER.exception("verification run scheduling failed")
+            return False
+        finally:
+            with self._lock:
+                self._verification_in_use = max(0, self._verification_in_use - 1)
+
+    def iteration(self, worker_id: int) -> bool:
+        """Rotate scan, assessment and verification work on one worker thread."""
+
+        turn = self._turn.get(worker_id)
+        after_assessment = "verification" if self.verifier is not None else "scan"
+        if turn == "verification":
+            if self.run_verification_once(worker_id):
+                self._turn[worker_id] = "scan"
+                return True
+            turn = "scan"
+        prefer_assessment = turn == "assessment"
         if prefer_assessment and self.run_once(worker_id):
-            self._turn[worker_id] = "scan"
+            self._turn[worker_id] = after_assessment
             return True
         if self.run_scan_once(worker_id):
             self._turn[worker_id] = "assessment"
             return True
         if not prefer_assessment and self.run_once(worker_id):
+            self._turn[worker_id] = after_assessment
+            return True
+        if self._turn.get(worker_id) != "verification" and self.run_verification_once(worker_id):
             self._turn[worker_id] = "scan"
             return True
         return False
@@ -253,7 +336,21 @@ def retain_assessment_artifacts(
         job_offset=ASSESSMENT_WORKSPACE_ID_OFFSET,
         evidence_offset=EVIDENCE_WORKSPACE_ID_OFFSET,
     )
+    verification_ids, verification_scans = PostgresVerificationStore(db).active_workspace_ids(
+        conn,
+        retain_finished_after=retain_finished_after,
+        retain_inactive_after=retain_inactive_after,
+        job_offset=VERIFICATION_JOB_WORKSPACE_OFFSET,
+        evidence_offset=VERIFICATION_EVIDENCE_WORKSPACE_OFFSET,
+    )
+    workspace_ids = set(workspace_ids) | set(verification_ids)
+    scans = [*scans, *verification_scans]
     active_workspace_ids.update(workspace_ids)
     retained_scan_ids.update(int(scan["id"]) for scan in scans)
     known = {int(scan["id"]) for scan in active_scans}
-    return [*active_scans, *(scan for scan in scans if int(scan["id"]) not in known)]
+    extra: list[dict[str, Any]] = []
+    for scan in scans:
+        if int(scan["id"]) not in known:
+            known.add(int(scan["id"]))
+            extra.append(scan)
+    return [*active_scans, *extra]

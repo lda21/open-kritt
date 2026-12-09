@@ -1,0 +1,528 @@
+"""Engine side of verification runs: one second-opinion validation job per target finding.
+
+Jobs are claimed from ``workflows.assessment_finding_verifications`` with
+``FOR UPDATE SKIP LOCKED`` and executed through the assessment processor's model
+job machinery (``AssessmentProcessor._run_model_job``): the same job workspace
+preparation, provider-specific runner isolation and egress policy, account
+routing (per-account limits, availability, usage-limit waits), input budget,
+retry policy and audit trail as the assessment's own validation jobs. The
+prompt, schema and output checks are the validation stage's.
+
+What differs from an assessment validation job:
+
+* the model is the run's selection, never the assessment's. A Codex access
+  program is passed exactly as stored on the run (fail closed: an unknown
+  program, or a program on a provider that has none, fails the run before any
+  request is sent; there is no fallback to standard access or another program);
+* the result is written to the verification row only. Nothing here writes the
+  assessment's findings, jobs or stage;
+* a provider refusal (cyber-safety block) is never retried, whatever
+  ``ENGINE_CYBER_SAFETY_RETRY_COUNT`` says: the job is recorded ``refused`` and
+  the run is stopped for review. Resuming the run never resends a refused job,
+  and a refused job is never routed to another provider;
+* systemic failures (authentication, unverified access program, model not
+  available) fail the run, not the assessment.
+
+Jobs left ``running`` by an engine that stopped are requeued at the next pass
+(checkpoint/resume): completed jobs are never rerun.
+
+Logs carry ids, counts and error classes only, never finding content.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import threading
+import time
+from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from ..account_pool import ACCOUNT_REROUTE_DELAY_SECONDS, reset_account_wait
+from ..adaptive_concurrency import report_throttle
+from ..codex_access import CONFIGURATION_KEY, normalize_access_program
+from ..harnesses import CAPACITY_RATE_LIMIT_FAILURES, PRECONDITION_PENDING_FAILURES
+from ..workspace import (
+    cleanup_job_workspace,
+    mark_provider_account_rate_limited,
+    prepare_dependency_workspace,
+)
+from .catalog import AsvsCatalog
+from .evidence import EvidenceRoot
+from .processor import (
+    ACCOUNT_RATE_LIMIT_FAILURES,
+    ACCOUNT_WAIT_KIND,
+    CYBER_SAFETY_BLOCK_MARKER,
+    MAX_ERROR_CHARS,
+    MAX_RATE_LIMIT_DEFERRALS,
+    AssessmentFailure,
+    AssessmentProcessor,
+    ModelJobSpec,
+    _JobBlocked,
+    _JobFailed,
+    _JobRateLimited,
+    assessment_configuration,
+    assessment_rate_limit_delay,
+    primary_member_scan,
+    sanitize_error,
+    target_context,
+)
+from .validation import build_validation_prompt, check_validation_output, validation_schema
+from .verification import agreement, report_section, summarize
+
+LOGGER = logging.getLogger("open_kritt_engine.assessments.verification")
+
+VERIFICATION_STAGE = "verification"
+# Workspace id ranges (``jobs/metadata-<id>``) next to the assessment ones (1.5e9 jobs, 1.9e9 evidence).
+VERIFICATION_JOB_WORKSPACE_OFFSET = 1_600_000_000
+VERIFICATION_EVIDENCE_WORKSPACE_OFFSET = 1_800_000_000
+REPORT_REPAIR_INTERVAL_SECONDS = 30.0
+
+
+class _VerificationModelRunner(AssessmentProcessor):
+    """The processor's model-job machinery with verification workspaces and no refusal retries."""
+
+    job_workspace_offset = VERIFICATION_JOB_WORKSPACE_OFFSET
+
+    def cyber_safety_retry_count(self) -> int:
+        # A refused verification request is never sent again.
+        return 0
+
+
+def selection_problem(run: dict[str, Any]) -> str | None:
+    """Why the run's model selection must not be used (fail closed), or ``None``."""
+
+    for key in ("model", "model_provider", "harness"):
+        if not str(run.get(key) or "").strip():
+            return f"the verification run has no {key}"
+    program = run.get("access_program")
+    if program is None or (isinstance(program, str) and not program.strip()):
+        return None
+    if run.get("model_provider") != "codex" or str(run.get("harness") or "") not in ("codex", "codex-cli"):
+        return (
+            f"access program {str(program)[:40]!r} applies only to the Codex provider and harness; "
+            "the run will not use another program or standard access"
+        )
+    if normalize_access_program(program) is None:
+        return f"unknown access program {str(program)[:40]!r}; the run will not use another program or standard access"
+    return None
+
+
+def selection_record(assessment: dict[str, Any], run: dict[str, Any]) -> dict[str, Any]:
+    """The assessment as the model-job machinery reads it, with the run's model and access program only."""
+
+    program = run.get("access_program")
+    return {
+        **assessment,
+        "model": run["model"],
+        "model_provider": run["model_provider"],
+        "harness": run["harness"],
+        "thinking_effort": run.get("thinking_effort") or "",
+        # Only the run's program: never the assessment's own.
+        "configuration": {CONFIGURATION_KEY: program} if program else {},
+    }
+
+
+class VerificationProcessor:
+    def __init__(
+        self,
+        *,
+        store,
+        assessment_store,
+        config,
+        catalog: AsvsCatalog | None = None,
+        prepare_workspace: Callable[..., Any] = prepare_dependency_workspace,
+        engine_started_at: datetime | None = None,
+        clock: Callable[[], datetime] | None = None,
+        audit_enabled: bool = True,
+    ):
+        self.store = store
+        self.assessment_store = assessment_store
+        self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.engine_started_at = engine_started_at or self.clock()
+        self.runner = _VerificationModelRunner(
+            store=store,
+            config=config,
+            catalog=catalog,
+            prepare_workspace=prepare_workspace,
+            engine_started_at=self.engine_started_at,
+            clock=self.clock,
+            audit_enabled=audit_enabled,
+        )
+        self.prepare_workspace = prepare_workspace
+        self.config = config
+        self._evidence: dict[int, EvidenceRoot] = {}
+        self._evidence_lock = threading.Lock()
+        self._last_repair: float | None = None
+
+    @property
+    def data_dir(self) -> str:
+        return self.runner.data_dir
+
+    @property
+    def catalog(self) -> AsvsCatalog:
+        return self.runner.catalog
+
+    # -- entry point ------------------------------------------------------------
+
+    def process_once(self, harness_for_selection: Callable[[Any], Any]) -> bool:
+        """Run at most one verification job. Returns ``True`` when work was done."""
+
+        finished: list[int] = []
+        with self.store.connect() as conn:
+            requeued = self.store.requeue_orphaned_jobs(conn, started_before=self.engine_started_at)
+            if requeued:
+                LOGGER.info("requeued %s verification job(s) interrupted by an engine restart", requeued)
+            for run_id in self.store.idle_active_runs(conn):
+                if self._finish_run(conn, run_id, status="completed"):
+                    finished.append(run_id)
+            job = self.store.claim_job(conn, now=self.clock())
+            if job is not None:
+                self.store.mark_run_running(conn, int(job["run_id"]))
+            conn.commit()
+        for run_id in finished:
+            self._release_evidence(run_id)
+        self._repair_report_sections()
+        if job is None:
+            return bool(finished)
+        self._execute(job, harness_for_selection)
+        return True
+
+    # -- one job ----------------------------------------------------------------
+
+    def _execute(self, job: dict[str, Any], harness_for_selection) -> None:
+        job_id = int(job["id"])
+        run_id = int(job["run_id"])
+        assessment_id = int(job["assessment_id"])
+        with self.store.connect() as conn:
+            run = self.store.load_run(conn, run_id)
+            assessment = self.assessment_store.load_assessment(conn, assessment_id)
+            record = self.store.load_finding(conn, assessment_id, int(job["finding_id"]))
+            scans = (
+                self.assessment_store.load_member_scans(conn, list(assessment.get("scan_ids") or []))
+                if assessment
+                else []
+            )
+        if run is None or assessment is None:
+            return  # deleted meanwhile (the rows cascade)
+        if run["status"] not in ("pending", "running"):
+            # Stopped between the claim and now: the job waits for a resume, nothing was sent.
+            self._update(job_id, status="pending", started_at=None)
+            return
+        if record is None:
+            self._terminal(job, status="skipped", error="the finding no longer exists")
+            return
+        problem = selection_problem(run)
+        if problem is not None:
+            self._fail_run(job, f"Verification run not started: {problem}.")
+            return
+        if not scans:
+            self._fail_run(job, "member scans no longer exist")
+            return
+
+        evidence_root = self.evidence_root(run, scans)
+        config = assessment_configuration(assessment)
+        known = self.runner.known_cwe_ids()
+        spec = ModelJobSpec(
+            prompt=build_validation_prompt(
+                target_context=target_context(assessment),
+                record=record,
+                catalog=self.catalog,
+                asvs_level=int(assessment.get("asvs_level") or 2),
+                deployment_context=config["deployment_context"],
+                attacker_model=config["attacker_model"],
+            ),
+            schema=validation_schema(),
+            check=lambda payload, final: check_validation_output(
+                payload,
+                record=record,
+                catalog=self.catalog,
+                known_cwe_ids=known,
+                evidence_root=evidence_root,
+                final_attempt=final,
+            ),
+            apply=lambda conn, output: None,
+        )
+        job_view = {
+            "id": job_id,
+            "assessment_id": assessment_id,
+            "stage": VERIFICATION_STAGE,
+            "kind": "model",
+            "target_key": f"run-{run_id}:finding-{int(job['finding_id'])}",
+            "attempts": job.get("attempts") or 0,
+            "rate_limit_deferrals": job.get("rate_limit_deferrals") or 0,
+        }
+        try:
+            outcome = self.runner._run_model_job(
+                selection_record(assessment, run), job_view, spec, harness_for_selection, primary_member_scan(scans)
+            )
+        except _JobBlocked as exc:
+            self._refused(job, exc)
+            return
+        except _JobFailed as exc:
+            self._terminal(job, status="failed", error=sanitize_error(exc), attempts=1)
+            return
+        except _JobRateLimited as exc:
+            self._defer(job, exc)
+            return
+        except AssessmentFailure as exc:
+            # Systemic (authentication, unverified access program, model unavailable, account switched off).
+            self._fail_run(job, sanitize_error(exc))
+            return
+        except Exception as exc:  # noqa: BLE001 - one job must never take down the worker
+            LOGGER.warning("verification job %s (run %s) failed: %s", job_id, run_id, type(exc).__name__)
+            self._terminal(job, status="failed", error=sanitize_error(f"verification job failed: {type(exc).__name__}"))
+            return
+
+        output = dict(outcome.output)
+        output["evidence_available"] = evidence_root.available
+        verdict = output.get("verdict")
+        self._terminal(
+            job,
+            status="completed",
+            verdict=verdict,
+            agreement=agreement(job.get("original_verdict"), verdict),
+            validation=output,
+            raw_token_usage=outcome.usage,
+            run_time_ms=outcome.run_time_ms,
+            attempts=outcome.attempts,
+            error=" | ".join(outcome.errors)[:MAX_ERROR_CHARS] or None,
+        )
+
+    def _update(self, job_id: int, **fields: Any) -> None:
+        with self.store.connect() as conn:
+            self.store.update_job(conn, job_id, **fields)
+            conn.commit()
+
+    def _terminal(self, job: dict[str, Any], *, status: str, attempts: int = 0, **fields: Any) -> None:
+        """Record a finished job and complete the run when it was the last open one."""
+
+        run_id = int(job["run_id"])
+        finished = False
+        with self.store.connect() as conn:
+            self.store.update_job(
+                conn,
+                int(job["id"]),
+                status=status,
+                attempts=int(job.get("attempts") or 0) + int(attempts),
+                finished_at=self.clock(),
+                **fields,
+            )
+            run = self.store.lock_run(conn, run_id)
+            if run is not None:
+                if run["status"] in ("pending", "running") and self.store.count_open_jobs(conn, run_id) == 0:
+                    finished = self._finish_run(conn, run_id, status="completed")
+                else:
+                    self.store.store_summary(conn, run_id, summarize(self.store.load_jobs(conn, run_id)))
+            conn.commit()
+        if finished:
+            self._release_evidence(run_id)
+        else:
+            self._release_if_idle(run_id)
+
+    def _refused(self, job: dict[str, Any], exc: _JobBlocked) -> None:
+        """The provider refused: record it, never resend it, and stop the run for review."""
+
+        run_id = int(job["run_id"])
+        message = sanitize_error(exc)
+        if CYBER_SAFETY_BLOCK_MARKER not in message:
+            message = sanitize_error(f"{message} {CYBER_SAFETY_BLOCK_MARKER}.")
+        with self.store.connect() as conn:
+            self.store.update_job(
+                conn,
+                int(job["id"]),
+                status="refused",
+                error=message,
+                attempts=int(job.get("attempts") or 0) + 1,
+                finished_at=self.clock(),
+            )
+            self.store.lock_run(conn, run_id)
+            if self.store.count_open_jobs(conn, run_id) == 0:
+                self._finish_run(conn, run_id, status="completed")
+            else:
+                self._finish_run(
+                    conn,
+                    run_id,
+                    status="stopped",
+                    error=(
+                        "Stopped for review: the model provider refused a verification request under its "
+                        "cybersecurity safety policy. The refused finding is not sent again; resume the run to "
+                        "verify the remaining findings."
+                    ),
+                )
+            conn.commit()
+        self._release_if_idle(run_id)
+        LOGGER.warning("verification job %s (run %s) was refused by the provider; run stopped", job["id"], run_id)
+
+    def _fail_run(self, job: dict[str, Any], message: str) -> None:
+        run_id = int(job["run_id"])
+        with self.store.connect() as conn:
+            self.store.update_job(
+                conn,
+                int(job["id"]),
+                status="failed",
+                error=sanitize_error(message),
+                finished_at=self.clock(),
+            )
+            self.store.lock_run(conn, run_id)
+            self._finish_run(conn, run_id, status="failed", error=sanitize_error(message))
+            conn.commit()
+        self._release_if_idle(run_id)
+        LOGGER.warning("verification run %s failed (job %s)", run_id, job["id"])
+
+    def _defer(self, job: dict[str, Any], exc: _JobRateLimited) -> None:
+        """Rate limits and account waits: the assessment processor's policy, scoped to this run."""
+
+        job_id = int(job["id"])
+        run_id = int(job["run_id"])
+        catalog_pending = exc.limit_kind in PRECONDITION_PENDING_FAILURES
+        if not catalog_pending:
+            report_throttle(exc.limit_kind, source="assessment")
+        if exc.limit_kind not in CAPACITY_RATE_LIMIT_FAILURES:
+            mark_provider_account_rate_limited(exc.provider, exc.account_home)
+        now = self.clock()
+        if exc.reroute:
+            # Another eligible account of the same provider, model and access program takes it.
+            self._update(
+                job_id,
+                status="pending",
+                error=sanitize_error(f"account unavailable; continuing on another eligible account: {exc}"),
+                available_at=now + timedelta(seconds=ACCOUNT_REROUTE_DELAY_SECONDS),
+            )
+            return
+        if exc.wait_exceeded:
+            wait = exc.wait_message or "Waiting for an eligible account."
+            with self.store.connect() as conn:
+                self.store.update_job(
+                    conn, job_id, status="pending", error=sanitize_error(f"{wait} Run paused: {exc}"), available_at=now
+                )
+                self.store.lock_run(conn, run_id)
+                self._finish_run(
+                    conn,
+                    run_id,
+                    status="stopped",
+                    error=sanitize_error(
+                        f"Paused: {wait} No eligible account became available within "
+                        "ENGINE_ACCOUNT_WAIT_MAX_SECONDS. Enable or add an account with the selected model and "
+                        "access program (or wait for its usage to reset), then resume the run."
+                    ),
+                )
+                conn.commit()
+            reset_account_wait(exc.account_provider, exc.account_requirement)
+            self._release_if_idle(run_id)
+            LOGGER.warning("verification run %s paused: no eligible account", run_id)
+            return
+        deferrals = int(job.get("rate_limit_deferrals") or 0) + 1
+        delay = assessment_rate_limit_delay(deferrals, exc.retry_after_seconds, exc.limit_kind)
+        available_at = now + timedelta(seconds=delay)
+        if deferrals > MAX_RATE_LIMIT_DEFERRALS:
+            self._terminal(
+                job,
+                status="failed",
+                error=sanitize_error(f"rate limited {deferrals - 1} times; giving up: {exc}"),
+                rate_limit_deferrals=deferrals,
+            )
+            return
+        with self.store.connect() as conn:
+            self.store.update_job(
+                conn,
+                job_id,
+                status="pending",
+                error=sanitize_error(
+                    f"{exc.wait_message or 'Waiting for an eligible account.'} Retry scheduled: {exc}"
+                    if exc.limit_kind == ACCOUNT_WAIT_KIND or exc.wait_message
+                    else f"rate limited; retry scheduled: {exc}"
+                ),
+                rate_limit_deferrals=deferrals,
+                available_at=available_at,
+            )
+            if exc.limit_kind in ACCOUNT_RATE_LIMIT_FAILURES or catalog_pending:
+                self.store.delay_pending_jobs(conn, run_id, until=available_at, exclude_job_id=job_id)
+            conn.commit()
+        LOGGER.warning(
+            "verification job %s (run %s) was rate limited (%s); deferred %.0fs", job_id, run_id, exc.limit_kind, delay
+        )
+
+    # -- runs and report -----------------------------------------------------------
+
+    def _finish_run(self, conn, run_id: int, *, status: str, error: str | None = None) -> bool:
+        """Finish an active run (caller holds the run row lock or accepts a no-op) and refresh the report."""
+
+        run = self.store.load_run(conn, run_id)
+        if run is None or run["status"] not in ("pending", "running"):
+            return False
+        summary = summarize(self.store.load_jobs(conn, run_id))
+        if not self.store.finish_run(conn, run_id, status=status, summary=summary, error=error):
+            return False
+        self._store_report_section(conn, int(run["assessment_id"]))
+        LOGGER.info("verification run %s %s", run_id, status)
+        return True
+
+    def _store_report_section(self, conn, assessment_id: int) -> None:
+        runs = self.store.load_runs(conn, assessment_id)
+        rows = self.store.load_assessment_jobs(conn, assessment_id)
+        self.store.store_report_section(
+            conn, assessment_id, report_section(runs, rows, generated_at=self.clock().isoformat())
+        )
+
+    def _repair_report_sections(self) -> None:
+        """Re-add ``report.verifications`` to reports regenerated since (for example by a refresh)."""
+
+        now = time.monotonic()
+        if self._last_repair is not None and now - self._last_repair < REPORT_REPAIR_INTERVAL_SECONDS:
+            return
+        self._last_repair = now
+        with self.store.connect() as conn:
+            for assessment_id in self.store.assessments_missing_report_section(conn):
+                self._store_report_section(conn, assessment_id)
+            conn.commit()
+
+    # -- evidence workspace -----------------------------------------------------------
+
+    def evidence_root(self, run: dict[str, Any], scans: list[dict[str, Any]]) -> EvidenceRoot:
+        """Engine-side pristine checkout for evidence checks, one per run (never given to a runner)."""
+
+        run_id = int(run["id"])
+        with self._evidence_lock:
+            cached = self._evidence.get(run_id)
+            if cached is not None and cached.available and os.path.isdir(str(cached.root)):
+                return cached
+            workspace_id = VERIFICATION_EVIDENCE_WORKSPACE_OFFSET + run_id
+            try:
+                cleanup_job_workspace(self.data_dir, workspace_id)
+                prepared = self.prepare_workspace(
+                    data_dir=self.data_dir,
+                    checkout_cache_dir=getattr(self.config, "checkout_cache_dir", None),
+                    metadata_id=workspace_id,
+                    scan=primary_member_scan(scans),
+                    github_token=getattr(self.config, "github_token", None),
+                    agent_skills=[],
+                    harness_name="none",
+                    model_provider=None,
+                    use_snapshot_image=False,
+                )
+                root = EvidenceRoot(getattr(prepared, "source_repo_dir", None) or prepared.repo_dir)
+            except Exception as exc:  # noqa: BLE001 - unavailable evidence fails closed in the checks
+                LOGGER.warning("verification run %s evidence workspace unavailable: %s", run_id, type(exc).__name__)
+                root = EvidenceRoot(
+                    None, unavailable_reason=f"evidence workspace could not be prepared ({type(exc).__name__})"
+                )
+            if root.available:
+                self._evidence[run_id] = root
+            return root
+
+    def _release_if_idle(self, run_id: int) -> None:
+        """Drop the evidence workspace of a run that is no longer active once none of its jobs is running."""
+
+        with self.store.connect() as conn:
+            run = self.store.load_run(conn, run_id)
+            running = self.store.count_running_jobs(conn, run_id) if run is not None else 0
+        if run is None or (run["status"] not in ("pending", "running") and running == 0):
+            self._release_evidence(run_id)
+
+    def _release_evidence(self, run_id: int) -> None:
+        with self._evidence_lock:
+            self._evidence.pop(run_id, None)
+        if self.data_dir:
+            cleanup_job_workspace(self.data_dir, VERIFICATION_EVIDENCE_WORKSPACE_OFFSET + run_id)

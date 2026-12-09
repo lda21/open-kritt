@@ -565,3 +565,68 @@ model RepositoryCredential {
   @@map("repository_credentials")
   @@schema("workflows")
 }
+
+/// A verification run: a second model validates selected canonical findings of a
+/// completed assessment again (045). Targets are fixed by finding id at creation;
+/// the primary results are never changed.
+model AssessmentVerificationRun {
+  id             BigInt    @id @default(autoincrement())
+  assessmentId   BigInt    @map("assessment_id")
+  status         String    @default("pending")
+  model          String
+  modelProvider  String    @map("model_provider")
+  harness        String
+  thinkingEffort String    @map("thinking_effort")
+  accessProgram  String?   @map("access_program")
+  filter         Json      @default("{}")
+  maxJobs        Int       @map("max_jobs")
+  plannedCount   Int       @default(0) @map("planned_count")
+  summary        Json      @default("{}")
+  error          String?
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  startedAt      DateTime? @map("started_at") @db.Timestamptz(6)
+  completedAt    DateTime? @map("completed_at") @db.Timestamptz(6)
+
+  @@index([assessmentId, id], map: "assessment_verification_runs_assessment_idx")
+  @@map("assessment_verification_runs")
+  @@schema("workflows")
+}
+
+/// One second-opinion verification of one finding in one run: the job and its result.
+model AssessmentFindingVerification {
+  id                  BigInt    @id @default(autoincrement())
+  runId               BigInt    @map("run_id")
+  assessmentId        BigInt    @map("assessment_id")
+  findingId           BigInt    @map("finding_id")
+  provider            String
+  model               String
+  accessProgram       String?   @map("access_program")
+  originalVerdict     String?   @map("original_verdict")
+  originalImpactLevel String?   @map("original_impact_level")
+  originalCwe         String?   @map("original_cwe")
+  status              String    @default("pending")
+  verdict             String?
+  agreement           String?
+  validation          Json?
+  attempts            Int       @default(0)
+  availableAt         DateTime  @default(now()) @map("available_at") @db.Timestamptz(6)
+  rateLimitDeferrals  Int       @default(0) @map("rate_limit_deferrals")
+  promptSha256        String?   @map("prompt_sha256")
+  promptFilled        String?   @map("prompt_filled")
+  error               String?
+  rawTokenUsage       Json?     @map("raw_token_usage")
+  runTimeMs           BigInt?   @map("run_time_ms")
+  harness             String?
+  startedAt           DateTime? @map("started_at") @db.Timestamptz(6)
+  finishedAt          DateTime? @map("finished_at") @db.Timestamptz(6)
+  createdAt           DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+
+  @@unique([runId, findingId], map: "assessment_finding_verifications_target")
+  @@index([status, availableAt, id], map: "assessment_finding_verifications_queue_idx")
+  @@index([runId, id], map: "assessment_finding_verifications_run_idx")
+  @@index([assessmentId, findingId, id], map: "assessment_finding_verifications_finding_idx")
+  @@map("assessment_finding_verifications")
+  @@schema("workflows")
+}

@@ -7,6 +7,12 @@ import pytest
 from open_kritt_engine.assessments import worker_hook
 from open_kritt_engine.assessments.db import PostgresAssessmentStore
 from open_kritt_engine.assessments.processor import AssessmentProcessor
+from open_kritt_engine.assessments.verification_runner import (
+    VERIFICATION_EVIDENCE_WORKSPACE_OFFSET,
+    VERIFICATION_JOB_WORKSPACE_OFFSET,
+    VerificationProcessor,
+)
+from open_kritt_engine.assessments.verification_store import PostgresVerificationStore
 from open_kritt_engine.assessments.worker_hook import (
     ASSESSMENT_WORKERS_SETTING,
     AssessmentScheduler,
@@ -113,7 +119,13 @@ def test_retention_extends_sets_without_duplicating_scans(monkeypatch):
         assert kwargs["job_offset"] < kwargs["evidence_offset"]
         return [1_500_000_007, 1_900_000_003], [{"id": 2, "repo": "a"}, {"id": 5, "repo": "b"}]
 
+    def fake_verification_retention(self, conn, **kwargs):
+        assert kwargs["job_offset"] == VERIFICATION_JOB_WORKSPACE_OFFSET
+        assert kwargs["evidence_offset"] == VERIFICATION_EVIDENCE_WORKSPACE_OFFSET
+        return {1_600_000_004, 1_800_000_002}, [{"id": 5, "repo": "b"}, {"id": 8, "repo": "c"}]
+
     monkeypatch.setattr(PostgresAssessmentStore, "artifact_retention", fake_retention)
+    monkeypatch.setattr(PostgresVerificationStore, "active_workspace_ids", fake_verification_retention)
     workspace_ids, scan_ids = {1}, {2}
     out = retain_assessment_artifacts(
         Database("postgresql://unused"),
@@ -124,9 +136,9 @@ def test_retention_extends_sets_without_duplicating_scans(monkeypatch):
         retain_finished_after=datetime.now(timezone.utc),
         retain_inactive_after=datetime.now(timezone.utc),
     )
-    assert workspace_ids == {1, 1_500_000_007, 1_900_000_003}
-    assert scan_ids == {2, 5}
-    assert out == [{"id": 2}, {"id": 5, "repo": "b"}]
+    assert workspace_ids == {1, 1_500_000_007, 1_900_000_003, 1_600_000_004, 1_800_000_002}
+    assert scan_ids == {2, 5, 8}
+    assert out == [{"id": 2}, {"id": 5, "repo": "b"}, {"id": 8, "repo": "c"}]
 
 
 def test_retention_query_errors_propagate(monkeypatch):
@@ -151,6 +163,7 @@ def test_scheduler_is_attached_once_for_real_databases(tmp_path):
     first = scheduler_for(worker)
     assert isinstance(first, AssessmentScheduler)
     assert isinstance(first.processor, AssessmentProcessor)
+    assert isinstance(first.verifier, VerificationProcessor)
     assert scheduler_for(worker) is first
 
 

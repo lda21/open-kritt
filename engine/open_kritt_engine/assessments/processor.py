@@ -522,6 +522,9 @@ def _lease_kwargs(data_dir, prepared) -> dict:
 
 
 class AssessmentProcessor:
+    # Job workspaces are numbered from here; verification jobs use their own range.
+    job_workspace_offset = ASSESSMENT_WORKSPACE_ID_OFFSET
+
     def __init__(
         self,
         *,
@@ -2560,7 +2563,7 @@ class AssessmentProcessor:
         stage = job["stage"]
         selection = assessment_selection(assessment)
         harness_name = normalize_harness_name(selection.harness)
-        workspace_id = ASSESSMENT_WORKSPACE_ID_OFFSET + job_id
+        workspace_id = self.job_workspace_offset + job_id
         audit = JobAuditTrail(
             self.store.connect if self.audit_enabled else None,
             scan_id=None,

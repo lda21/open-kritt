@@ -181,6 +181,23 @@ export const api = {
   // fold the findings the member scans gained into a completed assessment: {jobLimit?}
   refreshAssessment: (id, body = {}) =>
     request(`/assessments/${encodeURIComponent(id)}/refresh`, { method: 'POST', body }),
+  // second opinions: preview counts first, then create with confirmCount (see backend assessmentVerifications.js)
+  previewVerificationRun: (id, body) =>
+    request(`/assessments/${encodeURIComponent(id)}/verification-runs/preview`, { method: 'POST', body }),
+  createVerificationRun: (id, body) =>
+    request(`/assessments/${encodeURIComponent(id)}/verification-runs`, { method: 'POST', body }),
+  verificationRuns: (id) => request(`/assessments/${encodeURIComponent(id)}/verification-runs`),
+  verificationRunAction: (id, runId, action) =>
+    request(`/assessments/${encodeURIComponent(id)}/verification-runs/${encodeURIComponent(runId)}/actions`, {
+      method: 'POST',
+      body: { action },
+    }),
+  findingVerifications: (id, params = {}) =>
+    request(
+      `/assessments/${encodeURIComponent(id)}/verifications?${new URLSearchParams(
+        Object.entries(params).filter(([, value]) => value !== undefined && value !== null && value !== '')
+      )}`
+    ),
   addAssessmentToolRun: (id, body) =>
     request(`/assessments/${encodeURIComponent(id)}/tool-runs`, { method: 'POST', body }),
   assessments: ({ page = 1, pageSize = 12 } = {}) =>
