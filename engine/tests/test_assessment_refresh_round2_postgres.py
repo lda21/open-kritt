@@ -87,6 +87,14 @@ class LegacyResetProcessor(HaltingProcessor):
 
     halt_after = None
     legacy = False
+    # The engine before the fix had no integrity check; ``legacy_with_check`` keeps the check on.
+    legacy_with_check = False
+
+    def _check_refresh_integrity(self, conn, assessment, round_number, findings, jobs):
+        if not self.legacy or self.legacy_with_check:
+            return super()._check_refresh_integrity(conn, assessment, round_number, findings, jobs)
+        # The engine before the fix had no integrity check: the round completes with the ranks lost.
+        return None
 
     def _reset_stale_ranks(self, conn, assessment_id, *, refresh_round=None):
         if not self.legacy:
@@ -457,6 +465,12 @@ def assert_round_2(db, state, mark, *, reset=()):
         )
     assert [item["id"] for item in items if item["rank"] is not None] == order
     assert [item["round"] for item in stored["report"]["refreshes"]] == [1, 2]
+    # The integrity check compared every finding held before the round, and passed.
+    integrity = stored["report"]["refreshes"][1]["integrity"]
+    assert integrity["checked"] and integrity["passed"] and integrity["violations"] == 0, integrity
+    assert integrity["findings_before"] == len(before)
+    assert integrity["changed_as_targets"] == len(reset)
+    assert row["configuration"]["refreshes"][1]["integrity"]["passed"] is True
     assert stored["report"]["refreshes"][1]["stages"]["ranking"]["ranked"] == ROUND_2
     assert "## Refresh history" in stored["report_markdown"]
     return stored["report"]
@@ -547,3 +561,38 @@ def test_second_refresh_drops_only_the_rank_of_a_finding_that_became_a_false_pos
 
     assert row["status"] == "completed", row["error"]
     assert_round_2(db, state, mark, reset=[changed])
+
+
+def test_second_refresh_that_loses_ranks_again_fails_and_keeps_the_report(database, repo, tmp_path):  # noqa: F811
+    """The loss of round 1 happening again in round 2, now with the integrity check on."""
+
+    db, created = database
+    state = production_state(db, created, repo, tmp_path, remove_rerank=False)
+    lost_again = sorted(
+        set(state.plan_before["rerank_finding_ids"]) & {item for item, old in state.before.items() if old["rank"]}
+    )
+    assert lost_again
+    report_before = stored_report(db, state.id)
+    state.processor.legacy = True
+    state.processor.legacy_with_check = True
+    add_round_2(db, state)
+
+    row = run_workers(state.processor, db, state.id, state.harness, until=completed, workers=WORKERS)
+
+    assert (row["status"], row["stage"]) == ("failed", "report")
+    assert row["error"].startswith("refresh 2 integrity check failed:")
+    counts = json.loads(row["error"].split("counts=", 1)[1])
+    assert counts["lost_rank"] == counts["lost_severity"] == counts["lost_impact_level"] == len(lost_again)
+    assert counts["violations"] == len(lost_again)
+    assert stored_report(db, state.id) == report_before
+    rounds = row["configuration"]["refreshes"]
+    assert [item["state"] for item in rounds] == ["completed", "requested"]
+    assert rounds[1]["integrity"]["passed"] is False
+    assert rounds[1]["integrity"]["lost_rank"] == len(lost_again)
+
+    # Retried without a repair, the round fails again: the check is not a one-off.
+    state.processor.legacy = False
+    retry_failed_assessment(db, state.id)
+    row = run_workers(state.processor, db, state.id, state.harness, until=completed, workers=WORKERS)
+    assert (row["status"], row["stage"]) == ("failed", "report")
+    assert stored_report(db, state.id) == report_before
