@@ -122,6 +122,14 @@ test('planScanContinuation raises the limit, keeps history and refuses what it c
     now: NOW,
   });
   assert.equal(again.data.reasoning.continuations.length, 2);
+  // The retry-failed-units history is kept too.
+  const retries = [{ at: '2026-12-01T00:00:00Z', retried_units: 3 }];
+  const withRetries = planScanContinuation({
+    scan: limitedScan({ reasoning: { ...limitedScan().reasoning, unit_retries: retries } }),
+    jobLimit: 1500,
+    now: NOW,
+  });
+  assert.deepEqual(withRetries.data.reasoning.unit_retries, retries);
 
   assert.match(planScanContinuation({ scan: limitedScan(), jobLimit: 400 }).error, /above the 400 jobs/);
   assert.match(planScanContinuation({ scan: limitedScan(), jobLimit: 500, runningJobs: 1 }).error, /still writing/);

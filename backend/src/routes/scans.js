@@ -33,6 +33,7 @@ import {
   CONTINUATION_MODES,
   estimateContinuationJobs,
   jobLimitOutcome,
+  keptUnitRetries,
   planScanContinuation,
 } from '../lib/scanContinuation.js';
 import {
@@ -390,7 +391,8 @@ export async function patchScanIfPresent(tx, scanId, body, { assertAvailable, av
       // scalar here breaks engine-side nested warning updates. The continuation history
       // (written by POST /:id/continue) is kept; the engine records the run's outcome again.
       const continuations = jobLimitOutcome(existing)?.continuations ?? [];
-      data.reasoning = continuations.length ? { continuations } : Prisma.DbNull;
+      const kept = { ...keptUnitRetries(existing), ...(continuations.length ? { continuations } : {}) };
+      data.reasoning = Object.keys(kept).length ? kept : Prisma.DbNull;
       data.lastResumedAt = new Date();
     }
   }

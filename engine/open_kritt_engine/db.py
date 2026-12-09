@@ -87,18 +87,27 @@ def _completed_scan_reasoning_sql() -> str:
     END"""
 
 
-def _error_reasoning_sql() -> str:
-    """Reasoning for a scan stopped, paused or failed with an error.
-
-    ``continuations`` (written by the backend "continue" action) is history and is kept,
-    as the job-limit and stop paths keep it.
-    """
-
-    return """CASE
+# The operator histories in scan.reasoning that every rebuild of it keeps: ``continuations`` (the
+# backend "continue" action) and ``unit_retries`` (the backend "retry failed units" action).
+KEPT_REASONING_SQL = """(CASE
         WHEN jsonb_typeof(reasoning -> 'continuations') = 'array'
         THEN jsonb_build_object('continuations', reasoning -> 'continuations')
         ELSE '{}'::jsonb
-    END || %s::jsonb"""
+    END || CASE
+        WHEN jsonb_typeof(reasoning -> 'unit_retries') = 'array'
+        THEN jsonb_build_object('unit_retries', reasoning -> 'unit_retries')
+        ELSE '{}'::jsonb
+    END)"""
+
+
+def _error_reasoning_sql() -> str:
+    """Reasoning for a scan stopped, paused or failed with an error.
+
+    ``continuations`` and ``unit_retries`` (written by the backend "continue" and "retry failed
+    units" actions) are history and are kept, as the job-limit and stop paths keep them.
+    """
+
+    return KEPT_REASONING_SQL + """ || %s::jsonb"""
 
 
 class Database:
@@ -420,11 +429,9 @@ class Database:
                     """
                     UPDATE public.scans
                     SET status = 'stopped',
-                        reasoning = CASE
-                            WHEN jsonb_typeof(reasoning -> 'continuations') = 'array'
-                            THEN jsonb_build_object('continuations', reasoning -> 'continuations')
-                            ELSE '{}'::jsonb
-                        END || %s::jsonb,
+                        reasoning = """
+                    + KEPT_REASONING_SQL
+                    + """ || %s::jsonb,
                         updated_at = now()
                     WHERE id = %s
                       AND status IN ('prewarming_cache', 'running', 'post_processing')
@@ -915,16 +922,14 @@ class Database:
         if int((running or {}).get("count") or 0) > 0:
             return False
         reasoning = {"code": "job_limit_reached", "limit": limit, "used": started, **record}
-        # ``continuations`` (written by the backend "continue" action) is history and is kept.
+        # ``continuations`` and ``unit_retries`` (backend operator actions) are history and are kept.
         row = conn.execute(
             """
             UPDATE public.scans
             SET status = %s,
-                reasoning = CASE
-                    WHEN jsonb_typeof(reasoning -> 'continuations') = 'array'
-                    THEN jsonb_build_object('continuations', reasoning -> 'continuations')
-                    ELSE '{}'::jsonb
-                END || %s::jsonb,
+                reasoning = """
+            + KEPT_REASONING_SQL
+            + """ || %s::jsonb,
                 updated_at = now()
             WHERE id = %s
             RETURNING id

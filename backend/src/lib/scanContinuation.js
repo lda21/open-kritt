@@ -34,6 +34,13 @@ function stepLabelOf(unitId) {
   return index > 0 ? text.slice(0, index) : null;
 }
 
+/** The `unit_retries` history of scan.reasoning (written by the retry-failed-units action), to keep. */
+export function keptUnitRetries(scan) {
+  const reasoning = isObject(scan?.reasoning) ? scan.reasoning : {};
+  const retries = Array.isArray(reasoning.unit_retries) ? reasoning.unit_retries.filter(isObject) : [];
+  return retries.length ? { unit_retries: retries } : {};
+}
+
 /** The job-limit outcome of a scan, from scan.reasoning (null when no limit cut its analysis). */
 export function jobLimitOutcome(scan) {
   const reasoning = isObject(scan?.reasoning) ? scan.reasoning : {};
@@ -233,7 +240,10 @@ export function planScanContinuation({
       jobLimit,
       status: 'pending',
       lastResumedAt: now,
-      reasoning: { continuations: [...outcome.continuations, entry].slice(-MAX_CONTINUATIONS_KEPT) },
+      reasoning: {
+        ...keptUnitRetries(scan),
+        continuations: [...outcome.continuations, entry].slice(-MAX_CONTINUATIONS_KEPT),
+      },
     },
   };
 }
