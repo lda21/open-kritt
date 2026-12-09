@@ -33,13 +33,35 @@ export function suggestedContinuationLimit(outcome, estimate) {
   return Math.ceil((used + extra) / 50) * 50;
 }
 
-/** Wording for a continuation estimate. */
+/**
+ * A hard cap to suggest for running a continuation to completion: room for several times the
+ * estimate (fan-out found at runtime makes estimates low), rounded up to a multiple of 100.
+ */
+export function suggestedRunToCompletionCap(outcome, estimate) {
+  const used = Number(outcome?.used) || 0;
+  const extra = Math.max(Number(estimate?.estimatedJobs) || 0, Number(outcome?.notStarted) || 0, 1);
+  return Math.ceil((used + Math.max(extra * 3, 100)) / 100) * 100;
+}
+
+/** Wording for a continuation estimate; says plainly when the remaining work is not known. */
 export function continuationEstimateText(estimate) {
   if (!estimate) return null;
-  const base = `About ${estimate.estimatedJobs} more analysis jobs (at least ${estimate.lowerBound})`;
-  return estimate.unknown
-    ? `${base}; the fan-out of some steps is unknown, so this may be low. If the new limit is reached again, the scan stops at it and can be continued again.`
-    : `${base}, estimated from the results per job this scan has produced. If the new limit is reached again, the scan stops at it and can be continued again.`;
+  const remaining = estimate.remainingWork ?? (estimate.unknown ? 'unknown' : 'estimated');
+  if (remaining === 'known') {
+    return `${estimate.estimatedJobs} more analysis jobs: the units left unstarted lead to no further units.`;
+  }
+  if (remaining === 'unknown') {
+    return (
+      `Remaining work is unknown: at least ${estimate.lowerBound} more analysis jobs. Some steps have produced no ` +
+      'results yet and units discover further units as they run, so a job limit is a guess; running to ' +
+      'completion with a hard cap avoids continuing again.'
+    );
+  }
+  return (
+    `About ${estimate.estimatedJobs} more analysis jobs (at least ${estimate.lowerBound}), extrapolated from the ` +
+    'results per job so far. Units discover further units as they run, so this can be low: if the new limit is ' +
+    'reached again, the scan stops at it and can be continued again, or run to completion with a hard cap.'
+  );
 }
 
 /** Validate a job limit typed for a continuation; returns an error message or null. */

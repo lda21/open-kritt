@@ -3,6 +3,7 @@
 // (continue scan, refresh assessment, account toggle) instead of re-implementing them in SQL.
 //
 //   node e2e_backend_actions.mjs continue-scan <scanId> <jobLimit>
+//   node e2e_backend_actions.mjs continue-scan-to-completion <scanId> <maxJobs>
 //   node e2e_backend_actions.mjs continuation <scanId>
 //   node e2e_backend_actions.mjs resume-scan <scanId>
 //   node e2e_backend_actions.mjs refresh-assessment <assessmentId> [jobLimit]
@@ -32,6 +33,12 @@ async function main() {
     if (action === 'continue-scan') {
       const { continueScan } = await import(join(backend, 'routes', 'scans.js'));
       const body = args[1] === 'null' ? { jobLimit: null } : { jobLimit: Number(args[1]) };
+      const result = await prisma.$transaction((tx) => continueScan(tx, BigInt(args[0]), body));
+      return { kind: result.kind, error: result.error ?? null, continuation: result.continuation ?? null };
+    }
+    if (action === 'continue-scan-to-completion') {
+      const { continueScan } = await import(join(backend, 'routes', 'scans.js'));
+      const body = { runToCompletion: true, maxJobs: Number(args[1]) };
       const result = await prisma.$transaction((tx) => continueScan(tx, BigInt(args[0]), body));
       return { kind: result.kind, error: result.error ?? null, continuation: result.continuation ?? null };
     }

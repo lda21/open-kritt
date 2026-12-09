@@ -29,7 +29,12 @@ import { lockWorkflowForScan } from '../lib/workflowLocks.js';
 import { lockPostScriptForScan } from '../lib/postScriptLocks.js';
 import { lockAgentSkillForScan } from '../lib/agentSkillLocks.js';
 import { lockScanForMutation } from '../lib/scanLocks.js';
-import { estimateContinuationJobs, jobLimitOutcome, planScanContinuation } from '../lib/scanContinuation.js';
+import {
+  CONTINUATION_MODES,
+  estimateContinuationJobs,
+  jobLimitOutcome,
+  planScanContinuation,
+} from '../lib/scanContinuation.js';
 import { listScanJobAuditEvents, parseJobAuditQuery } from '../lib/jobAudit.js';
 import {
   createFindingExport,
@@ -554,18 +559,37 @@ export async function scanContinuationPreview(db, scan) {
   };
 }
 
+const has = (body, key) => Object.prototype.hasOwnProperty.call(body, key);
+
 /**
- * Continue a scan its job limit cut: raise the limit and return it to `pending`. Only the units
- * the limit left unstarted (and what they lead to) run; nothing completed or given up reruns.
+ * The job limit and mode of a continue request. Either {jobLimit} (the new limit) or
+ * {runToCompletion: true, maxJobs}: run until no work remains, never past maxJobs jobs in total.
+ * Both count the jobs already started; a continued scan always has a limit.
  */
-export async function continueScan(tx, scanId, body, { checkAccessProgram = assertStoredAccessProgram } = {}) {
-  await lockScanForMutation(tx, scanId);
-  const scan = await tx.scan.findUnique({ where: { id: scanId } });
-  if (!scan) return { kind: 'not-found' };
-  if (
-    !Object.prototype.hasOwnProperty.call(body, 'jobLimit') &&
-    !Object.prototype.hasOwnProperty.call(body, 'job_limit')
-  ) {
+export function continuationRequest(body = {}) {
+  const runToCompletion = body.runToCompletion ?? body.run_to_completion;
+  if (runToCompletion !== undefined && typeof runToCompletion !== 'boolean') {
+    throw new ValidationError([{ field: 'runToCompletion', message: 'runToCompletion must be true or false.' }]);
+  }
+  const hasLimit = has(body, 'jobLimit') || has(body, 'job_limit');
+  if (runToCompletion) {
+    if (hasLimit) {
+      throw new ValidationError([
+        { field: 'jobLimit', message: 'Give maxJobs (the hard cap) to run to completion, not a jobLimit.' },
+      ]);
+    }
+    const maxJobs = validateScanJobLimit(body.maxJobs ?? body.max_jobs, 'maxJobs');
+    if (maxJobs === null) {
+      throw new ValidationError([
+        {
+          field: 'maxJobs',
+          message: 'Running to completion needs a hard cap: the most jobs in total, including those already started.',
+        },
+      ]);
+    }
+    return { jobLimit: maxJobs, mode: CONTINUATION_MODES.runToCompletion };
+  }
+  if (!hasLimit) {
     throw new ValidationError([
       { field: 'jobLimit', message: 'Give the new job limit (the total including the jobs already started).' },
     ]);
@@ -574,7 +598,19 @@ export async function continueScan(tx, scanId, body, { checkAccessProgram = asse
   if (jobLimit === null) {
     throw new ValidationError([{ field: 'jobLimit', message: 'A continued scan needs a job limit.' }]);
   }
-  const plan = planScanContinuation({ scan, jobLimit, runningJobs: await runningScanJobs(tx, scanId) });
+  return { jobLimit, mode: CONTINUATION_MODES.jobLimit };
+}
+
+/**
+ * Continue a scan its job limit cut: raise the limit and return it to `pending`. Only the units
+ * the limit left unstarted (and what they lead to) run; nothing completed or given up reruns.
+ */
+export async function continueScan(tx, scanId, body, { checkAccessProgram = assertStoredAccessProgram } = {}) {
+  await lockScanForMutation(tx, scanId);
+  const scan = await tx.scan.findUnique({ where: { id: scanId } });
+  if (!scan) return { kind: 'not-found' };
+  const { jobLimit, mode } = continuationRequest(body);
+  const plan = planScanContinuation({ scan, jobLimit, mode, runningJobs: await runningScanJobs(tx, scanId) });
   if (plan.kind !== 'ok') return plan;
   await checkAccessProgram(tx, scan);
   const updated = await tx.scan.update({ where: { id: scanId }, data: plan.data });
@@ -1052,8 +1088,10 @@ router.get('/:id/continuation', async (req, res, next) => {
   }
 });
 
-// POST /api/scans/:id/continue — {jobLimit}: run the units a completed or stopped scan's job limit
-// left unstarted. Completed units and units given up after retries or provider refusals never rerun.
+// POST /api/scans/:id/continue — {jobLimit} or {runToCompletion: true, maxJobs}: run the units a
+// completed or stopped scan's job limit left unstarted, up to the new limit, or until no work remains
+// within the hard cap maxJobs. Completed units and units given up after retries or provider refusals
+// never rerun.
 router.post('/:id/continue', async (req, res, next) => {
   try {
     const id = BigInt(req.params.id);

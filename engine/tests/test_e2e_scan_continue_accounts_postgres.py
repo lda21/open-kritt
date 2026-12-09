@@ -562,3 +562,44 @@ def test_continue_scan_with_account_exhaustion_toggle_and_block(scan_env):
     # Nothing left to continue: the action is refused.
     refused = backend("continue-scan", env.scan_id, third_limit + 10)
     assert refused["ok"] and refused["result"]["kind"] == "conflict", refused
+
+
+def test_continue_scan_to_completion_runs_until_no_work_remains_within_the_cap(scan_env):
+    """The estimate cannot see fan-out that later units discover; running to completion does not need it."""
+
+    env = scan_env
+    row = run_scan(env)
+    assert row["status"] == "completed" and row["reasoning"]["code"] == "job_limit_reached"
+    assert row["jobs_started"] == FIRST_LIMIT
+    preview = backend("continuation", env.scan_id)["result"]
+    # Traces left unstarted lead to investigations: the remaining work is not known in advance.
+    assert preview["estimate"]["remainingWork"] in ("estimated", "unknown")
+    assert "not known in advance" in preview["estimate"]["note"]
+
+    # A cap at or below the jobs already started is refused; nothing changes.
+    refused = backend("continue-scan-to-completion", env.scan_id, FIRST_LIMIT)
+    assert refused["ok"] and refused["result"]["kind"] == "conflict", refused
+    assert "above" in refused["result"]["error"]
+
+    # A cap below what the scan needs: it stops at the cap and can be continued again.
+    cap = FIRST_LIMIT + 3
+    accepted = backend("continue-scan-to-completion", env.scan_id, cap)
+    assert accepted["ok"] and accepted["result"]["kind"] == "ok", accepted
+    entry = accepted["result"]["continuation"]
+    assert (entry["mode"], entry["max_jobs"], entry["new_limit"]) == ("run_to_completion", cap, cap)
+    row = run_scan(env)
+    assert row["status"] == "completed" and row["reasoning"]["code"] == "job_limit_reached"
+    assert row["jobs_started"] == cap
+    assert not_started(row)
+
+    # A generous cap: the scan runs until no work remains, well below the cap.
+    accepted = backend("continue-scan-to-completion", env.scan_id, 10_000)
+    assert accepted["ok"] and accepted["result"]["kind"] == "ok", accepted
+    row = run_scan(env)
+    assert row["status"] == "completed", row["reasoning"]
+    assert row["reasoning"].get("code") != "job_limit_reached"
+    assert not not_started(row)
+    assert row["jobs_started"] == TOTAL_UNITS
+    assert row["job_limit"] == 10_000
+    modes = [item.get("mode") for item in row["reasoning"]["continuations"]]
+    assert modes == ["run_to_completion", "run_to_completion"]

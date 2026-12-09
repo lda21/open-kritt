@@ -196,8 +196,8 @@ export const api = {
   updateScan: (id, body) => request(`/scans/${id}`, { method: 'PATCH', body }),
   // scans cut by their job limit: estimate, then continue only the units never started
   scanContinuation: (id) => request(`/scans/${encodeURIComponent(id)}/continuation`),
-  continueScan: (id, jobLimit) =>
-    request(`/scans/${encodeURIComponent(id)}/continue`, { method: 'POST', body: { jobLimit } }),
+  // body: {jobLimit} (a new limit) or {runToCompletion: true, maxJobs} (until no work remains, hard cap)
+  continueScan: (id, body) => request(`/scans/${encodeURIComponent(id)}/continue`, { method: 'POST', body }),
   // model providers currently configured for the engine
   modelProviders: () => request('/model-providers'),
   // configured providers and their selectable model catalogs
