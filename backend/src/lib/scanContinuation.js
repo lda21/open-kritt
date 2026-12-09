@@ -10,11 +10,19 @@
 //
 // Units started by the continuation can produce further units (a traced flow is investigated by
 // the next workflow depth), so the number of jobs is estimated from what the scan's own steps
-// produced so far.
+// produced so far. Fan-out is only discovered as units run, so such an estimate can undershoot:
+// the preview says so (remainingWork), and a continuation can instead run to completion under a
+// hard cap ({runToCompletion: true, maxJobs}): the job limit becomes the cap and the scan runs
+// until no work remains or the cap is reached, whichever comes first. The engine already stops a
+// scan only when no work remains or the limit is reached, so both modes set the job limit; the
+// mode is recorded on the continuation entry.
 
 export const JOB_LIMIT_CODE = 'job_limit_reached';
 export const CONTINUABLE_SCAN_STATUSES = Object.freeze(['completed', 'stopped']);
 export const MAX_CONTINUATIONS_KEPT = 50;
+export const CONTINUATION_MODES = Object.freeze({ jobLimit: 'job_limit', runToCompletion: 'run_to_completion' });
+// remainingWork of an estimate: how much of the work a continuation would do is known now.
+export const REMAINING_WORK = Object.freeze({ known: 'known', estimated: 'estimated', unknown: 'unknown' });
 
 function isObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -24,6 +32,13 @@ function stepLabelOf(unitId) {
   const text = String(unitId ?? '');
   const index = text.lastIndexOf('#');
   return index > 0 ? text.slice(0, index) : null;
+}
+
+/** The `unit_retries` history of scan.reasoning (written by the retry-failed-units action), to keep. */
+export function keptUnitRetries(scan) {
+  const reasoning = isObject(scan?.reasoning) ? scan.reasoning : {};
+  const retries = Array.isArray(reasoning.unit_retries) ? reasoning.unit_retries.filter(isObject) : [];
+  return retries.length ? { unit_retries: retries } : {};
 }
 
 /** The job-limit outcome of a scan, from scan.reasoning (null when no limit cut its analysis). */
@@ -86,17 +101,21 @@ export function estimateContinuationJobs({ steps = [], stepStats = {}, notStarte
   const costFrom = (depth) => {
     if (memo.has(depth)) return memo.get(depth);
     const next = depths.find((value) => value > depth);
-    let cost = { jobs: 1, unknown: false };
+    let cost = { jobs: 1, unknown: false, extrapolated: false };
     if (next !== undefined) {
       const perUnitSteps = byDepth.get(next).filter((step) => !step.consumeAll).length;
       const factor = fanOut.get(depth);
       if (perUnitSteps > 0) {
         if (factor === null) {
-          cost = { jobs: 1, unknown: true };
+          cost = { jobs: 1, unknown: true, extrapolated: true };
         } else {
           const child = costFrom(next);
-          cost = { jobs: 1 + factor * perUnitSteps * child.jobs, unknown: child.unknown };
+          // Further units follow from results these units have not produced yet: extrapolated.
+          cost = { jobs: 1 + factor * perUnitSteps * child.jobs, unknown: child.unknown, extrapolated: true };
         }
+      } else if (byDepth.get(next).length > 0) {
+        // A step that takes every result of this depth runs once more; not counted per unit.
+        cost = { ...cost, extrapolated: true };
       }
     }
     memo.set(depth, cost);
@@ -106,6 +125,7 @@ export function estimateContinuationJobs({ steps = [], stepStats = {}, notStarte
   const stepByName = new Map(steps.map((step) => [step.name, step.depth]));
   let jobs = 0;
   let unknown = false;
+  let extrapolated = false;
   const perStep = [];
   for (const entry of notStartedBySteps) {
     const depth =
@@ -114,6 +134,7 @@ export function estimateContinuationJobs({ steps = [], stepStats = {}, notStarte
       stepByName.get(entry.stepName);
     if (depth === undefined || depth === null) {
       unknown = true;
+      extrapolated = true;
       jobs += entry.count;
       perStep.push({ ...entry, depth: null, estimatedJobs: entry.count, unknown: true });
       continue;
@@ -121,15 +142,44 @@ export function estimateContinuationJobs({ steps = [], stepStats = {}, notStarte
     const cost = costFrom(depth);
     jobs += entry.count * cost.jobs;
     unknown = unknown || cost.unknown;
+    extrapolated = extrapolated || cost.extrapolated;
     perStep.push({ ...entry, depth, estimatedJobs: Math.ceil(entry.count * cost.jobs), unknown: cost.unknown });
   }
+  const lowerBound = notStartedBySteps.reduce((sum, entry) => sum + entry.count, 0);
+  const remainingWork = unknown
+    ? REMAINING_WORK.unknown
+    : extrapolated
+      ? REMAINING_WORK.estimated
+      : REMAINING_WORK.known;
   return {
     estimatedJobs: Math.ceil(jobs),
-    lowerBound: notStartedBySteps.reduce((sum, entry) => sum + entry.count, 0),
+    lowerBound,
     unknown,
+    remainingWork,
+    note: remainingWorkNote(remainingWork, lowerBound),
     fanOut: depths.map((depth) => ({ depth, resultsPerJob: fanOut.get(depth) })),
     perStep,
   };
+}
+
+function remainingWorkNote(remainingWork, lowerBound) {
+  if (remainingWork === REMAINING_WORK.known) {
+    return `The ${lowerBound} units left unstarted are the whole remaining work: they lead to no further units.`;
+  }
+  const runtime =
+    'The units left unstarted lead to further units that are only discovered as they run, ' +
+    'so the remaining work is not known in advance.';
+  if (remainingWork === REMAINING_WORK.unknown) {
+    return (
+      `Remaining work is unknown: at least ${lowerBound} jobs. ${runtime} Some steps have produced no ` +
+      'results yet, so their fan-out cannot be estimated. Run to completion with a hard cap rather than ' +
+      'guessing a job limit.'
+    );
+  }
+  return (
+    `${runtime} The estimate extrapolates the results per job this scan has produced so far and can be low; ` +
+    'to avoid continuing again, run to completion with a hard cap.'
+  );
 }
 
 /**
@@ -137,7 +187,13 @@ export function estimateContinuationJobs({ steps = [], stepStats = {}, notStarte
  * scan update: the raised limit, status `pending` and reasoning reduced to its continuation
  * history (the engine records the outcome of the continued run again).
  */
-export function planScanContinuation({ scan, jobLimit, runningJobs = 0, now = new Date() }) {
+export function planScanContinuation({
+  scan,
+  jobLimit,
+  runningJobs = 0,
+  now = new Date(),
+  mode = CONTINUATION_MODES.jobLimit,
+}) {
   const outcome = jobLimitOutcome(scan);
   if (!outcome?.reached) {
     return { kind: 'conflict', error: 'This scan was not cut by its job limit, so there is nothing to continue.' };
@@ -155,11 +211,16 @@ export function planScanContinuation({ scan, jobLimit, runningJobs = 0, now = ne
   if (jobLimit !== null && jobLimit <= started) {
     return {
       kind: 'conflict',
-      error: `Raise the job limit above the ${started} jobs already started (or remove it) to continue.`,
+      error:
+        mode === CONTINUATION_MODES.runToCompletion
+          ? `The cap counts the ${started} jobs already started, so it must be above ${started}.`
+          : `Raise the job limit above the ${started} jobs already started (or remove it) to continue.`,
     };
   }
   const entry = {
     at: now.toISOString(),
+    mode,
+    ...(mode === CONTINUATION_MODES.runToCompletion ? { max_jobs: jobLimit } : {}),
     previous_status: scan.status,
     previous_limit: outcome.limit,
     new_limit: jobLimit,
@@ -179,7 +240,10 @@ export function planScanContinuation({ scan, jobLimit, runningJobs = 0, now = ne
       jobLimit,
       status: 'pending',
       lastResumedAt: now,
-      reasoning: { continuations: [...outcome.continuations, entry].slice(-MAX_CONTINUATIONS_KEPT) },
+      reasoning: {
+        ...keptUnitRetries(scan),
+        continuations: [...outcome.continuations, entry].slice(-MAX_CONTINUATIONS_KEPT),
+      },
     },
   };
 }

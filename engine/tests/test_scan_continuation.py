@@ -56,7 +56,7 @@ def test_postgres_continuation_keeps_history_and_admits_only_new_slots(pg):  # n
              harness, status, scopes, job_limit, jobs_started, reasoning)
         VALUES (1, 1, 'example/app', 'abc', 'full', '{}', '{"job_limit_action": "complete"}', 'm', 'codex',
                 'running', '{"files": [], "lines": []}', 2, 2,
-                '{"continuations": [{"previous_limit": 1, "new_limit": 2}]}')
+                '{"continuations": [{"previous_limit": 1, "new_limit": 2}], "unit_retries": [{"retried_units": 1}]}')
         RETURNING id
         """
     ).fetchone()["id"]
@@ -83,6 +83,7 @@ def test_postgres_continuation_keeps_history_and_admits_only_new_slots(pg):  # n
     reasoning = pg.execute("SELECT reasoning FROM public.scans WHERE id = %s", (scan_id,)).fetchone()["reasoning"]
     assert reasoning["code"] == "job_limit_reached"
     assert reasoning["continuations"] == [{"previous_limit": 1, "new_limit": 2}]
+    assert reasoning["unit_retries"] == [{"retried_units": 1}]
     assert reasoning["incomplete_units"][0]["step_id"] == 5
 
     # The continue action: limit raised, status pending; the engine admits the scan as running.
@@ -100,3 +101,36 @@ def test_postgres_continuation_keeps_history_and_admits_only_new_slots(pg):  # n
     # A unit that is running or completed is never claimed again; the limit is used up again.
     assert claim(1) is None
     assert claim(2) is None
+
+
+def test_postgres_error_and_job_limit_stop_keep_both_operator_histories(pg):  # noqa: F811
+    from open_kritt_engine.db import Database
+
+    db = Database("")
+    history = '{"continuations": [{"new_limit": 2}], "unit_retries": [{"retried_units": 4}], "code": "x"}'
+    scan_id = pg.execute(
+        """
+        INSERT INTO public.scans
+            (workflow_id, post_script_id, repo_full, commit_sha, repo_scope, dependencies, configuration, model,
+             harness, status, scopes, job_limit, jobs_started, reasoning)
+        VALUES (1, 1, 'example/app', 'abc', 'full', '{}', '{}', 'm', 'codex',
+                'running', '{"files": [], "lines": []}', 1, 1, %s)
+        RETURNING id
+        """,
+        (history,),
+    ).fetchone()["id"]
+
+    def reasoning():
+        return pg.execute("SELECT reasoning FROM public.scans WHERE id = %s", (scan_id,)).fetchone()["reasoning"]
+
+    assert db.set_scan_status_if_active(pg, scan_id, "failed", error="boom")
+    assert reasoning() == {"continuations": [{"new_limit": 2}], "unit_retries": [{"retried_units": 4}], "error": "boom"}
+
+    # The job-limit stop of a scan with nothing running keeps both histories as well.
+    pg.execute("UPDATE public.scans SET status = 'running', reasoning = %s WHERE id = %s", (history, scan_id))
+    scan = {"job_limit": 1, "jobs_started": 1}
+    stopped = not db.claim_logical_job_slot(pg, scan=scan, scan_id=scan_id, already_started=False)
+    assert stopped
+    kept = reasoning()
+    assert kept["code"] == "job_limit_reached"
+    assert kept["continuations"] == [{"new_limit": 2}] and kept["unit_retries"] == [{"retried_units": 4}]

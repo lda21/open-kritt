@@ -6,7 +6,7 @@ import { usePageChrome } from '../context/ui.jsx';
 import { CardLinkOverlay, Spinner, ErrorState, EmptyState, StatusBadge, Button } from '../components/ui.jsx';
 import LinkifiedText from '../components/LinkifiedText.jsx';
 import { duplicateScanPath } from '../lib/scanDuplication.js';
-import { isScanDeletable, repoSourceLabel } from '../lib/scanPresentation.js';
+import { isScanDeletable, repoSourceLabel, scanFailureFigures } from '../lib/scanPresentation.js';
 import { useModalDialog } from '../lib/useModalDialog.js';
 import {
   providerCapacityAutoscalePresentation,
@@ -459,10 +459,8 @@ function ScanCard({ scan, to, onResume, onToggleError, onDelete, busy, errorExpa
   const storageWarning = storageWarningPresentation(scan.reasoning);
   const summary = scan.statusSummary || {};
   const latestError = summary.latestError;
-  const currentFailedAttempts = summary.currentFailedAttempts ?? summary.failedAttempts ?? 0;
-  const failedLabel = currentFailedAttempts
-    ? `Failed after ${currentFailedAttempts} failed attempt${currentFailedAttempts === 1 ? '' : 's'}`
-    : 'Failed';
+  const { failed: failedCount, unit: failedUnit } = scanFailureFigures(summary);
+  const failedLabel = failedCount ? `Failed · ${failedCount} ${failedUnit}` : 'Failed';
   const modelOverrideCount = Object.keys(scan.modelOverrides || {}).length;
 
   return (
@@ -931,8 +929,8 @@ function ErrorFixLinks({ knownError }) {
 function StatusMini({ scan }) {
   const summary = scan.statusSummary || {};
   const active = summary.activeJobs || [];
-  const currentFailedAttempts = summary.currentFailedAttempts ?? summary.failedAttempts ?? 0;
   const rateLimited = scan.status === 'rate_limited';
+  const failures = scanFailureFigures(summary, { rateLimited });
   const first = active[0];
   const completedLineages = summary.completedStepLineages ?? summary.stepCompletedAttempts ?? 0;
   const expectedLineages = summary.expectedStepLineages ?? summary.stepAttempts ?? 0;
@@ -953,11 +951,12 @@ function StatusMini({ scan }) {
         </span>
       )}
       {summary.totalAttempts > 0 && <span>{summary.totalAttempts} attempts</span>}
-      {currentFailedAttempts > 0 && (
+      {failures.failed > 0 && (
         <span style={{ color: rateLimited ? 'var(--pend)' : 'var(--fail)' }}>
-          {currentFailedAttempts} {rateLimited ? 'attempt errors' : 'failed'}
+          {failures.failed} {failures.unit}
         </span>
       )}
+      {failures.retried > 0 && <span>{failures.retried} retried, succeeded</span>}
       {summary.postRunningAttempts > 0 && <span>{summary.postRunningAttempts} post running</span>}
     </div>
   );

@@ -76,7 +76,8 @@ export function scanProgressRows(assessment, scanDetails = {}, operationsRows = 
     const jobLimit = num(detail?.jobLimit ?? member.jobLimit);
     const done = summary ? int(summary.completedAttempts) : null;
     const running = summary ? int(summary.runningAttempts) : int(member.activeJobCount);
-    const failed = summary ? int(summary.failedAttempts) : null;
+    // Units that failed and never completed; a failure a retry superseded is not a failure.
+    const failed = summary ? int(summary.failedUnits ?? summary.failedAttempts) : null;
     const queued = ops ? num(ops.queued) : null;
     const terminal = ['completed', 'failed', 'stopped'].includes(status);
     // Step jobs still allowed to start under the job limit.

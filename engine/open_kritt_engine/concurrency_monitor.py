@@ -199,28 +199,58 @@ def operations_counts(db, *, window_seconds: float = THROUGHPUT_WINDOW_SECONDS) 
         result["active_scans"] = {str(row.get("scan_id")): row.get("status") for row in rows if row.get("scan_id")}
         rows = conn.execute(
             """
-            SELECT m.scan_id::text AS scan_id,
-                   count(*) FILTER (WHERE m.status = 'completed') AS done,
-                   count(*) FILTER (WHERE m.status = 'failed') AS failed,
-                   count(*) FILTER (WHERE m.status = 'running') AS running,
-                   count(*) FILTER (WHERE m.status = 'running' AND coalesce(m.kind, 'step') = 'step') AS running_step,
-                   count(*) FILTER (WHERE m.status = 'completed' AND m.updated_at >= now() - make_interval(secs => %s))
-                       AS recent_completed,
-                   count(*) FILTER (WHERE m.status = 'completed' AND coalesce(m.kind, 'step') = 'step'
-                                     AND m.updated_at >= now() - make_interval(secs => %s)) AS recent_completed_step,
-                   extract(epoch FROM now() - min(m.run_started_at)) AS first_started_seconds_ago
-            FROM workflows.step_metadata m
-            JOIN public.scans s ON s.id = m.scan_id
-            WHERE s.status = ANY(%s)
-            GROUP BY m.scan_id
-            ORDER BY m.scan_id
+            SELECT u.scan_id::text AS scan_id,
+                   sum(u.done) AS done,
+                   -- Units (job keys) that failed and never completed; a failure a retry or a
+                   -- resume superseded is counted under ``retried``, not as a failure. One pass
+                   -- grouped by unit key (no correlated lookup per failed row).
+                   count(*) FILTER (WHERE u.has_failed AND NOT u.has_completed) AS failed,
+                   count(*) FILTER (WHERE u.has_failed AND u.has_completed) AS retried,
+                   sum(u.failed_attempts) AS failed_attempts,
+                   sum(u.running) AS running,
+                   sum(u.running_step) AS running_step,
+                   sum(u.recent_completed) AS recent_completed,
+                   sum(u.recent_completed_step) AS recent_completed_step,
+                   extract(epoch FROM now() - min(u.first_started)) AS first_started_seconds_ago
+            FROM (
+                SELECT m.scan_id,
+                       count(*) FILTER (WHERE m.status = 'completed') AS done,
+                       bool_or(m.status = 'failed') AS has_failed,
+                       bool_or(m.status = 'completed') AS has_completed,
+                       count(*) FILTER (WHERE m.status = 'failed') AS failed_attempts,
+                       count(*) FILTER (WHERE m.status = 'running') AS running,
+                       count(*) FILTER (WHERE m.status = 'running' AND coalesce(m.kind, 'step') = 'step')
+                           AS running_step,
+                       count(*) FILTER (WHERE m.status = 'completed'
+                                         AND m.updated_at >= now() - make_interval(secs => %s)) AS recent_completed,
+                       count(*) FILTER (WHERE m.status = 'completed' AND coalesce(m.kind, 'step') = 'step'
+                                         AND m.updated_at >= now() - make_interval(secs => %s))
+                           AS recent_completed_step,
+                       min(m.run_started_at) AS first_started
+                FROM workflows.step_metadata m
+                JOIN public.scans s ON s.id = m.scan_id
+                WHERE s.status = ANY(%s)
+                GROUP BY m.scan_id, coalesce(m.kind, 'step'), m.step_id, coalesce(m.prev_id, 0), m.prev_table,
+                         coalesce(m.repeat_run, 1), m.post_script_id, m.batch_index
+            ) u
+            GROUP BY u.scan_id
+            ORDER BY u.scan_id
             """,
             (window, window, list(ACTIVE_SCAN_STATUSES)),
         ).fetchall()
         result["scan_jobs"] = {
             str(row.get("scan_id")): {
                 key: int(row.get(key) or 0)
-                for key in ("done", "failed", "running", "running_step", "recent_completed", "recent_completed_step")
+                for key in (
+                    "done",
+                    "failed",
+                    "retried",
+                    "failed_attempts",
+                    "running",
+                    "running_step",
+                    "recent_completed",
+                    "recent_completed_step",
+                )
             }
             | {"first_started_seconds_ago": _seconds_ago(row.get("first_started_seconds_ago"))}
             for row in rows

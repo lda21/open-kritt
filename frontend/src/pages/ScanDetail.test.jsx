@@ -359,6 +359,42 @@ describe('resumed scan error history', () => {
     expect(html).not.toContain('Fix account');
   });
 
+  it('shows failures a later attempt superseded as retried, not as failed units', () => {
+    const html = renderToStaticMarkup(
+      createElement(ScanStatusPanel, {
+        scan: {
+          status: 'completed',
+          statusSummary: {
+            totalAttempts: 5,
+            failedAttempts: 4,
+            currentFailedAttempts: 0,
+            failedUnits: 0,
+            retriedUnits: 2,
+            recentErrors: [
+              {
+                id: 'superseded-1',
+                superseded: true,
+                source: 'Workflow step',
+                title: '1 · Map entry points',
+                phaseLabel: 'Failed',
+                message: 'step failed after 1 attempt: access program unavailable',
+                knownError: {
+                  title: 'Access program',
+                  fixLinks: [{ label: 'Fix access', url: 'https://example.com' }],
+                },
+              },
+            ],
+          },
+        },
+      })
+    );
+
+    expect(html).toContain('Failed units');
+    expect(html).toContain('Retried, succeeded');
+    expect(html).toContain('Retried, succeeded · Workflow step');
+    expect(html).not.toContain('Fix access');
+  });
+
   it('renders all five server-provided failure causes', () => {
     const html = renderToStaticMarkup(
       createElement(ScanStatusPanel, {

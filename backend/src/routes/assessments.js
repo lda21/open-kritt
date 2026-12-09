@@ -19,7 +19,14 @@ import {
   validateLaunchAction,
   validateLaunchRequest,
 } from '../lib/assessmentLaunch.js';
-import { planAssessmentRefresh, refreshAvailability, validateRefreshRequest } from '../lib/assessmentRefresh.js';
+import {
+  planAssessmentRefresh,
+  planIntegrityAcknowledgement,
+  refreshAvailability,
+  refreshRoundJobFilter,
+  validateIntegrityAcknowledgement,
+  validateRefreshRequest,
+} from '../lib/assessmentRefresh.js';
 import { modelCatalogEntry } from '../lib/modelCatalog.js';
 import { logger } from '../lib/logger.js';
 import { assembleScans } from '../lib/repo.js';
@@ -225,6 +232,9 @@ export async function changeAssessmentStatus(tx, id, requestedStatus) {
     // Retry: the failed jobs of the current stage run again, except jobs the
     // provider blocked under its cyber-safety policy. Those stay failed (the
     // assessment continues without them), so a blocked request is never resent.
+    // During a refresh round only that round's failed jobs run again (the engine
+    // claims only them too): a failed job of the original run would re-validate a
+    // finding the round does not target and trip the round's integrity check.
     await tx.assessmentJob.updateMany({
       where: {
         assessmentId: id,
@@ -232,6 +242,7 @@ export async function changeAssessmentStatus(tx, id, requestedStatus) {
         status: 'failed',
         kind: { not: 'plan' },
         OR: [{ error: null }, { NOT: { error: { contains: CYBER_SAFETY_BLOCK_MARKER } } }],
+        ...refreshRoundJobFilter(existing.configuration),
       },
       data: { status: 'pending', availableAt: new Date(), error: null },
     });
@@ -563,6 +574,41 @@ export async function refreshAssessment(
   return { kind: 'ok', assessment, round: plan.round };
 }
 
+/**
+ * Acknowledge the failed integrity check of a refresh round (an audited operator decision): the
+ * override is recorded on the round, the round's failed report job runs again and the engine
+ * completes the round while the losses do not exceed what was acknowledged.
+ */
+export async function acknowledgeRefreshIntegrity(tx, id, body, { requestId = null, now = new Date() } = {}) {
+  const request = validateIntegrityAcknowledgement(body);
+  const existing = await lockAssessment(tx, id);
+  if (!existing) return { kind: 'not-found' };
+  const plan = planIntegrityAcknowledgement({ assessment: existing, request, requestId, now });
+  if (plan.kind !== 'ok') return plan;
+  await tx.assessmentJob.updateMany({
+    where: {
+      assessmentId: id,
+      stage: 'report',
+      status: 'failed',
+      kind: { not: 'plan' },
+      ...refreshRoundJobFilter(existing.configuration),
+    },
+    data: { status: 'pending', availableAt: now, error: null },
+  });
+  const assessment = await tx.securityAssessment.update({ where: { id }, data: plan.data });
+  logger.warn(
+    {
+      assessmentId: String(id),
+      round: plan.round,
+      acknowledgedBy: plan.override.by,
+      requestId,
+      counts: plan.override.counts,
+    },
+    'refresh integrity failure acknowledged by operator'
+  );
+  return { kind: 'ok', assessment, round: plan.round, override: plan.override };
+}
+
 // Member scans of an assessment with progress, plus the scans it proceeded without.
 async function assessmentMembers(row) {
   const launch = storedLaunch(row.configuration);
@@ -634,6 +680,24 @@ router.post('/:id/refresh', async (req, res, next) => {
     const id = routeId(req, res);
     if (id === null) return;
     const result = await prisma.$transaction((tx) => refreshAssessment(tx, id, req.body), { timeout: 30_000 });
+    if (result.kind === 'not-found') return res.status(404).json({ error: 'Assessment not found.' });
+    if (result.kind === 'conflict') return res.status(409).json({ error: result.error });
+    res.json(serializeAssessment({ ...result.assessment, report: result.assessment.report ? {} : null }));
+  } catch (e) {
+    next(e);
+  }
+});
+
+// POST /api/assessments/:id/refresh-integrity/acknowledge — {reason, acknowledgedBy}: accept the
+// losses a failed refresh integrity check reported, so the round completes (recorded and audited).
+router.post('/:id/refresh-integrity/acknowledge', async (req, res, next) => {
+  try {
+    const id = routeId(req, res);
+    if (id === null) return;
+    const result = await prisma.$transaction(
+      (tx) => acknowledgeRefreshIntegrity(tx, id, req.body, { requestId: req.id ? String(req.id) : null }),
+      { timeout: 30_000 }
+    );
     if (result.kind === 'not-found') return res.status(404).json({ error: 'Assessment not found.' });
     if (result.kind === 'conflict') return res.status(409).json({ error: result.error });
     res.json(serializeAssessment({ ...result.assessment, report: result.assessment.report ? {} : null }));

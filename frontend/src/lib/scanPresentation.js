@@ -64,3 +64,36 @@ export function repoSourceLabel(scan) {
   if (scan?.repoProvider === 'azure-devops') return 'Azure DevOps';
   return 'GitHub';
 }
+
+function count(value) {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? Math.floor(number) : 0;
+}
+
+/**
+ * Failure figures of a scan status summary. A unit (job key) writes one metadata row per
+ * attempt, so failed rows overstate failures: a unit that failed and completed on a retry or a
+ * resume is `retried`, not failed. `failed` counts units without a completed attempt; older
+ * backends without unit figures fall back to the failed attempts of the current run.
+ * While rate limited, the failed attempts are shown as attempt errors.
+ */
+export function scanFailureFigures(summary = {}, { rateLimited = false } = {}) {
+  const attempts = count(summary?.currentFailedAttempts ?? summary?.failedAttempts);
+  const hasUnits = summary?.failedUnits !== undefined && summary?.failedUnits !== null;
+  if (rateLimited) {
+    return { failed: attempts, retried: count(summary?.retriedUnits), label: 'Attempt errors', unit: 'attempt errors' };
+  }
+  return {
+    failed: hasUnits ? count(summary.failedUnits) : attempts,
+    retried: count(summary?.retriedUnits),
+    label: hasUnits ? 'Failed units' : 'Failed',
+    unit: hasUnits ? 'failed units' : 'failed',
+  };
+}
+
+/** Prefix of a listed scan error: from a previous run, or a failure a later attempt superseded. */
+export function scanErrorContext(error) {
+  if (error?.previousRun) return { muted: true, prefix: 'Previous run · ' };
+  if (error?.superseded) return { muted: true, prefix: 'Retried, succeeded · ' };
+  return { muted: false, prefix: '' };
+}

@@ -24,6 +24,25 @@ export function refreshRounds(configuration) {
   return Array.isArray(value) ? value.filter(isObject) : [];
 }
 
+/** The number of the refresh round in progress (the last round, while it is `requested`), or null. */
+export function activeRefreshRound(configuration) {
+  const rounds = refreshRounds(configuration);
+  const last = rounds[rounds.length - 1];
+  if (!last || last.state !== 'requested') return null;
+  const round = Number(last.round);
+  return Number.isSafeInteger(round) ? round : null;
+}
+
+/**
+ * Prisma filter limiting assessment jobs to the refresh round in progress (every job of a round
+ * carries `target.refresh`), or an empty filter outside a round. A retry during a round must not
+ * re-queue failed jobs of an earlier run: they would re-validate findings the round never targets.
+ */
+export function refreshRoundJobFilter(configuration) {
+  const round = activeRefreshRound(configuration);
+  return round === null ? {} : { target: { path: ['refresh'], equals: round } };
+}
+
 /** Validate the optional new job limit of a refresh request. */
 export function validateRefreshRequest(rawBody) {
   const body = isObject(rawBody) ? rawBody : {};
@@ -109,6 +128,101 @@ export function planAssessmentRefresh({ assessment, availability, jobLimit = nul
       configuration: { ...configuration, job_limit: limit, [REFRESHES_KEY]: [...rounds, round] },
       status: 'pending',
       stage: 'collect',
+      error: null,
+      updatedAt: now,
+    },
+  };
+}
+
+// Recovery from a failed integrity check (POST /api/assessments/:id/refresh-integrity/acknowledge).
+//
+// A refresh round whose integrity check failed keeps the previous report and fails the assessment.
+// The operator either restores the findings from a backup and retries, or acknowledges the loss:
+// the acknowledgement (who, when, why and the counts acknowledged) is recorded on the round as
+// configuration.refreshes[n].integrity.overridden, the round's report job runs again and the
+// engine completes the round while no violation count exceeds the acknowledged counts.
+
+export const INTEGRITY_REASON_MIN = 20;
+export const INTEGRITY_REASON_MAX = 2000;
+export const INTEGRITY_ACTOR_MAX = 200;
+export const INTEGRITY_COUNT_KEYS = [
+  'violations',
+  'disappeared',
+  'lost_rank',
+  'lost_severity',
+  'lost_impact_level',
+  'changed_severity',
+  'changed_impact_level',
+  'changed_verdict',
+  'changed_canonical',
+];
+
+/** Validate an acknowledgement: {reason, acknowledgedBy}, both typed by the operator. */
+export function validateIntegrityAcknowledgement(rawBody) {
+  const body = isObject(rawBody) ? rawBody : {};
+  const allowed = ['reason', 'acknowledgedBy', 'acknowledged_by'];
+  const errors = Object.keys(body)
+    .filter((key) => !allowed.includes(key))
+    .map((key) => ({ field: key, message: 'Only reason and acknowledgedBy can be given.' }));
+  const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
+  const rawBy = body.acknowledgedBy ?? body.acknowledged_by;
+  const by = typeof rawBy === 'string' ? rawBy.trim() : '';
+  if (reason.length < INTEGRITY_REASON_MIN || reason.length > INTEGRITY_REASON_MAX) {
+    errors.push({
+      field: 'reason',
+      message: `Give a reason of ${INTEGRITY_REASON_MIN} to ${INTEGRITY_REASON_MAX} characters for accepting the loss.`,
+    });
+  }
+  if (!by || by.length > INTEGRITY_ACTOR_MAX) {
+    errors.push({
+      field: 'acknowledgedBy',
+      message: `Name who acknowledges (1 to ${INTEGRITY_ACTOR_MAX} characters).`,
+    });
+  }
+  if (errors.length) throw new ValidationError(errors);
+  return { reason, acknowledgedBy: by };
+}
+
+/**
+ * Decide an acknowledgement. Pure. Returns {kind: 'conflict', error} or {kind: 'ok', round, data}
+ * where data returns the assessment to `pending` with the override recorded on the active round.
+ */
+export function planIntegrityAcknowledgement({ assessment, request, requestId = null, now = new Date() }) {
+  const configuration = isObject(assessment.configuration) ? assessment.configuration : {};
+  const round = activeRefreshRound(configuration);
+  const rounds = refreshRounds(configuration);
+  const entry = rounds[rounds.length - 1];
+  const integrity = isObject(entry?.integrity) ? entry.integrity : null;
+  if (
+    round === null ||
+    assessment.status !== 'failed' ||
+    assessment.stage !== 'report' ||
+    !integrity?.checked ||
+    integrity.passed !== false
+  ) {
+    return {
+      kind: 'conflict',
+      error: 'Only an assessment whose refresh round failed its integrity check can have the failure acknowledged.',
+    };
+  }
+  const counts = Object.fromEntries(INTEGRITY_COUNT_KEYS.map((key) => [key, Number(integrity[key]) || 0]));
+  const override = {
+    by: request.acknowledgedBy,
+    at: now.toISOString(),
+    reason: request.reason,
+    request_id: requestId,
+    checked_at: integrity.checked_at ?? null,
+    counts,
+  };
+  const previous = Array.isArray(integrity.overrides) ? integrity.overrides : [];
+  const updated = { ...entry, integrity: { ...integrity, overridden: override, overrides: [...previous, override] } };
+  return {
+    kind: 'ok',
+    round,
+    override,
+    data: {
+      configuration: { ...configuration, [REFRESHES_KEY]: [...rounds.slice(0, -1), updated] },
+      status: 'pending',
       error: null,
       updatedAt: now,
     },

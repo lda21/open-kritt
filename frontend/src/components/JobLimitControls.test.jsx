@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { ContinueScanButton, RefreshAssessmentButton } from './JobLimitControls.jsx';
+import { ContinueScanButton, RefreshAssessmentButton, RetryFailedUnitsButton } from './JobLimitControls.jsx';
 
 const outcome = { reached: true, limit: 400, used: 400, notStarted: 74, notStartedBySteps: [], continuable: true };
 
@@ -15,6 +15,24 @@ describe('job-limit controls', () => {
       )
     ).toBe('');
     expect(renderToStaticMarkup(<ContinueScanButton scan={{ id: '1', jobLimitOutcome: null }} />)).toBe('');
+  });
+
+  it('shows "Retry failed units" only for completed or stopped scans with failed (not refused) units', () => {
+    const units = [
+      { unit_id: 'a', status: 'failed' },
+      { unit_id: 'b', status: 'refused' },
+    ];
+    expect(
+      renderToStaticMarkup(<RetryFailedUnitsButton scan={{ id: '7', status: 'completed', incomplete_units: units }} />)
+    ).toContain('Retry failed units (1)');
+    expect(
+      renderToStaticMarkup(<RetryFailedUnitsButton scan={{ id: '7', status: 'running', incomplete_units: units }} />)
+    ).toBe('');
+    expect(
+      renderToStaticMarkup(
+        <RetryFailedUnitsButton scan={{ id: '7', status: 'completed', incomplete_units: [units[1]] }} />
+      )
+    ).toBe('');
   });
 
   it('shows "Refresh assessment" with the new-finding count, disabled with the reason when unavailable', () => {

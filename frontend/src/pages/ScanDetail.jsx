@@ -14,7 +14,7 @@ import {
   rateLimitRetryText,
   storageWarningPresentation,
 } from '../lib/format.js';
-import { isScanDeletable, postOutputSummary } from '../lib/scanPresentation.js';
+import { isScanDeletable, postOutputSummary, scanErrorContext, scanFailureFigures } from '../lib/scanPresentation.js';
 import { configuredModelCatalog, configuredModelProviders } from '../lib/modelProviders.js';
 import { createLatestFieldMutationQueue } from '../lib/latestMutation.js';
 import { duplicateScanPath } from '../lib/scanDuplication.js';
@@ -28,7 +28,7 @@ import { usePagination } from '../lib/usePagination.js';
 import Pagination from '../components/Pagination.jsx';
 import { saveBrowserDownload } from '../lib/download.js';
 import OperationsSummary from '../components/operations/OperationsSummary.jsx';
-import { ContinueScanButton } from '../components/JobLimitControls.jsx';
+import { ContinueScanButton, RetryFailedUnitsButton } from '../components/JobLimitControls.jsx';
 import { scanJobLimitNotice } from '../lib/jobLimits.js';
 
 // Scan states in which the engine status chip is shown.
@@ -483,6 +483,9 @@ export default function ScanDetail() {
                 </li>
               ))}
             </ul>
+            <div style={{ marginTop: 8 }}>
+              <RetryFailedUnitsButton scan={scan} onRetried={reload} />
+            </div>
           </details>
         )}
 
@@ -1613,7 +1616,7 @@ export function ScanStatusPanel({ scan }) {
     return Number.isFinite(elapsed) ? Math.max(longest, elapsed) : longest;
   }, 0);
   const recentErrors = summary.recentErrors || [];
-  const currentFailedAttempts = summary.currentFailedAttempts ?? summary.failedAttempts ?? 0;
+  const failures = scanFailureFigures(summary, { rateLimited });
   const [expandedErrorIds, setExpandedErrorIds] = useState(() => new Set());
   const toggleError = (id) => {
     setExpandedErrorIds((prev) => {
@@ -1660,10 +1663,13 @@ export function ScanStatusPanel({ scan }) {
             <RuntimeMetric label="Attempts" value={summary.totalAttempts || 0} />
             <RuntimeMetric label="Running" value={summary.runningAttempts || 0} color="var(--run)" />
             <RuntimeMetric
-              label={rateLimited ? 'Attempt errors' : 'Failed'}
-              value={currentFailedAttempts}
-              color={currentFailedAttempts ? (rateLimited ? 'var(--pend)' : 'var(--fail)') : 'var(--text)'}
+              label={failures.label}
+              value={failures.failed}
+              color={failures.failed ? (rateLimited ? 'var(--pend)' : 'var(--fail)') : 'var(--text)'}
             />
+            {failures.retried > 0 && (
+              <RuntimeMetric label="Retried, succeeded" value={failures.retried} color="var(--text)" />
+            )}
             <RuntimeMetric label="Post" value={`${summary.postCompletedAttempts || 0}/${summary.postAttempts || 0}`} />
           </div>
         </div>
@@ -1778,7 +1784,7 @@ export function ScanStatusPanel({ scan }) {
         <div style={{ marginTop: 15, display: 'grid', gap: 8 }}>
           {recentErrors.slice(0, 5).map((err) => {
             const expanded = expandedErrorIds.has(err.id);
-            const previousRun = Boolean(err.previousRun);
+            const { muted: previousRun, prefix } = scanErrorContext(err);
             const timestamp = scanErrorTimestamp(err);
             return (
               <div
@@ -1811,7 +1817,7 @@ export function ScanStatusPanel({ scan }) {
                       whiteSpace: 'nowrap',
                     }}
                   >
-                    {previousRun ? 'Previous run · ' : ''}
+                    {prefix}
                     {err.source} · {err.title}
                   </span>
                   <span

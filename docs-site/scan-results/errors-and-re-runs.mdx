@@ -131,8 +131,9 @@ a **Continue scan (N not started)** button. From the API:
 
 | Request | Effect |
 | --- | --- |
-| `GET /api/scans/:id/continuation` | `{ outcome, estimate }`: the un-started units per step and an estimate of the analysis jobs a continuation starts. A flow-tracing unit fans out into one investigation per flow it finds, so the estimate multiplies by the results per job the scan has produced so far; `estimate.unknown` is `true` when a step has no history yet and the figure may be low. |
+| `GET /api/scans/:id/continuation` | `{ outcome, estimate }`: the un-started units per step and an estimate of the analysis jobs a continuation starts. A flow-tracing unit fans out into one investigation per flow it finds, so the estimate multiplies by the results per job the scan has produced so far; `estimate.unknown` is `true` when a step has no history yet and the figure may be low. `estimate.remainingWork` says plainly how much is known: `known` (the units lead to no further units), `estimated` (extrapolated from the fan-out so far; units discover further units as they run, so it can be low) or `unknown`; `estimate.note` explains it. |
 | `POST /api/scans/:id/continue` with `{ "jobLimit": N }` | Raises the limit (it counts the jobs already started, so `N` must be above `jobsStarted`) and returns the scan to `pending`. Returns `409` if no limit cut the scan, it is not `completed` or `stopped`, or a job is still running. |
+| `POST /api/scans/:id/continue` with `{ "runToCompletion": true, "maxJobs": N }` | Runs until no work remains, including units discovered on the way, and never past the hard cap `N` jobs in total (it counts the jobs already started). Use it when the estimate is `estimated` or `unknown` instead of guessing a limit; if the cap is reached first the scan stops at it and can be continued again. The same checks and `409` answers apply. |
 
 A continuation runs only the un-started units and what they lead to. Completed units are not
 repeated, and units that failed or that the provider refused (including cyber-safety blocks)
@@ -144,6 +145,23 @@ only the new findings: existing duplicates, ranks and enrichments are kept.
 
 To fold the new findings into an assessment that already reported, use
 [refresh](/assessments/api-reference#refresh-with-new-findings).
+
+## Retrying units a scan gave up on
+
+A unit that fails after its retries is listed in `incomplete_units` with status `failed` and the
+scan moves on. Once the cause is fixed, a completed or stopped scan offers **Retry failed units
+(N)**. From the API:
+
+| Request | What it does |
+| --- | --- |
+| `GET /api/scans/:id/failed-units` | `{ retryable, refused, retryableBySteps, ... }`: the given-up units a retry would run again, and the refused ones it never retries. |
+| `POST /api/scans/:id/retry-failed-units` with `{}` or `{ "jobLimit": N }` | Runs the retryable units again (and what they lead to) and returns the scan to `pending`. A retried unit keeps the job slot it used; `jobLimit` may raise the limit for what the units lead to and cannot be below the jobs already started. Returns `409` if the scan is not `completed` or `stopped`, a job is still running, or no unit can be retried. |
+
+Units the provider refused, and any unit with an attempt blocked by the provider's safety policy
+(`cyber_safety_blocked`), are never retried. The access program stored on the scan is checked
+again and an unavailable one is refused. Each retry is recorded in `reasoning.unit_retries`.
+Failure counts in the scan views count units with no completed attempt, so a unit that
+failed and then completed is shown as retried, not as failed.
 
 ## Multiple passes
 

@@ -116,6 +116,7 @@ from .dedupe import (
     validate_dedupe_output,
 )
 from .evidence import EvidenceRoot, mask_secret_like_tokens
+from .integrity import SNAPSHOT_KEY, check_integrity, failure_message, override_covers, take_snapshot
 from .normalize import bounded_text, is_collectable, normalize_scan_finding
 from .ranking import (
     RANKING_BATCH_SIZE,
@@ -138,6 +139,7 @@ from .refresh import (
     plan_refresh_entry,
     refresh_history,
     refresh_key,
+    refresh_rounds,
     with_refresh_entry,
 )
 from .report import build_report, render_markdown
@@ -604,12 +606,17 @@ class AssessmentProcessor:
                 serial = stage in SERIAL_STAGES or (
                     stage == "ranking" and self._ranking_needs_first_batch(conn, current)
                 )
-                job = self.store.claim_job(conn, assessment_id, stage, now=self.clock(), serial=serial)
+                # While a refresh round runs, only its own jobs are claimed or counted: a job of an earlier
+                # run that a retry re-queued must not re-validate (or re-rank) findings inside the round.
+                round_number = refresh["round"] if refresh is not None else None
+                job = self.store.claim_job(
+                    conn, assessment_id, stage, now=self.clock(), serial=serial, refresh_round=round_number
+                )
                 if job is not None and stage == "ranking":
                     # Still under the assessment row lock: no other job can reserve the same findings.
                     job = self._reserve_ranking_targets(conn, assessment_id, job)
                 if job is None:
-                    if self.store.count_open_jobs(conn, assessment_id, stage):
+                    if self.store.count_open_jobs(conn, assessment_id, stage, refresh_round=round_number):
                         conn.commit()
                         return False
                     if stage == "ranking" and self._ensure_ranking_jobs(conn, assessment_id):
@@ -1202,9 +1209,13 @@ class AssessmentProcessor:
         known = self.known_cwe_ids()
         with self.store.connect() as conn:
             scans = self._checked_member_scans(conn, assessment)
+            existing = self.store.load_findings(conn, assessment_id)
+            # What the round must leave as it is, taken before the round changes anything
+            # (checked before its report is stored, see ``_check_refresh_integrity``).
+            snapshot = take_snapshot(existing, round_number=round_number, taken_at=self.clock().isoformat())
             held = {
                 (int(record["source_scan_id"]), int(record["source_vulnerability_id"]))
-                for record in self.store.load_findings(conn, assessment_id)
+                for record in existing
                 if record.get("source_kind") == "scan_finding"
                 and record.get("source_scan_id") is not None
                 and record.get("source_vulnerability_id") is not None
@@ -1241,6 +1252,7 @@ class AssessmentProcessor:
                     "per_scan": per_scan,
                     "new_finding_ids": sorted(int(value) for value in new_ids),
                     "completeness": completeness,
+                    SNAPSHOT_KEY: snapshot,
                 },
             )
             conn.commit()
@@ -1374,6 +1386,11 @@ class AssessmentProcessor:
             findings = self.store.load_findings(conn, assessment_id)
             requirements = self.store.load_requirements(conn, assessment_id)
             jobs = self.store.load_jobs(conn, assessment_id)
+            integrity = None
+            round_number = job_refresh_round(job)
+            if round_number is not None:
+                # Before anything is stored: a round that changed what it must keep fails here.
+                integrity = self._check_refresh_integrity(conn, current, round_number, findings, jobs)
             surface = None
             completeness = None
             stage_notes: dict[str, Any] = {}
@@ -1438,7 +1455,7 @@ class AssessmentProcessor:
                 if completeness is not None
                 else self._member_completeness(conn, scans, current.get("configuration")),
                 scans=scans,
-                refreshes=self._report_refreshes(current, job, jobs),
+                refreshes=self._report_refreshes(current, job, jobs, integrity=integrity),
             )
             markdown = render_markdown(report)
             self.store.store_report(conn, assessment_id, report, markdown)
@@ -1446,7 +1463,12 @@ class AssessmentProcessor:
             conn.commit()
 
     def _report_refreshes(
-        self, assessment: dict[str, Any], job: dict[str, Any], jobs: list[dict[str, Any]]
+        self,
+        assessment: dict[str, Any],
+        job: dict[str, Any],
+        jobs: list[dict[str, Any]],
+        *,
+        integrity: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Refresh history for the report; the round this report completes is shown as completed."""
 
@@ -1457,7 +1479,96 @@ class AssessmentProcessor:
         for item in history:
             if round_number is not None and item.get("round") == round_number:
                 item.update(state="completed", completed_at=self.clock().isoformat())
+                if integrity is not None:
+                    item["integrity"] = integrity
         return history
+
+    def _refresh_validation_targets(self, conn, assessment_id: int, round_number: int) -> set[int]:
+        """The findings the validation jobs of refresh round ``round_number`` targeted."""
+
+        targets: set[int] = set()
+        for job in self._stage_jobs(conn, assessment_id, "validation"):
+            if job_refresh_round(job) != round_number:
+                continue
+            targets.update(job_target_ids(job))
+            target = job.get("target") if isinstance(job.get("target"), dict) else {}
+            if target.get("finding_id") is not None:
+                targets.add(int(target["finding_id"]))
+        return targets
+
+    def _check_refresh_integrity(
+        self,
+        conn,
+        assessment: dict[str, Any],
+        round_number: int,
+        findings: list[dict[str, Any]],
+        jobs: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Compare the findings with the snapshot taken when the round started (see ``integrity``).
+
+        The result is recorded on the round in ``configuration.refreshes``. When the round changed
+        or lost a decision it did not target, the result is committed and ``AssessmentFailure`` is
+        raised: the assessment fails, the report job fails and the previous report stays.
+        """
+
+        assessment_id = int(assessment["id"])
+        collect_key = refresh_key(round_number, "collect")
+        collect = next(
+            (item for item in jobs if item["stage"] == "collect" and item["target_key"] == collect_key),
+            None,
+        )
+        output = (collect or {}).get("output_json") if isinstance((collect or {}).get("output_json"), dict) else {}
+        result = check_integrity(
+            output.get(SNAPSHOT_KEY),
+            findings,
+            targets=self._refresh_validation_targets(conn, assessment_id, round_number),
+        )
+        result["checked_at"] = self.clock().isoformat()
+        self.store.lock_assessment(conn, assessment_id)
+        current = self.store.load_assessment(conn, assessment_id) or assessment
+        held = next(
+            (item for item in refresh_rounds(current.get("configuration")) if item.get("round") == round_number), {}
+        )
+        held_integrity = held.get("integrity") if isinstance(held.get("integrity"), dict) else {}
+        for key in ("overridden", "overrides"):
+            # The operator's acknowledgement (and earlier ones) stay on the round.
+            if key in held_integrity:
+                result[key] = held_integrity[key]
+        if not result["passed"] and override_covers(held_integrity.get("overridden"), result):
+            result["override_applied"] = True
+        rounds = [
+            {**item, "integrity": result} if item.get("round") == round_number else item
+            for item in refresh_rounds(current.get("configuration"))
+        ]
+        self.store.set_configuration_value(conn, assessment_id, REFRESHES_KEY, rounds)
+        # Committed on its own: the result stays recorded whatever happens to the report.
+        conn.commit()
+        if result["passed"]:
+            if result.get("checked"):
+                LOGGER.info(
+                    "assessment %s refresh %s integrity check passed (%s finding(s) compared)",
+                    assessment_id,
+                    round_number,
+                    result.get("findings_before"),
+                )
+            else:
+                LOGGER.warning("assessment %s refresh %s: %s", assessment_id, round_number, result.get("reason"))
+            return result
+        if result.get("override_applied"):
+            override = result.get("overridden") or {}
+            LOGGER.warning(
+                "assessment %s refresh %s integrity check failed (%s violation(s)) but was acknowledged by %s at %s; "
+                "the round completes",
+                assessment_id,
+                round_number,
+                result.get("violations"),
+                override.get("by"),
+                override.get("at"),
+            )
+            return result
+        message = failure_message(round_number, result)
+        LOGGER.error("assessment %s: %s", assessment_id, message)
+        raise AssessmentFailure(message)
 
     # -- model stage specs ------------------------------------------------------------
 
@@ -2004,6 +2115,13 @@ class AssessmentProcessor:
                 current.get("configuration"), round_number, {"completed_at": self.clock().isoformat()}
             )
             self.store.set_configuration_value(conn, assessment_id, REFRESHES_KEY, rounds)
+            # The round is complete and its integrity result is recorded: the snapshot is not needed again.
+            collect_key = refresh_key(round_number, "collect")
+            for job in self.store.load_jobs(conn, assessment_id, "collect"):
+                job_output = job.get("output_json") if isinstance(job.get("output_json"), dict) else {}
+                if job["target_key"] == collect_key and SNAPSHOT_KEY in job_output:
+                    trimmed = {key: value for key, value in job_output.items() if key != SNAPSHOT_KEY}
+                    self.store.update_job(conn, int(job["id"]), output_json=trimmed)
         if plan is not None:
             self.store.update_job(conn, int(plan["id"]), output_json=with_refresh_entry(output, entry))
 
@@ -2167,14 +2285,7 @@ class AssessmentProcessor:
         if refresh_round is None:
             rerank = {int(value) for value in output.get("rerank_finding_ids") or []}
         else:
-            rerank = set()
-            for job in self._stage_jobs(conn, assessment_id, "validation"):
-                if job_refresh_round(job) != refresh_round:
-                    continue
-                rerank.update(job_target_ids(job))
-                target = job.get("target") if isinstance(job.get("target"), dict) else {}
-                if target.get("finding_id") is not None:
-                    rerank.add(int(target["finding_id"]))
+            rerank = self._refresh_validation_targets(conn, assessment_id, refresh_round)
         reset: list[int] = []
         for record in self.store.load_findings(conn, assessment_id):
             if record.get("rank") is None:

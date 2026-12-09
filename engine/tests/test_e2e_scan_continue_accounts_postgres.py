@@ -562,3 +562,105 @@ def test_continue_scan_with_account_exhaustion_toggle_and_block(scan_env):
     # Nothing left to continue: the action is refused.
     refused = backend("continue-scan", env.scan_id, third_limit + 10)
     assert refused["ok"] and refused["result"]["kind"] == "conflict", refused
+
+
+def test_continue_scan_to_completion_runs_until_no_work_remains_within_the_cap(scan_env):
+    """The estimate cannot see fan-out that later units discover; running to completion does not need it."""
+
+    env = scan_env
+    row = run_scan(env)
+    assert row["status"] == "completed" and row["reasoning"]["code"] == "job_limit_reached"
+    assert row["jobs_started"] == FIRST_LIMIT
+    preview = backend("continuation", env.scan_id)["result"]
+    # Traces left unstarted lead to investigations: the remaining work is not known in advance.
+    assert preview["estimate"]["remainingWork"] in ("estimated", "unknown")
+    assert "not known in advance" in preview["estimate"]["note"]
+
+    # A cap at or below the jobs already started is refused; nothing changes.
+    refused = backend("continue-scan-to-completion", env.scan_id, FIRST_LIMIT)
+    assert refused["ok"] and refused["result"]["kind"] == "conflict", refused
+    assert "above" in refused["result"]["error"]
+
+    # A cap below what the scan needs: it stops at the cap and can be continued again.
+    cap = FIRST_LIMIT + 3
+    accepted = backend("continue-scan-to-completion", env.scan_id, cap)
+    assert accepted["ok"] and accepted["result"]["kind"] == "ok", accepted
+    entry = accepted["result"]["continuation"]
+    assert (entry["mode"], entry["max_jobs"], entry["new_limit"]) == ("run_to_completion", cap, cap)
+    row = run_scan(env)
+    assert row["status"] == "completed" and row["reasoning"]["code"] == "job_limit_reached"
+    assert row["jobs_started"] == cap
+    assert not_started(row)
+
+    # A generous cap: the scan runs until no work remains, well below the cap.
+    accepted = backend("continue-scan-to-completion", env.scan_id, 10_000)
+    assert accepted["ok"] and accepted["result"]["kind"] == "ok", accepted
+    row = run_scan(env)
+    assert row["status"] == "completed", row["reasoning"]
+    assert row["reasoning"].get("code") != "job_limit_reached"
+    assert not not_started(row)
+    assert row["jobs_started"] == TOTAL_UNITS
+    assert row["job_limit"] == 10_000
+    modes = [item.get("mode") for item in row["reasoning"]["continuations"]]
+    assert modes == ["run_to_completion", "run_to_completion"]
+
+
+def test_retry_failed_units_reruns_given_up_units_and_never_refused_ones(scan_env):
+    """A unit given up after its retries runs again on request; a refused unit never does."""
+
+    from open_kritt_engine.harnesses import HarnessError
+
+    env = scan_env
+    with env.db.connect() as conn:
+        conn.execute("UPDATE public.scans SET job_limit = 100 WHERE id = %s", (env.scan_id,))
+    failing: dict[str, str | None] = {"key": None}
+
+    def before_call(kind, key, login):
+        if kind != "investigate":
+            return
+        if failing["key"] is None:
+            failing["key"] = key
+        elif key != failing["key"] and not env.dispatches.blocked:
+            env.dispatches.blocked.add(key)
+        if key == failing["key"] and failing.get("active", True):
+            raise HarnessError("the output did not match the schema", code="invalid_output", harness="codex")
+
+    env.harness.before_call = before_call
+    row = run_scan(env)
+    assert row["status"] == "completed", row["reasoning"]
+    units = {unit["status"] for unit in row["reasoning"]["incomplete_units"]}
+    assert units == {"failed", "refused"}, row["reasoning"]["incomplete_units"]
+    (blocked_key,) = env.dispatches.blocked
+    blocked_sends = env.dispatches.blocked_sent[blocked_key]
+    started = row["jobs_started"]
+
+    preview = backend("unit-retry-preview", env.scan_id)["result"]
+    assert (preview["retryable"], preview["refused"], preview["retryAllowed"]) == (1, 1, True)
+
+    # A job limit below the jobs already started is refused; nothing changes.
+    tight = backend("retry-failed-units", env.scan_id, started - 1)
+    assert tight["ok"] and tight["result"]["kind"] == "conflict", tight
+    assert scan_row(env)["status"] == "completed"
+
+    failing["active"] = False
+    accepted = backend("retry-failed-units", env.scan_id)
+    assert accepted["ok"] and accepted["result"]["kind"] == "ok", accepted
+    retry = accepted["result"]["retry"]
+    assert (retry["retried_units"], retry["not_retried_refused_units"]) == (1, 1)
+    assert retry["superseded_rows"] >= 1
+    busy = backend("retry-failed-units", env.scan_id)
+    assert busy["ok"] and busy["result"]["kind"] == "conflict"
+
+    row = run_scan(env)
+    assert row["status"] == "completed", row["reasoning"]
+    # The failed unit ran again and completed; the refused unit was never sent again.
+    assert [unit["status"] for unit in row["reasoning"]["incomplete_units"]] == ["refused"]
+    assert env.dispatches.blocked_sent[blocked_key] == blocked_sends
+    # The retried unit ran in the job slot it had (the engine counts each unit once against the limit).
+    assert row["jobs_started"] == started
+    assert row["reasoning"]["unit_retries"][0]["retried_units"] == 1
+    nothing_left = backend("unit-retry-preview", env.scan_id)["result"]
+    assert (nothing_left["retryable"], nothing_left["refused"]) == (0, 1)
+    refused_only = backend("retry-failed-units", env.scan_id)
+    assert refused_only["result"]["kind"] == "conflict"
+    assert "never retried" in refused_only["result"]["error"]

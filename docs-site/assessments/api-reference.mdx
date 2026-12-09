@@ -191,6 +191,36 @@ re-assessed) is listed per round in the report's **Job limits** and **Refresh hi
 sections; nothing is dropped silently. Jobs the provider blocked are not retried. Rounds are
 recorded in `configuration.refreshes`.
 
+Retrying an assessment that failed during a refresh round (`failed` to `pending`) runs again only
+the failed jobs of that round; failed jobs of the original run stay failed and are not run inside
+the round.
+
+#### Integrity check
+
+Before the report of a round is stored, every finding the assessment held when the round started
+is compared with a snapshot taken at that moment. A finding the round did not target must keep its
+rank, impact level, severity, verdict and dedupe decision. When one changed or was lost, the round
+fails at its report stage, the previous report is kept, and the assessment error starts with
+`refresh N integrity check failed:` followed by the counts. The full result is in
+`configuration.refreshes[n].integrity` (counts and up to 20 finding ids per kind).
+
+There are two ways to recover:
+
+- **Restore the findings** from a database backup taken before the round (the
+  `workflows.assessment_findings` rows of the assessment), then retry the assessment. The check
+  runs again and passes when nothing is lost.
+- **Acknowledge the loss.** `POST /api/assessments/:id/refresh-integrity/acknowledge` with
+  `{ "reason": "...", "acknowledgedBy": "..." }`. The reason (20 to 2000 characters) and the name
+  of who acknowledges (up to 200 characters) are required. It is accepted only while the assessment
+  is `failed` at its `report` stage with a failed integrity check on the active round; otherwise it
+  returns `409`. The acknowledgement is recorded as `configuration.refreshes[n].integrity.overridden`
+  (`by`, `at`, `reason`, `request_id`, `checked_at` and the acknowledged `counts`; every
+  acknowledgement is also kept in `overrides`) and logged. The round's report job runs again; the
+  check still runs, and the round completes only when no count exceeds what was acknowledged, so a
+  larger loss fails the round again. The report's **Refresh history** shows the failed check and
+  who acknowledged it, when and why. The integrity result keeps `passed: false` and adds
+  `override_applied: true`.
+
 ### Import tool output
 
 `POST /api/assessments/:id/tool-runs` returns `201` with the tool run.
