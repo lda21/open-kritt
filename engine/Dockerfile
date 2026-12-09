@@ -15,6 +15,8 @@ RUN apt-get update \
     && npm install --global --no-audit --no-fund @openai/codex@0.174.0 \
     && codex --version \
     && npm install --global --no-audit --no-fund --allow-scripts=@anthropic-ai/claude-code @anthropic-ai/claude-code@2.1.332 \
+    && npm install --global --no-audit --no-fund @google/gemini-cli@0.73.0 \
+    && gemini --version \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
@@ -25,6 +27,8 @@ RUN mkdir -p /run/open-kritt-secrets \
     && ln -s /run/open-kritt-secrets/credentials /credentials \
     && ln -s /run/open-kritt-secrets/codex-accounts /codex-accounts \
     && ln -s /run/open-kritt-secrets/claude-accounts /claude-accounts \
+    && ln -s /run/open-kritt-secrets/gemini-accounts /gemini-accounts \
+    && ln -s /run/open-kritt-secrets/cursor-accounts /cursor-accounts \
     && ln -s /run/open-kritt-secrets/codex-home-source /codex-home-source \
     && ln -s /run/open-kritt-secrets/local-repos /local_repos
 
@@ -51,6 +55,11 @@ COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
+
+# Root-owned Gemini CLI system settings (the highest settings layer) for scan
+# runners: read-only tools, no MCP/extensions/skills/telemetry, Google login only.
+# No admin policy directory is created, so the per-job --admin-policy file applies.
+RUN python -m open_kritt_engine.subscription_providers --write-gemini-system-settings /etc/gemini-cli/settings.json
 
 ENV ENGINE_DATA_DIR=/data \
     ENGINE_CHECKOUT_CACHE_DIR=/checkout-cache \

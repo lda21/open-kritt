@@ -10,13 +10,23 @@ import { ENGINE_RUNTIME_CONFIG_PATH } from './runtimeSettings.js';
 export const DISABLED_HOME_SETTINGS = Object.freeze({
   codex: 'ENGINE_CODEX_DISABLED_HOMES',
   claude: 'ENGINE_CLAUDE_DISABLED_HOMES',
+  gemini: 'ENGINE_GEMINI_DISABLED_HOMES',
+  cursor: 'ENGINE_CURSOR_DISABLED_HOMES',
 });
-const HOME_SETTINGS = Object.freeze({ codex: 'ENGINE_CODEX_HOME', claude: 'ENGINE_CLAUDE_HOME' });
+const HOME_SETTINGS = Object.freeze({
+  codex: 'ENGINE_CODEX_HOME',
+  claude: 'ENGINE_CLAUDE_HOME',
+  gemini: 'ENGINE_GEMINI_HOME',
+  cursor: 'ENGINE_CURSOR_HOME',
+});
 const INITIAL_HOMES = Object.freeze({
   codex:
     process.env.OPEN_KRITT_CODEX_INITIAL_HOME || process.env.OPEN_KRITT_CODEX_RUNTIME_PRIMARY_HOME || '/root/.codex',
   claude:
     process.env.OPEN_KRITT_CLAUDE_INITIAL_HOME || process.env.OPEN_KRITT_CLAUDE_RUNTIME_PRIMARY_HOME || '/root/.claude',
+  // Subscription logins have no default home: only accounts added in Accounts exist.
+  gemini: '',
+  cursor: '',
 });
 const ACCOUNT_STATUS_FILENAME = 'account-status.json';
 const ACCOUNT_STATES = new Set(['available', 'probing', 'exhausted', 'disabled']);
@@ -95,7 +105,7 @@ export async function setAccountEnabled(
   { runtimeConfigPath = ENGINE_RUNTIME_CONFIG_PATH, mutate = mutateEnvironmentFile } = {}
 ) {
   const key = DISABLED_HOME_SETTINGS[provider];
-  if (!key) throw enablementError('Only Codex and Claude logins can be switched on or off.', 404);
+  if (!key) throw enablementError('Only signed-in provider logins can be switched on or off.', 404);
   if (typeof enabled !== 'boolean') throw enablementError('Send enabled as true or false.');
   const home = normalizedHome(path);
   if (!home || home.length > 1000 || /[\r\n,]/.test(home)) throw enablementError('Account not found.', 404);

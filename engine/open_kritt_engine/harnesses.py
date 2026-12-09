@@ -13,7 +13,7 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
-from . import scan_isolation
+from . import scan_isolation, subscription_providers
 from .claude_auth import CLAUDE_OAUTH_EXPIRY_ENV, claude_oauth_timeout_seconds
 from .codex_access import (
     ACCESS_PROGRAMS,
@@ -240,7 +240,7 @@ CLAUDE_MODEL_ALIASES = {
     "opus-4.8": "claude-opus-4-8",
 }
 DEFAULT_MODEL_PROVIDER = "openrouter"
-MODEL_PROVIDERS = {"codex", "claude", "openrouter"}
+MODEL_PROVIDERS = {"codex", "claude", "openrouter", *subscription_providers.SUBSCRIPTION_PROVIDERS}
 CLAUDE_WORKSPACE_SYSTEM_PROMPT = (
     "Use only files under the current working directory and dependency paths listed in WORKSPACE.json. "
     "Do not search from filesystem root (/), /data, /root, /home, or other global paths. "
@@ -421,6 +421,10 @@ def _command_harness(cmd: list[str]) -> str:
         return "codex"
     if "claude" in executables:
         return "claude-code"
+    if "gemini" in executables:
+        return "gemini-cli"
+    if executables & {"cursor-agent", "agent"}:
+        return "cursor"
     return Path(str(cmd[0])).name if cmd else "model"
 
 
@@ -705,7 +709,9 @@ def _classified_harness_error(
     output_artifact: HarnessOutput | None = None,
     provider: str | None = None,
 ) -> HarnessError:
-    code = _classify_harness_output(output, provider=provider)
+    code = subscription_providers.classify_output(output, harness) or _classify_harness_output(
+        output, provider=provider
+    )
     if code == "harness_failed":
         code = default_code
     error = HarnessError(
@@ -723,6 +729,12 @@ def _classified_harness_error(
     )
     if code == "model_access_denied":
         error.access_denial_explicit = explicit_model_access_denial(output)
+    if (
+        error.retry_after_seconds is None
+        and code == "account_quota_limited"
+        and subscription_providers.harness_provider(harness) is not None
+    ):
+        error.retry_after_seconds = subscription_providers.retry_after_seconds(output)
     return error
 
 
@@ -913,11 +925,15 @@ def _scan_docker_command(
     memory_limit_mb: int = 0,
     memory_reservation_mb: int = 0,
     egress_policy: str | None = None,
+    extra_container_env: dict[str, str] | None = None,
+    workspace_readonly: bool = False,
 ) -> list[str]:
     """Run a tool-enabled harness in a per-job network and mount namespace.
 
     ``egress_policy`` is the model provider the runner calls; in proxy egress
-    mode it selects that provider's allowlisting proxy.
+    mode it selects that provider's allowlisting proxy. ``extra_container_env``
+    adds fixed, non-secret settings; ``workspace_readonly`` mounts the
+    repository read-only.
     """
 
     docker = shutil.which(os.getenv("ENGINE_DOCKER_BIN", "docker"))
@@ -954,6 +970,9 @@ def _scan_docker_command(
         # Claude Code refuses bypassPermissions as root unless the caller marks
         # the already-isolated container as a sandbox.
         container_env["IS_SANDBOX"] = "1"
+    for key, value in (extra_container_env or {}).items():
+        if key not in container_env:
+            container_env[key] = value
     inherited_env = [
         "CODEX_API_KEY",
         "OPENAI_API_KEY",
@@ -1004,7 +1023,8 @@ def _scan_docker_command(
         docker_cmd.extend(
             [
                 "--mount",
-                f"type=bind,src={workspace_host},dst={CLAUDE_RUNNER_WORKDIR}",
+                f"type=bind,src={workspace_host},dst={CLAUDE_RUNNER_WORKDIR}"
+                + (",readonly" if workspace_readonly else ""),
             ]
         )
     docker_cmd.extend(
@@ -2115,6 +2135,24 @@ def _cursor_model_name(model: str, model_provider: str | None = None, thinking_e
     return model
 
 
+def _cursor_subscription_env(env: dict[str, str]) -> dict[str, str]:
+    """Job environment for a Cursor login: no API key, login files present, own egress proxy."""
+
+    actual_env = {key: value for key, value in env.items() if key not in {"CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"}}
+    if not subscription_providers.has_login_material(
+        subscription_providers.CURSOR_PROVIDER, actual_env.get("HOME"), data_dir=os.getenv("ENGINE_DATA_DIR")
+    ):
+        error = HarnessError(
+            "The Cursor login for this job has no credentials; sign the account in again in Accounts.",
+            code="auth_failed",
+            harness="cursor",
+        )
+        error.preflight = True
+        raise error
+    scan_isolation.require_provider_egress_proxy(subscription_providers.CURSOR_PROVIDER, harness="cursor")
+    return actual_env
+
+
 class CursorHarness:
     name = "cursor"
 
@@ -2151,6 +2189,9 @@ class CursorHarness:
         # scan-isolation hook: Cursor cannot provably remove its web tools.
         scan_isolation.refuse_unsupported_web_tools_harness("cursor")
         actual_env = env or _base_env()
+        subscription = normalize_model_provider(self.model_provider) == subscription_providers.CURSOR_PROVIDER
+        if subscription:
+            actual_env = _cursor_subscription_env(actual_env)
         executable = _cursor_executable(actual_env)
         model_name = _cursor_model_name(model, self.model_provider, thinking_effort)
         cmd = [
@@ -2176,6 +2217,8 @@ class CursorHarness:
             memory_limit_mb=self.runner_memory_mb,
             memory_reservation_mb=self.runner_memory_reservation_mb,
             egress_policy="cursor",
+            extra_container_env=subscription_providers.CURSOR_CONTAINER_ENV if subscription else None,
+            workspace_readonly=subscription,
         )
         proc = _run_process(cmd, prompt, repo_dir, self.timeout_seconds, env=actual_env)
         process_output = _process_output(proc)
@@ -2205,6 +2248,8 @@ class CursorHarness:
 def normalize_harness_name(name: str) -> str:
     if name == "codex-cli":
         return "codex"
+    if name in {"gemini", "gemini-cli"}:
+        return subscription_providers.GEMINI_HARNESS
     if name in {"cursor-cli", "cursor-agent"}:
         return "cursor"
     return name
@@ -2254,6 +2299,15 @@ def harness_for(
         )
     if normalized == "cursor":
         return CursorHarness(
+            timeout_seconds,
+            provider,
+            runner_memory_mb=runner_memory_mb,
+            runner_memory_reservation_mb=runner_memory_reservation_mb,
+        )
+    if normalized == subscription_providers.GEMINI_HARNESS:
+        from .gemini_harness import GeminiHarness
+
+        return GeminiHarness(
             timeout_seconds,
             provider,
             runner_memory_mb=runner_memory_mb,

@@ -5,11 +5,13 @@ import { accountIsEnabled, readDisabledHomes, readEngineAccountStatus } from './
 import { renewClaudeCredential } from './claudeCredentials.js';
 import { providerCredentialStatuses } from './providerCredentials.js';
 import { CLAUDE_ACCOUNTS_ROOT, CLAUDE_HOME } from './providerLogins.js';
+import { isSubscriptionProvider, listSubscriptionProvider } from './subscriptionAccounts.js';
 
 const EXECUTOR_VIEW_URL = process.env.EXECUTOR_VIEW_URL || 'http://executor-view:8090';
 const EXECUTOR_VIEW_INTERNAL_TOKEN_FILE =
   process.env.EXECUTOR_VIEW_INTERNAL_TOKEN_FILE || '/executor-auth/internal-token';
-const ACCOUNT_PROVIDER_IDS = ['codex', 'claude', 'openrouter'];
+const EXECUTOR_PROVIDER_IDS = ['codex', 'claude', 'openrouter'];
+const ACCOUNT_PROVIDER_IDS = [...EXECUTOR_PROVIDER_IDS, 'gemini', 'cursor'];
 const EXECUTOR_ACCOUNT_TIMEOUT_MS = 180000;
 const ACCOUNT_STATUS_KINDS = new Set(['available', 'limited', 'stale', 'expired', 'warning', 'missing']);
 const ACCOUNT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -172,9 +174,18 @@ export async function fetchExecutorProvider(
     claudeHome = CLAUDE_HOME,
     claudeAccountsRoot = CLAUDE_ACCOUNTS_ROOT,
     renewClaudeLogin = renewClaudeCredential,
+    subscriptionOptions = {},
   } = {}
 ) {
   if (!ACCOUNT_PROVIDER_IDS.includes(providerId)) return null;
+  // Google and Cursor logins are listed from their folders here; executor-view does not know them.
+  if (isSubscriptionProvider(providerId)) {
+    try {
+      return listSubscriptionProvider(providerId, subscriptionOptions);
+    } catch {
+      return null;
+    }
+  }
   try {
     const token = await executorInternalToken({ internalToken, internalTokenFile });
     if (!token) return null;
@@ -228,9 +239,10 @@ export async function fetchExecutorAccounts({
   claudeHome,
   claudeAccountsRoot,
   renewClaudeLogin,
+  subscriptionOptions = {},
 } = {}) {
   const providers = await Promise.all(
-    ACCOUNT_PROVIDER_IDS.map((providerId) =>
+    EXECUTOR_PROVIDER_IDS.map((providerId) =>
       fetchExecutorProvider(providerId, {
         refresh,
         executorViewUrl,
@@ -242,12 +254,18 @@ export async function fetchExecutorAccounts({
       })
     )
   );
+  // Google and Cursor logins are listed locally; only providers with saved accounts are added,
+  // so an unreachable executor still reads as "no account data" when none exist.
+  for (const providerId of ['gemini', 'cursor']) {
+    const provider = await fetchExecutorProvider(providerId, { subscriptionOptions });
+    if (provider?.accounts?.length) providers.push(provider);
+  }
   const loaded = providers.filter(Boolean);
   return loaded.length ? { providers: loaded } : null;
 }
 
 function withEngineState(providerId, account, accountState) {
-  if (!['codex', 'claude'].includes(providerId)) return account;
+  if (!['codex', 'claude', 'gemini', 'cursor'].includes(providerId)) return account;
   const path = String(account.path || '').replace(/\/+$/, '');
   return {
     ...account,

@@ -71,23 +71,31 @@ export const SCAN_STATUSES = [
 export const THINKING_EFFORTS = ['default', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 export const DEFAULT_THINKING_EFFORT = 'medium';
 
-export const MODEL_PROVIDERS = ['codex', 'claude', 'openrouter'];
+export const MODEL_PROVIDERS = ['codex', 'claude', 'openrouter', 'gemini', 'cursor'];
+// Tool-free generation runs only on these providers (Gemini CLI and Cursor have no isolated tool-free mode).
+export const GENERATION_MODEL_PROVIDERS = ['codex', 'claude', 'openrouter'];
 export const DEFAULT_MODEL_PROVIDER = 'openrouter';
 
-export const HARNESSES = ['codex', 'claude-code', 'cursor'];
+export const HARNESSES = ['codex', 'claude-code', 'cursor', 'gemini-cli'];
 export const HARNESS_ALIASES = {
   'codex-cli': 'codex',
   'cursor-agent': 'cursor',
   'cursor-cli': 'cursor',
+  gemini: 'gemini-cli',
 };
 export const MODEL_PROVIDER_HARNESSES = {
   codex: ['codex'],
   claude: ['claude-code'],
   openrouter: ['codex', 'claude-code'],
+  gemini: ['gemini-cli'],
+  cursor: ['cursor'],
 };
 export const HARNESS_THINKING_EFFORTS = {
   codex: ['default', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
   'claude-code': ['default', 'low', 'medium', 'high', 'xhigh', 'max'],
+  // Neither CLI takes a reasoning-effort setting; the model decides.
+  'gemini-cli': ['default'],
+  cursor: ['default'],
 };
 
 export const GENERATION_KINDS = ['workflow', 'post_script'];

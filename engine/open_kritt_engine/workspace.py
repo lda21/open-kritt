@@ -19,9 +19,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import azure_devops, tree_ops
+from . import azure_devops, subscription_providers, tree_ops
+from .account_pool import ACCOUNT_PROVIDERS, AccountBinding, AccountRequirement
 from .account_pool import POOL as ACCOUNT_POOL
-from .account_pool import AccountBinding, AccountRequirement
 from .account_pool import disabled_homes as account_disabled_homes
 from .claude_auth import CLAUDE_OAUTH_EXPIRY_ENV, prepare_claude_job_credentials
 from .codex_access import scan_access_program
@@ -163,7 +163,7 @@ def prepare_job_workspace(
         if needs_codex_home and selected_provider == "codex"
         else "claude"
         if needs_claude_home and selected_provider == "claude"
-        else None
+        else subscription_providers.account_provider_for(selected_harness, selected_provider)
     )
     selection = (
         select_provider_account(account_provider, metadata_id, data_dir=data_dir, requirement=account_requirement)
@@ -172,13 +172,24 @@ def prepare_job_workspace(
     )
     codex_source = selection.home if selection is not None and account_provider == "codex" else None
     claude_source = selection.home if selection is not None and account_provider == "claude" else None
+    subscription_source = (
+        selection.home
+        if selection is not None and subscription_providers.is_subscription_provider(account_provider)
+        else None
+    )
     provider_account = (
         _codex_account_info(codex_source)
         if codex_source
         else _claude_account_info(claude_source)
         if claude_source
+        else subscription_providers.account_info(account_provider, subscription_source)
+        if subscription_source
         else {}
     )
+    if subscription_providers.is_subscription_provider(account_provider):
+        # Only the login's credential files are copied; without an eligible login the
+        # job home gets the runner configuration and no credentials at all.
+        subscription_providers.prepare_job_home(account_provider, subscription_source, home, data_dir=data_dir)
     if needs_codex_home and codex_source:
         _copy_credential_files(Path(codex_source), codex_home, ("auth.json",))
     elif needs_codex_home and selected_provider != "codex":
@@ -238,8 +249,8 @@ def prepare_job_workspace(
         codex_source_home=codex_source,
         codex_account_id=provider_account.get("id") if codex_source else None,
         codex_account_email=provider_account.get("email") if codex_source else None,
-        provider_account_provider=selected_provider if selected_provider in {"codex", "claude"} else None,
-        provider_account_home=codex_source or claude_source,
+        provider_account_provider=selected_provider if selected_provider in ACCOUNT_PROVIDERS else None,
+        provider_account_home=codex_source or claude_source or subscription_source,
         provider_account_id=provider_account.get("id"),
         provider_account_email=provider_account.get("email"),
         provider_account_wait=selection.wait_message if selection is not None else None,
@@ -1545,6 +1556,9 @@ def select_provider_account(
 
     del metadata_id
     homes = _configured_provider_homes(provider, data_dir=data_dir)
+    if not homes and subscription_providers.is_subscription_provider(provider):
+        # No default login exists for subscription providers: wait, never fall back.
+        return ProviderAccountSelection(home=None, wait_message=subscription_providers.no_account_message(provider))
     if not homes:
         return ProviderAccountSelection(home="/root/.codex" if provider == "codex" else "/root/.claude")
     candidates, probes, wait_message = ACCOUNT_POOL.candidates(
@@ -1606,7 +1620,7 @@ def codex_home_for_job(metadata_id: int, *, data_dir: str | None = None) -> str:
 
 
 def mark_provider_account_rate_limited(provider: str | None, home: str | None) -> None:
-    if provider not in {"codex", "claude"} or not home:
+    if provider not in ACCOUNT_PROVIDERS or not home:
         return
     with _PROVIDER_HOME_LOCK:
         _RATE_LIMITED_PROVIDER_HOMES.setdefault(provider, set()).add(home)
@@ -1614,7 +1628,7 @@ def mark_provider_account_rate_limited(provider: str | None, home: str | None) -
 
 
 def mark_provider_account_available(provider: str | None, home: str | None) -> None:
-    if provider not in {"codex", "claude"} or not home:
+    if provider not in ACCOUNT_PROVIDERS or not home:
         return
     with _PROVIDER_HOME_LOCK:
         _RATE_LIMITED_PROVIDER_HOMES.setdefault(provider, set()).discard(home)
@@ -1676,7 +1690,7 @@ def provider_account_lease(
     binding = ACCOUNT_POOL.binding((env or {}).get("HOME")) if env else None
     if binding is not None and binding.wait_message:
         raise ACCOUNT_POOL.unavailable_error(binding)
-    if provider not in {"codex", "claude"} or not home:
+    if provider not in ACCOUNT_PROVIDERS or not home:
         with _observe_account_outcome(binding, provider, home, env):
             yield
         return
@@ -1747,7 +1761,7 @@ def provider_account_gate_stats(*, data_dir: str | None = None) -> dict[str, Any
 
 
 def provider_accounts_all_rate_limited(provider: str | None, *, data_dir: str | None = None) -> bool:
-    if provider not in {"codex", "claude"}:
+    if provider not in ACCOUNT_PROVIDERS:
         return True
     disabled = account_disabled_homes(provider, data_dir=data_dir)
     homes = [home for home in _configured_provider_homes(provider, data_dir=data_dir) if home not in disabled]
@@ -1832,6 +1846,8 @@ def _configured_provider_homes(provider: str, *, data_dir: str | None = None) ->
         return _configured_codex_homes(data_dir=data_dir)
     if provider == "claude":
         return _configured_claude_homes(data_dir=data_dir)
+    if subscription_providers.is_subscription_provider(provider):
+        return subscription_providers.configured_homes(provider, data_dir=data_dir)
     return []
 
 

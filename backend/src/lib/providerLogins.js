@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 
+import { isSubscriptionProvider, subscriptionLoginIsConfigured } from './subscriptionAccounts.js';
+
 export const CODEX_PRIMARY_HOME = process.env.OPEN_KRITT_CODEX_HOME_DIR || '/provider-homes/codex';
 export const CODEX_ACCOUNTS_ROOT = process.env.OPEN_KRITT_CODEX_ACCOUNTS_DIR || '/provider-homes/codex-accounts';
 export const CLAUDE_HOME = process.env.OPEN_KRITT_CLAUDE_HOME || '/provider-homes/claude';
@@ -103,5 +105,6 @@ export function providerLoginIsConfigured(provider, options = {}) {
     return codexLoginIsConfigured(options.codex);
   }
   if (provider === 'claude') return claudeLoginIsConfigured(options.claude);
+  if (isSubscriptionProvider(provider)) return subscriptionLoginIsConfigured(provider, options[provider]);
   return false;
 }

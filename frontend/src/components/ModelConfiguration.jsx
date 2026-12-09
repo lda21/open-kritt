@@ -21,6 +21,8 @@ const PROVIDER_LABELS = {
   codex: 'Codex',
   claude: 'Claude',
   openrouter: 'OpenRouter',
+  gemini: 'Google (Gemini CLI)',
+  cursor: 'Cursor',
 };
 
 export function modelConfigurationForCatalog(current, providers, catalog) {

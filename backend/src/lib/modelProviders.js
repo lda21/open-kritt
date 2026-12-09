@@ -6,6 +6,9 @@ const PROVIDER_CREDENTIALS = {
   codex: ['CODEX_API_KEY', 'OPENAI_API_KEY'],
   claude: ['ANTHROPIC_API_KEY'],
   openrouter: ['OPENROUTER_API_KEY'],
+  // Subscription logins only: no API key ever configures these providers.
+  gemini: [],
+  cursor: [],
 };
 
 function hasValue(value) {

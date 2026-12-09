@@ -10,6 +10,14 @@ const PROVIDER_LINKS = {
   openrouter: 'https://openrouter.ai/settings/keys',
 };
 
+// Providers whose accounts are CLI sign-ins (not API keys), with their short names.
+const LOGIN_PROVIDER_NAMES = { codex: 'Codex', claude: 'Claude', gemini: 'Google', cursor: 'Cursor' };
+const PROVIDER_MARKS = { codex: 'CX', claude: 'CL', openrouter: 'OR', gemini: 'GO', cursor: 'CU' };
+
+function loginProviderName(providerId) {
+  return LOGIN_PROVIDER_NAMES[providerId] || 'Codex';
+}
+
 const WEEKLY_WINDOW_MINUTES = 7 * 24 * 60;
 const RESET_ALIGNMENT_TOLERANCE_MS = 5000;
 
@@ -17,6 +25,8 @@ const SOURCE_LABELS = {
   managed_api_key: 'Managed in open·kritt',
   codex_login: 'Codex login',
   claude_login: 'Claude login',
+  gemini_login: 'Google login',
+  cursor_login: 'Cursor login',
   environment: 'Environment configuration',
 };
 
@@ -119,7 +129,7 @@ export default function Accounts() {
     const impact =
       provider.id === 'codex'
         ? 'This signs Codex out locally and removes its managed account home when applicable. Existing scans and results are kept.'
-        : 'This signs Claude out locally and removes its managed account home when applicable. Existing scans and results are kept.';
+        : `This signs ${loginProviderName(provider.id)} out locally and removes its managed account home when applicable. Existing scans and results are kept.`;
     if (!window.confirm(`Remove ${label}?\n\n${impact}`)) return;
     const key = `${provider.id}:${account.id}`;
     const previous = data;
@@ -278,7 +288,8 @@ function ProviderCard({
   const accountPages = usePagination(provider.accounts || [], { pageSize: 5, resetKey: provider.id });
   const ready = provider.configured && provider.active > 0;
   const signInRequired =
-    ['codex', 'claude'].includes(provider.id) && provider.accounts.some((account) => account.statusKind === 'expired');
+    Object.hasOwn(LOGIN_PROVIDER_NAMES, provider.id) &&
+    provider.accounts.some((account) => account.statusKind === 'expired');
   const status = loading
     ? 'Loading'
     : loadError
@@ -389,8 +400,9 @@ export function providerActionLabel(provider) {
   if (provider.management !== 'login') return provider.configured ? 'Add or replace key' : 'Add OpenRouter key';
   const signInRequired = provider.accounts.some((account) => account.statusKind === 'expired');
   if (provider.id === 'codex') return signInRequired ? 'Sign in to Codex again' : 'Add Codex account';
-  if (signInRequired) return 'Sign in to Claude again';
-  return 'Add Claude account';
+  const name = provider.id === 'claude' ? 'Claude' : loginProviderName(provider.id);
+  if (signInRequired) return `Sign in to ${name} again`;
+  return `Add ${name} account`;
 }
 
 export function updatePendingAccounts(current, accountId, pending) {
@@ -401,7 +413,7 @@ export function updatePendingAccounts(current, accountId, pending) {
 }
 
 export function providerReloginAccountId(provider) {
-  if (!['codex', 'claude'].includes(provider.id)) return null;
+  if (!Object.hasOwn(LOGIN_PROVIDER_NAMES, provider.id)) return null;
   return provider.accounts.find((account) => account.statusKind === 'expired')?.id || null;
 }
 
@@ -462,7 +474,7 @@ export function removeProviderFromOverview(overview, providerId) {
 }
 
 function ProviderMark({ provider }) {
-  const label = provider === 'codex' ? 'CX' : provider === 'claude' ? 'CL' : 'OR';
+  const label = PROVIDER_MARKS[provider] || 'OR';
   return <span className={`mono account-provider-mark account-provider-mark-${provider}`}>{label}</span>;
 }
 
@@ -479,7 +491,7 @@ function AccountDetail({
   resettingUsage,
 }) {
   const weeklyUsage = providerId === 'codex' ? codexWeeklyUsage(account) : null;
-  const signInRequired = ['codex', 'claude'].includes(providerId) && account.statusKind === 'expired';
+  const signInRequired = Object.hasOwn(LOGIN_PROVIDER_NAMES, providerId) && account.statusKind === 'expired';
   const showRateLimits = providerId !== 'claude' || account.active;
 
   return (
@@ -641,7 +653,7 @@ export function CodexSignInRequired() {
 }
 
 export function ProviderSignInRequired({ providerId, message }) {
-  const provider = providerId === 'claude' ? 'Claude' : 'Codex';
+  const provider = loginProviderName(providerId);
   return (
     <div className="account-auth-required" role="alert">
       <span className="account-auth-required-mark" aria-hidden="true">
@@ -956,7 +968,9 @@ function LoginDialog({ provider, onClose, onComplete }) {
   const submitCode = async (event) => {
     event.preventDefault();
     if (!callbackCode.trim()) {
-      setError('Paste the callback code from Claude.');
+      setError(
+        provider.id === 'gemini' ? 'Paste the authorization code from Google.' : 'Paste the callback code from Claude.'
+      );
       return;
     }
     setSubmitting(true);
@@ -995,11 +1009,7 @@ function LoginDialog({ provider, onClose, onComplete }) {
           <div>
             <div className="mono account-kicker">{provider.label}</div>
             <div id="account-login-title" style={{ fontSize: 20, fontWeight: 600, marginTop: 5 }}>
-              {relogin
-                ? `Sign in to ${provider.label} again`
-                : provider.id === 'codex'
-                  ? 'Add Codex account'
-                  : 'Add Claude account'}
+              {relogin ? `Sign in to ${provider.label} again` : `Add ${loginProviderName(provider.id)} account`}
             </div>
           </div>
           <button className="account-dialog-close" type="button" aria-label="Close" onClick={cancel}>
@@ -1013,6 +1023,16 @@ function LoginDialog({ provider, onClose, onComplete }) {
               <>
                 Codex will create a one-time device code. Open the sign-in page, enter the code, and authenticate the
                 ChatGPT account you want open·kritt to use.
+              </>
+            ) : provider.id === 'gemini' ? (
+              <>
+                The official Gemini CLI will show a Google sign-in page. Sign in with the Google account open·kritt
+                should use, then paste the authorization code Google shows into this dialog.
+              </>
+            ) : provider.id === 'cursor' ? (
+              <>
+                The official Cursor Agent CLI will show a Cursor sign-in page. Sign in with the Cursor account
+                open·kritt should use; this dialog finishes on its own once Cursor confirms the login.
               </>
             ) : (
               <>
@@ -1049,7 +1069,7 @@ function LoginDialog({ provider, onClose, onComplete }) {
         {session?.requiresInput && session.status === 'waiting' && (
           <form onSubmit={submitCode}>
             <label htmlFor="claude-callback-code" style={{ display: 'block', fontWeight: 500, fontSize: 13 }}>
-              Claude callback code
+              {provider.id === 'gemini' ? 'Google authorization code' : 'Claude callback code'}
             </label>
             <input
               id="claude-callback-code"
@@ -1062,7 +1082,7 @@ function LoginDialog({ provider, onClose, onComplete }) {
               className="account-credential-input mono"
             />
             <Button type="submit" disabled={submitting} style={{ marginTop: 12 }}>
-              {submitting ? 'Verifying…' : 'Finish Claude login'}
+              {submitting ? 'Verifying…' : `Finish ${loginProviderName(provider.id)} login`}
             </Button>
           </form>
         )}

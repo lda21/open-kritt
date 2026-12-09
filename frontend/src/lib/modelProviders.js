@@ -1,4 +1,6 @@
-export const MODEL_PROVIDER_IDS = ['codex', 'claude', 'openrouter'];
+export const MODEL_PROVIDER_IDS = ['codex', 'claude', 'openrouter', 'gemini', 'cursor'];
+// AI generation runs tool-free and only on these providers (the backend enforces the same list).
+export const GENERATION_MODEL_PROVIDER_IDS = ['codex', 'claude', 'openrouter'];
 export const MODEL_CATALOG_STATUSES = ['ready', 'loading', 'unavailable'];
 const SAFE_MODEL_NOTE_URLS = new Set(['https://chatgpt.com/cyber']);
 export const CODEX_ACCESS_PROGRAMS = ['standard', 'daybreak_blue', 'daybreak_red'];
@@ -9,23 +11,33 @@ const PROVIDER_HARNESSES = {
   // Claude Code has first-class OpenRouter support. Codex remains available
   // for advanced installations with a matching Codex provider configuration.
   openrouter: ['claude-code', 'codex'],
+  // Subscription logins through each vendor's official CLI.
+  gemini: ['gemini-cli'],
+  cursor: ['cursor'],
 };
 
 const PROVIDER_DEFAULT_MODELS = {
   codex: 'gpt-5-codex',
   claude: 'claude-sonnet-5',
   openrouter: 'z-ai/glm-5.2',
+  gemini: 'auto',
+  cursor: 'auto',
 };
 
 const PROVIDER_THINKING_EFFORTS = {
   codex: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
   claude: ['low', 'medium', 'high', 'xhigh', 'max'],
   openrouter: ['default', 'low', 'medium', 'high', 'xhigh', 'max'],
+  // Neither CLI takes a reasoning-effort setting.
+  gemini: ['default'],
+  cursor: ['default'],
 };
 
 const HARNESS_THINKING_EFFORTS = {
   codex: ['default', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
   'claude-code': ['default', 'low', 'medium', 'high', 'xhigh', 'max'],
+  'gemini-cli': ['default'],
+  cursor: ['default'],
 };
 
 function normalizedProviderId(provider) {

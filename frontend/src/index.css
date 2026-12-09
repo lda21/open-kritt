@@ -636,6 +636,12 @@ a {
   background: var(--run-bg);
 }
 
+.account-provider-mark-gemini,
+.account-provider-mark-cursor {
+  color: var(--text-2);
+  background: var(--surface-2);
+}
+
 .account-status-badge,
 .account-kind {
   display: inline-flex;

@@ -3,6 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import { setAccountEnabled } from '../lib/accountEnablement.js';
 import { accountLoginManager } from '../lib/accountLogins.js';
+import { combineLoginManagers, subscriptionLoginManager } from '../lib/subscriptionAccounts.js';
 import {
   consumeCodexManualReset,
   getAccountProvider,
@@ -21,7 +22,7 @@ export function createAccountsRouter({
   getProvider = getAccountProvider,
   saveCredential = saveManagedProviderCredential,
   removeCredential = removeManagedProviderCredential,
-  loginManager = accountLoginManager,
+  loginManager = combineLoginManagers(accountLoginManager, subscriptionLoginManager),
   consumeReset = consumeCodexManualReset,
   setEnabled = setAccountEnabled,
 } = {}) {

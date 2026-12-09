@@ -611,6 +611,7 @@ class ModelCatalogRefresher:
         claude_homes: Callable[[], list[str]] | None = None,
         fetch_claude_subscription: CatalogFetcher | None = None,
         claude_subscription_catalog: ClaudeSubscriptionCatalog | None = None,
+        subscription_catalogs: Callable[[], Mapping[str, list[dict[str, Any]]]] | None = None,
     ):
         self.db = db
         self.timeout_seconds = max(1.0, timeout_seconds)
@@ -624,6 +625,9 @@ class ModelCatalogRefresher:
         self.claude_homes = claude_homes
         self.fetch_claude_subscription = fetch_claude_subscription
         self._claude_subscription_catalog = claude_subscription_catalog
+        # Google (Gemini CLI) and Cursor logins: declared catalogs for providers with
+        # at least one configured login (subscription_providers.static_catalog).
+        self.subscription_catalogs = subscription_catalogs
 
     def refresh(self, env: Mapping[str, str] | None = None) -> dict[str, bool]:
         env = (
@@ -654,6 +658,16 @@ class ModelCatalogRefresher:
                 lambda: fetch_openrouter_models(env["OPENROUTER_API_KEY"], self.timeout_seconds)
             )
             outcomes["openrouter"] = self._refresh_provider("openrouter", fetch_openrouter)
+        if self.subscription_catalogs is not None:
+            try:
+                catalogs = dict(self.subscription_catalogs())
+            except Exception:  # noqa: BLE001 - one provider's configuration must not stop the others
+                LOGGER.warning("could not read subscription model catalogs")
+                catalogs = {}
+            for provider, entries in catalogs.items():
+                outcomes[provider] = self._refresh_provider(
+                    provider, lambda entries=entries: normalize_catalog_models(entries)
+                )
         return outcomes
 
     def _claude_catalog(self) -> ClaudeSubscriptionCatalog:

@@ -690,6 +690,9 @@ def native_agent_skills_prompt(agent_skills: list[dict[str, Any]] | None, harnes
         return (
             f"${SELECTED_AGENT_SKILLS_SLUG}\n\nUse the installed native Open-Kritt selected scan skill for this task."
         )
+    if normalized in {"gemini-cli", "cursor"}:
+        # These runners get no installed skills (Gemini CLI skills are disabled), so inline them.
+        return agent_skills_prompt(agent_skills)
     return f"Use the installed native Open-Kritt selected scan skill `{SELECTED_AGENT_SKILLS_SLUG}` for this task."
 
 

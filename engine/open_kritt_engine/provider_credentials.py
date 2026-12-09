@@ -37,9 +37,18 @@ JOB_PROVIDER_ENV_KEYS = {
     "codex": frozenset({"CODEX_API_KEY", "OPENAI_API_KEY"}),
     "claude": frozenset({"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"}),
     "openrouter": frozenset({"OPENROUTER_API_KEY"}),
+    # Subscription logins: credentials are login files in the job home, never env keys.
+    "gemini": frozenset(),
+    "cursor": frozenset(),
 }
 JOB_HARNESS_ENV_KEYS = {
     "cursor": frozenset({"CURSOR_API_KEY", "CURSOR_AUTH_TOKEN", "CURSOR_AGENT_BIN"}),
+    "gemini-cli": frozenset({"GEMINI_CLI_BIN"}),
+}
+# Keys a provider's job must never inherit, whatever its harness allows.
+JOB_PROVIDER_EXCLUDED_ENV_KEYS = {
+    "gemini": frozenset({"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"}),
+    "cursor": frozenset({"CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"}),
 }
 
 
@@ -136,7 +145,7 @@ def job_environment(
         JOB_COMMON_ENV_KEYS
         | JOB_PROVIDER_ENV_KEYS.get(provider, frozenset())
         | JOB_HARNESS_ENV_KEYS.get(harness, frozenset())
-    )
+    ) - JOB_PROVIDER_EXCLUDED_ENV_KEYS.get(provider, frozenset())
     env = {key: value for key in allowed if isinstance((value := source_env.get(key)), str) and value}
     if provider == "codex" and not env.get("CODEX_API_KEY") and env.get("OPENAI_API_KEY"):
         env["CODEX_API_KEY"] = env["OPENAI_API_KEY"]

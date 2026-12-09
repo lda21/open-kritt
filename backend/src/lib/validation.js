@@ -14,6 +14,7 @@ import {
   THINKING_EFFORTS,
   DEFAULT_THINKING_EFFORT,
   MODEL_PROVIDERS,
+  GENERATION_MODEL_PROVIDERS,
   DEFAULT_MODEL_PROVIDER,
   HARNESSES,
   HARNESS_ALIASES,
@@ -741,6 +742,12 @@ export function validateGeneration(body) {
 
   const selection = modelSelectionValidation(body);
   errors.push(...selection.errors);
+  if (!selection.errors.length && !GENERATION_MODEL_PROVIDERS.includes(selection.normalized.modelProvider)) {
+    errors.push({
+      field: 'model_provider',
+      message: `Generation runs on ${GENERATION_MODEL_PROVIDERS.join(', ')}; choose one of those providers.`,
+    });
+  }
   if (errors.length) throw new ValidationError(errors);
 
   return { kind, request, ...selection.normalized };

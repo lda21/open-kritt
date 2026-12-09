@@ -47,6 +47,11 @@ services:
       OPEN_KRITT_CLAUDE_HOME: /provider-homes/claude
       OPEN_KRITT_CLAUDE_ACCOUNTS_DIR: /provider-homes/claude-accounts
       OPEN_KRITT_CLAUDE_RUNTIME_ACCOUNTS_DIR: /claude-accounts
+      # Google (Gemini CLI) and Cursor subscription logins (Accounts > Add account).
+      OPEN_KRITT_GEMINI_ACCOUNTS_DIR: /provider-homes/gemini-accounts
+      OPEN_KRITT_GEMINI_RUNTIME_ACCOUNTS_DIR: /gemini-accounts
+      OPEN_KRITT_CURSOR_ACCOUNTS_DIR: /provider-homes/cursor-accounts
+      OPEN_KRITT_CURSOR_RUNTIME_ACCOUNTS_DIR: /cursor-accounts
       OPEN_KRITT_ENGINE_RUNTIME_CONFIG_PATH: /engine-data/engine-runtime.env
       OPEN_KRITT_ENV_FILE_PATH: /project-config/.env
       EXECUTOR_VIEW_URL: http://executor-view:8090
@@ -74,6 +79,8 @@ services:
       - ${ENGINE_CODEX_ACCOUNTS_HOST:-./.data/codex-accounts}:/provider-homes/codex-accounts:z
       - ${ENGINE_CLAUDE_HOME_HOST:-${ENGINE_CLAUDE_HOME:-./.data/claude}}:/provider-homes/claude
       - ${ENGINE_CLAUDE_ACCOUNTS_HOST:-./.data/claude-accounts}:/provider-homes/claude-accounts
+      - ${ENGINE_GEMINI_ACCOUNTS_HOST:-./.data/gemini-accounts}:/provider-homes/gemini-accounts:z
+      - ${ENGINE_CURSOR_ACCOUNTS_HOST:-./.data/cursor-accounts}:/provider-homes/cursor-accounts:z
       - ${ENGINE_DATA_DIR_HOST:-./.data/engine}:/engine-data
       # Accounts mirrors durable provider/account configuration back to the
       # project environment file while secrets remain absent from API responses.
@@ -190,6 +197,8 @@ services:
       - ${ENGINE_CODEX_HOME_SOURCE_HOST:-./.data/codex-home-source}:/run/open-kritt-secrets/codex-home-source:ro,z
       - ${ENGINE_CLAUDE_HOME_HOST:-${ENGINE_CLAUDE_HOME:-./.data/claude}}:/root/.claude
       - ${ENGINE_CLAUDE_ACCOUNTS_HOST:-./.data/claude-accounts}:/run/open-kritt-secrets/claude-accounts:z
+      - ${ENGINE_GEMINI_ACCOUNTS_HOST:-./.data/gemini-accounts}:/run/open-kritt-secrets/gemini-accounts:z
+      - ${ENGINE_CURSOR_ACCOUNTS_HOST:-./.data/cursor-accounts}:/run/open-kritt-secrets/cursor-accounts:z
       - ${EXECUTOR_VIEW_AUTH_HOST:-./.data/engine/executor-auth}:/executor-auth:ro
       # Read-only: the engine only decrypts the Azure DevOps token while cloning.
       - ${OPEN_KRITT_SECRET_KEYS_HOST:-./.data/secret-keys}:/run/open-kritt-secrets/secret-keys:ro,z
@@ -258,6 +267,53 @@ services:
     command: ['python', '-m', 'open_kritt_engine.egress_proxy', '--listen', '0.0.0.0:3128']
     environment:
       EGRESS_PROXY_ALLOW: ${ENGINE_SCAN_EGRESS_ALLOW_CLAUDE:-api.anthropic.com:443}
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUNBUFFERED: '1'
+    user: '65534:65534'
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    pids_limit: 128
+    restart: unless-stopped
+    volumes:
+      - ./engine:/app:ro
+
+  # Google (Gemini CLI) logins: Code Assist inference and OAuth token refresh only.
+  # Map with gemini=open-kritt-egress-proxy-gemini; a gemini runner never starts
+  # in proxy mode without it.
+  egress-proxy-gemini:
+    profiles: ['egress-proxy-gemini']
+    image: ${ENGINE_SCAN_RUNNER_IMAGE:-open-kritt-engine:local}
+    container_name: open-kritt-egress-proxy-gemini
+    command: ['python', '-m', 'open_kritt_engine.egress_proxy', '--listen', '0.0.0.0:3128']
+    environment:
+      EGRESS_PROXY_ALLOW: ${ENGINE_SCAN_EGRESS_ALLOW_GEMINI:-cloudcode-pa.googleapis.com:443,oauth2.googleapis.com:443}
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUNBUFFERED: '1'
+    user: '65534:65534'
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    pids_limit: 128
+    restart: unless-stopped
+    volumes:
+      - ./engine:/app:ro
+
+  # Cursor logins (cursor-agent). The host list is not documented by Cursor and
+  # must be confirmed live; map with cursor=open-kritt-egress-proxy-cursor.
+  egress-proxy-cursor:
+    profiles: ['egress-proxy-cursor']
+    image: ${ENGINE_SCAN_RUNNER_IMAGE:-open-kritt-engine:local}
+    container_name: open-kritt-egress-proxy-cursor
+    command: ['python', '-m', 'open_kritt_engine.egress_proxy', '--listen', '0.0.0.0:3128']
+    environment:
+      EGRESS_PROXY_ALLOW: ${ENGINE_SCAN_EGRESS_ALLOW_CURSOR:-api2.cursor.sh:443,api5.cursor.sh:443,agent.api5.cursor.sh:443,agentn.api5.cursor.sh:443}
       PYTHONDONTWRITEBYTECODE: '1'
       PYTHONUNBUFFERED: '1'
     user: '65534:65534'

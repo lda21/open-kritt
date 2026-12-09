@@ -7,6 +7,7 @@ import unicodedata
 from datetime import timedelta
 from typing import Any
 
+from . import subscription_providers
 from .account_pool import AccountRequirement, carry_account_signals, reset_account_wait
 from .account_pool import disabled_homes as account_disabled_homes
 from .adaptive_concurrency import report_throttle
@@ -209,6 +210,9 @@ class Worker:
             timeout_seconds=float(getattr(config, "model_catalog_timeout_seconds", 10.0) or 10.0),
             codex_cli_gate=self.codex_cli_gate,
             claude_homes=lambda: configured_claude_homes(data_dir=getattr(config, "data_dir", None)),
+            subscription_catalogs=lambda: subscription_providers.static_catalogs(
+                data_dir=getattr(config, "data_dir", None)
+            ),
         )
         self._model_catalog_refresh_seconds = max(
             30.0, float(getattr(config, "model_catalog_refresh_seconds", 300.0) or 300.0)

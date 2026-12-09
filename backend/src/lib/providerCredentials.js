@@ -31,6 +31,20 @@ export const PROVIDER_DEFINITIONS = {
     description: 'OpenRouter-compatible models through a project API key.',
     management: 'api_key',
   },
+  gemini: {
+    label: 'Google (Gemini CLI)',
+    envKeys: [],
+    credentialLabel: 'Google login',
+    description: 'Google accounts signed in through the official Gemini CLI (Login with Google).',
+    management: 'login',
+  },
+  cursor: {
+    label: 'Cursor',
+    envKeys: [],
+    credentialLabel: 'Cursor login',
+    description: 'Cursor subscription accounts signed in through the official Cursor Agent CLI.',
+    management: 'login',
+  },
 };
 
 const MANAGED_CREDENTIAL_PROVIDERS = new Set(['openrouter']);

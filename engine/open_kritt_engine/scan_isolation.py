@@ -79,7 +79,68 @@ CLAUDE_WEB_TOOL_DISABLE_ARGS = ("--disallowedTools", ",".join(CLAUDE_WEB_TOOLS),
 CODEX_WEB_SEARCH_DISABLED_CONFIG = 'web_search="disabled"'
 CODEX_SCAN_REQUIRED_FEATURES = frozenset({"shell_tool", "unified_exec", "multi_agent"})
 
-WEB_TOOLS_VERIFIED_HARNESSES = ("claude-code", "codex")
+# Gemini CLI: an admin-tier policy (the highest tier; ``--admin-policy`` files
+# need no root ownership) allows only the read-only file tools and denies every
+# other built-in tool, MCP tool and subagent. A tool denied by a global rule is
+# removed from the model's tool list, so ``web_fetch`` and ``google_web_search``
+# are never offered. The gate below compares the policy file named on the
+# command line byte for byte with this text before a runner is started.
+GEMINI_READ_ONLY_TOOLS = (
+    "read_file",
+    "read_many_files",
+    "glob",
+    "grep_search",
+    "search_file_content",
+    "list_directory",
+)
+GEMINI_SCAN_ADMIN_POLICY = (
+    "# Open-Kritt scan runner policy (generated; do not edit).\n"
+    "# Read-only repository tools only: no shell, writes, web, MCP or subagents.\n"
+    "[[rule]]\n"
+    "toolName = [" + ", ".join(f'"{tool}"' for tool in GEMINI_READ_ONLY_TOOLS) + "]\n"
+    'decision = "allow"\n'
+    "priority = 999\n"
+    "\n"
+    "[[rule]]\n"
+    'toolName = "*"\n'
+    'mcpName = "*"\n'
+    'decision = "deny"\n'
+    "priority = 999\n"
+    'denyMessage = "MCP tools are disabled for Open-Kritt scans."\n'
+    "\n"
+    "[[rule]]\n"
+    'toolName = "*"\n'
+    'decision = "deny"\n'
+    "priority = 1\n"
+    'denyMessage = "Only read-only repository tools are available in Open-Kritt scans."\n'
+)
+# Gemini options that would widen the tool surface or trust beyond the policy.
+GEMINI_FORBIDDEN_OPTIONS = frozenset(
+    {
+        "-y",
+        "--yolo",
+        "--allowed-tools",
+        "--allowed-mcp-server-names",
+        "-e",
+        "--extensions",
+        "--policy",
+        "--include-directories",
+        "-s",
+        "--sandbox",
+        "--skip-trust",
+        "-i",
+        "--prompt-interactive",
+        "--acp",
+        "--experimental-acp",
+        "-r",
+        "--resume",
+        "--session-file",
+        "-w",
+        "--worktree",
+    }
+)
+
+WEB_TOOLS_VERIFIED_HARNESSES = ("claude-code", "codex", "gemini-cli")
 
 
 @dataclass(frozen=True)
@@ -198,6 +259,7 @@ _RUNNER_EXECUTABLES = {
     "grok": "grok-build",
     "cursor-agent": "cursor",
     "agent": "cursor",
+    "gemini": "gemini-cli",
 }
 
 
@@ -227,6 +289,25 @@ def _codex_command_disables_web_tools(cmd: list[str], required_disabled_features
     return all(feature in disabled for feature in required_disabled_features)
 
 
+def gemini_command_restricts_tools(cmd: list[str]) -> bool:
+    """Whether a Gemini command runs only under the canonical read-only admin policy."""
+
+    if any(str(part).split("=", 1)[0] in GEMINI_FORBIDDEN_OPTIONS for part in cmd[1:]):
+        return False
+    if _option_values(cmd, "--approval-mode") != ["default"]:
+        return False
+    policies = _option_values(cmd, "--admin-policy")
+    if len(policies) != 1:
+        return False
+    policy = Path(policies[0])
+    try:
+        if policy.is_symlink() or not policy.is_file():
+            return False
+        return policy.read_text(encoding="utf-8") == GEMINI_SCAN_ADMIN_POLICY
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
 def enforce_scan_runner_web_tools(
     cmd: list[str],
     *,
@@ -246,6 +327,8 @@ def enforce_scan_runner_web_tools(
         return
     required = tuple(feature for feature in tool_free_disabled_features if feature not in CODEX_SCAN_REQUIRED_FEATURES)
     if harness == "codex" and _codex_command_disables_web_tools(cmd, required):
+        return
+    if harness == "gemini-cli" and gemini_command_restricts_tools(cmd):
         return
     if harness in WEB_TOOLS_VERIFIED_HARNESSES:
         raise _configuration_error(
@@ -378,6 +461,27 @@ def scan_runner_egress_docker_args(policy: str | None = None) -> list[str]:
     for key in ("NO_PROXY", "no_proxy"):
         args.extend(["--env", f"{key}="])
     return args
+
+
+def require_provider_egress_proxy(policy: str, *, harness: str | None = None) -> None:
+    """Fail closed when proxy egress mode has no dedicated proxy for ``policy``.
+
+    The default proxy's allowlist belongs to another provider, so a runner for
+    a subscription login must never fall back to it.
+    """
+
+    settings = scan_egress_settings()
+    if settings.mode != EGRESS_MODE_PROXY:
+        return
+    normalized = normalize_egress_policy(policy)
+    if normalized in dict(settings.provider_proxies):
+        return
+    raise _configuration_error(
+        f"Scan egress proxy mode is enabled, but no egress proxy is mapped for '{normalized}' runners in "
+        f"{SCAN_EGRESS_PROVIDER_PROXIES_ENV}, so no runner was started. Start the "
+        f"egress-proxy-{normalized} service and map {normalized}=<container>.",
+        harness=harness,
+    )
 
 
 def scan_network_create_args() -> list[str]:
