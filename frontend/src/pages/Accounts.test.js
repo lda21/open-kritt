@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -535,5 +536,45 @@ describe('per-account switch and engine status', () => {
     expect(next.providers[0].disabled).toBe(1);
     expect(next.providers[0].accounts.map((item) => item.enabled)).toEqual([true, false]);
     expect(overview.providers[0].accounts[1].enabled).toBe(true);
+  });
+});
+
+describe('Codex weekly usage layout', () => {
+  const css = readFileSync(new URL('../index.css', import.meta.url), 'utf8');
+  const rule = (selector) => {
+    const match = css.match(new RegExp(`(^|\\n)${selector.replace(/[.]/g, '\\.')} \\{([^}]*)\\}`));
+    return match ? match[2] : null;
+  };
+
+  it('keeps the manual reset details in the meta column, apart from the "Use reset" button', () => {
+    const html = renderToStaticMarkup(
+      createElement(CodexWeeklyUsage, {
+        usage: {
+          notStarted: false,
+          resetRemaining: '6d 23h remaining',
+          manualResetsAvailable: 2,
+          manualResetsApplicable: 1,
+          manualResetCredits: [
+            { title: 'Weekly usage reset', expiresAt: '2026-12-31T00:00:00Z' },
+            { title: 'Weekly usage reset', expiresAt: '2027-01-15T00:00:00Z' },
+          ],
+        },
+      })
+    );
+    // The kicker and the details are separate blocks of the reset stat; the button is in the actions column.
+    expect(html).toMatch(
+      /class="account-weekly-stat account-manual-reset-stat"><span class="mono account-kicker">Manual resets<\/span><span class="account-manual-reset-details">/
+    );
+    expect(html.indexOf('account-weekly-actions')).toBeGreaterThan(html.indexOf('account-manual-reset-details'));
+    expect(html).toContain('Use reset');
+
+    // Stats may wrap and shrink inside their column (no nowrap); reset details stack as a column.
+    const stat = rule('.account-weekly-stat');
+    expect(stat).not.toBeNull();
+    expect(stat).not.toContain('nowrap');
+    expect(stat).toContain('min-width: 0');
+    expect(rule('.account-manual-reset-stat')).toContain('flex-direction: column');
+    expect(rule('.account-manual-reset-details')).toContain('flex-direction: column');
+    expect(rule('.account-manual-reset-details')).toContain('overflow-wrap: anywhere');
   });
 });

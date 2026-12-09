@@ -798,15 +798,42 @@ a {
 
 .account-weekly-stat {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 2px 6px;
+  min-width: 0;
+  max-width: 100%;
   color: var(--text-2);
+}
+
+.account-weekly-stat .account-kicker {
   white-space: nowrap;
+}
+
+/* Kicker above the count and the expiry of each credit: long expiry lines wrap inside the
+   meta column instead of running under the "Use reset" button of the next column. */
+.account-manual-reset-stat {
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+.account-manual-reset-details {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.account-manual-reset-expiry {
+  color: var(--text-3);
 }
 
 .account-weekly-actions {
   display: flex;
   flex-wrap: wrap;
+  align-self: start;
   justify-content: flex-end;
   gap: 6px;
 }
@@ -1144,10 +1171,6 @@ a {
 
   .account-weekly-actions {
     justify-content: flex-start;
-  }
-
-  .account-weekly-stat {
-    white-space: normal;
   }
 }
 
