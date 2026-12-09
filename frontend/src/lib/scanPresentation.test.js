@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  scanErrorContext,
+  scanFailureFigures,
   defaultRankerIds,
   defaultWorkflowId,
   isScanDeletable,
@@ -100,5 +102,35 @@ describe('repo source label', () => {
     expect(repoSourceLabel({ repoKind: 'remote', repoProvider: 'azure-devops' })).toBe('Azure DevOps');
     expect(repoSourceLabel({ repoKind: 'remote', repoProvider: 'github' })).toBe('GitHub');
     expect(repoSourceLabel({ repoKind: 'local' })).toBe('local snapshot');
+  });
+});
+
+describe('scan failure figures', () => {
+  it('counts units without a completed attempt, not failed attempt rows', () => {
+    // Production: 4 failed rows of 2 units that both completed when the scan was resumed.
+    const summary = { failedAttempts: 4, currentFailedAttempts: 0, failedUnits: 0, retriedUnits: 2 };
+    expect(scanFailureFigures(summary)).toEqual({ failed: 0, retried: 2, label: 'Failed units', unit: 'failed units' });
+    expect(scanFailureFigures({ ...summary, failedUnits: 1, currentFailedAttempts: 2 }).failed).toBe(1);
+  });
+
+  it('falls back to the failed attempts of the current run without unit figures', () => {
+    expect(scanFailureFigures({ failedAttempts: 3, currentFailedAttempts: 2 })).toEqual({
+      failed: 2,
+      retried: 0,
+      label: 'Failed',
+      unit: 'failed',
+    });
+    expect(scanFailureFigures({}).failed).toBe(0);
+  });
+
+  it('shows attempt errors while rate limited', () => {
+    const figures = scanFailureFigures({ currentFailedAttempts: 5, failedUnits: 0 }, { rateLimited: true });
+    expect(figures).toMatchObject({ failed: 5, label: 'Attempt errors' });
+  });
+
+  it('marks errors of a previous run and errors a later attempt superseded', () => {
+    expect(scanErrorContext({ previousRun: true })).toEqual({ muted: true, prefix: 'Previous run · ' });
+    expect(scanErrorContext({ superseded: true })).toEqual({ muted: true, prefix: 'Retried, succeeded · ' });
+    expect(scanErrorContext({})).toEqual({ muted: false, prefix: '' });
   });
 });

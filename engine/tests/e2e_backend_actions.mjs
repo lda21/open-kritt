@@ -9,6 +9,7 @@
 //   node e2e_backend_actions.mjs refresh-availability <assessmentId>
 //   node e2e_backend_actions.mjs resume-assessment <assessmentId>
 //   node e2e_backend_actions.mjs set-account-enabled <provider> <path> <true|false> <runtimeConfigPath>
+//   node e2e_backend_actions.mjs scan-status-summary <scanId>
 
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -41,6 +42,13 @@ async function main() {
         patchScanIfPresent(tx, BigInt(args[0]), { status: 'pending' }, { assertAvailable: async () => {} })
       );
       return { kind: result.kind };
+    }
+    if (action === 'scan-status-summary') {
+      // The statusSummary of GET /api/scans and GET /api/scans/:id.
+      const { assembleScans } = await import(join(backend, 'lib', 'repo.js'));
+      const scans = await prisma.scan.findMany({ where: { id: BigInt(args[0]) } });
+      const [scan] = await assembleScans(scans);
+      return scan.statusSummary;
     }
     if (action === 'continuation') {
       const { scanContinuationPreview } = await import(join(backend, 'routes', 'scans.js'));

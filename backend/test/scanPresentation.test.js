@@ -5,6 +5,7 @@ import {
   activeJobElapsedMs,
   activeJobRuntimeSelection,
   activeJobWorkflowDepth,
+  applyUnitOutcomes,
   cleanError,
   configuredPostScriptIds,
   errorIsFromPreviousRun,
@@ -530,4 +531,42 @@ test('scan serialization exposes a declared local source revision', () => {
   });
   assert.equal(serializeScan({ ...base, configuration: {} }).sourceRevision, null);
   assert.equal(serializeScan({ ...base, configuration: { source_revision: { commit: 'x' } } }).sourceRevision, null);
+});
+
+test('failure figures count units without a completed attempt and units a retry superseded', () => {
+  const blank = () => ({
+    failedUnits: 0,
+    retriedUnits: 0,
+    stepFailedUnits: 0,
+    stepRetriedUnits: 0,
+    postFailedUnits: 0,
+    postRetriedUnits: 0,
+  });
+  const summaries = new Map([
+    ['7', blank()],
+    ['8', blank()],
+  ]);
+  applyUnitOutcomes(summaries, [
+    { scanId: 7n, kind: 'step', failedUnits: 0, retriedUnits: 2 },
+    { scanId: 7n, kind: 'post_script', failedUnits: 1, retriedUnits: 0 },
+    { scanId: 9n, kind: 'step', failedUnits: 5, retriedUnits: 5 },
+  ]);
+  assert.deepEqual(summaries.get('7'), {
+    failedUnits: 1,
+    retriedUnits: 2,
+    stepFailedUnits: 0,
+    stepRetriedUnits: 2,
+    postFailedUnits: 1,
+    postRetriedUnits: 0,
+  });
+  assert.deepEqual(summaries.get('8'), blank());
+});
+
+test('errors a later attempt superseded are listed after current failures', () => {
+  const superseded = { id: 'a', status: 'failed', superseded: true, updatedAt: '2026-12-09T10:05:00Z' };
+  const failed = { id: 'b', status: 'failed', updatedAt: '2026-12-09T10:00:00Z' };
+  assert.deepEqual(
+    orderScanErrorsForDisplay([superseded, failed]).map((error) => error.id),
+    ['b', 'a']
+  );
 });

@@ -71,6 +71,14 @@ describe('assessment progress counts', () => {
     expect(rows[1]).toMatchObject({ done: 40, running: 0, waiting: 0 });
   });
 
+  it('counts failed units of a member scan, not failed attempt rows a retry superseded', () => {
+    const resumed = {
+      ...details,
+      1: { ...details[1], statusSummary: { ...details[1].statusSummary, failedAttempts: 4, failedUnits: 0 } },
+    };
+    expect(scanProgressRows(assessment(), resumed, {})[0].failed).toBe(0);
+  });
+
   it('reports an unknown queue as null, not zero', () => {
     const rows = scanProgressRows(assessment(), details, {});
     expect(rows[0].waiting).toBeNull();
