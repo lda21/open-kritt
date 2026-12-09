@@ -257,7 +257,9 @@ class PostgresAssessmentStore:
                     WHEN jsonb_typeof(report -> 'assessment') = 'object'
                     THEN jsonb_set(
                         jsonb_set(report, '{assessment,status}', '"completed"'::jsonb),
-                        '{assessment,completed_at}', to_jsonb(now()::text)
+                        '{assessment,completed_at}',
+                        -- ISO-8601 in UTC, as the report's other timestamps (generated_at).
+                        to_jsonb(to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"+00:00"'))
                     )
                     ELSE report
                 END

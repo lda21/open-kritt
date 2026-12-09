@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import json
+from datetime import datetime, timedelta
 
 from test_assessment_processor import (
     make_processor,
@@ -159,7 +160,8 @@ def test_report_of_a_first_run_and_of_a_refresh_records_the_completed_status(rep
     assessment = store.assessments[1]
     assert assessment["status"] == "completed", assessment["error"]
     assert assessment["report"]["assessment"]["status"] == "completed"
-    assert assessment["report"]["assessment"]["completed_at"]
+    completed_at = datetime.fromisoformat(assessment["report"]["assessment"]["completed_at"])
+    assert completed_at.utcoffset() == timedelta(0)
 
     add_vulnerabilities(store, new_rows())
     request_refresh(store)

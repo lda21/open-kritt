@@ -131,7 +131,7 @@ class InMemoryAssessmentStore:
             row.update(status="completed", stage="completed", completed_at=datetime.now(timezone.utc))
             if isinstance(row.get("report"), dict) and isinstance(row["report"].get("assessment"), dict):
                 report = copy.deepcopy(row["report"])
-                report["assessment"].update(status="completed", completed_at=str(row["completed_at"]))
+                report["assessment"].update(status="completed", completed_at=row["completed_at"].isoformat())
                 row["report"] = report
 
     def load_severity_ranker(self, conn, ranker_id):

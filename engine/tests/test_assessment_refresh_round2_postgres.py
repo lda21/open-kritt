@@ -29,7 +29,7 @@ from __future__ import annotations
 import json
 import os
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -497,7 +497,9 @@ def test_second_refresh_keeps_restored_ranks_and_ranks_new_findings_against_them
     report = assert_round_2(db, state, mark)
     # The report is built in the report stage; completing the assessment sets the status it records.
     assert report["assessment"]["status"] == "completed"
-    assert report["assessment"]["completed_at"]
+    completed_at = datetime.fromisoformat(report["assessment"]["completed_at"])
+    assert completed_at.utcoffset() == timedelta(0), "ISO-8601 in UTC"
+    assert abs((datetime.now(timezone.utc) - completed_at).total_seconds()) < 600
     assert len(state.harness.of("ranking", mark)) == (ROUND_2 + RANKING_BATCH_SIZE - 1) // RANKING_BATCH_SIZE
     assert len(state.harness.of("applicability", mark)) == 0
 
