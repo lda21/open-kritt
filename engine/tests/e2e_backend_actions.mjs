@@ -11,6 +11,8 @@
 //   node e2e_backend_actions.mjs resume-assessment <assessmentId>
 //   node e2e_backend_actions.mjs set-account-enabled <provider> <path> <true|false> <runtimeConfigPath>
 //   node e2e_backend_actions.mjs scan-status-summary <scanId>
+//   node e2e_backend_actions.mjs unit-retry-preview <scanId>
+//   node e2e_backend_actions.mjs retry-failed-units <scanId> [jobLimit]
 
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -56,6 +58,17 @@ async function main() {
       const scans = await prisma.scan.findMany({ where: { id: BigInt(args[0]) } });
       const [scan] = await assembleScans(scans);
       return scan.statusSummary;
+    }
+    if (action === 'unit-retry-preview') {
+      const { scanUnitRetryPreview } = await import(join(backend, 'routes', 'scans.js'));
+      const scan = await prisma.scan.findUnique({ where: { id: BigInt(args[0]) } });
+      return scanUnitRetryPreview(prisma, scan);
+    }
+    if (action === 'retry-failed-units') {
+      const { retryFailedUnits } = await import(join(backend, 'routes', 'scans.js'));
+      const body = args[1] ? { jobLimit: Number(args[1]) } : {};
+      const result = await prisma.$transaction((tx) => retryFailedUnits(tx, BigInt(args[0]), body));
+      return { kind: result.kind, error: result.error ?? null, retry: result.retry ?? null };
     }
     if (action === 'continuation') {
       const { scanContinuationPreview } = await import(join(backend, 'routes', 'scans.js'));

@@ -28,7 +28,7 @@ import { usePagination } from '../lib/usePagination.js';
 import Pagination from '../components/Pagination.jsx';
 import { saveBrowserDownload } from '../lib/download.js';
 import OperationsSummary from '../components/operations/OperationsSummary.jsx';
-import { ContinueScanButton } from '../components/JobLimitControls.jsx';
+import { ContinueScanButton, RetryFailedUnitsButton } from '../components/JobLimitControls.jsx';
 import { scanJobLimitNotice } from '../lib/jobLimits.js';
 
 // Scan states in which the engine status chip is shown.
@@ -483,6 +483,9 @@ export default function ScanDetail() {
                 </li>
               ))}
             </ul>
+            <div style={{ marginTop: 8 }}>
+              <RetryFailedUnitsButton scan={scan} onRetried={reload} />
+            </div>
           </details>
         )}
 

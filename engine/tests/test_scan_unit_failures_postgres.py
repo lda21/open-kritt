@@ -166,3 +166,45 @@ def test_backend_status_summary_of_the_production_case_has_no_failure(scan):
     assert (summary["failedUnits"], summary["retriedUnits"], summary["currentFailedAttempts"]) == (0, 2, 0)
     assert summary["latestError"] is None
     assert all(error["superseded"] for error in summary["recentErrors"] if error.get("metadataId"))
+
+
+@requires_backend
+def test_a_unit_with_any_cyber_safety_block_is_never_retried(scan):
+    """A unit given up as failed whose earlier attempt the provider blocked is a refusal: not retried."""
+
+    db, scan_id = scan
+    insert_rows(
+        db,
+        scan_id,
+        [
+            {"prev": 201, "status": "failed", "phase": "failed", "error": "attempt 1: cyber_safety_blocked"},
+            {"prev": 201, "status": "failed", "phase": "unit_failed", "error": "step failed after 2 attempts: x"},
+            {"prev": 202, "status": "failed", "phase": "unit_refused", "error": "cyber_safety_blocked"},
+            {"prev": 203, "status": "failed", "phase": "unit_failed", "error": "step failed after 3 attempts: y"},
+        ],
+    )
+    with db.connect() as conn:
+        conn.execute("UPDATE public.scans SET status = 'completed' WHERE id = %s", (scan_id,))
+
+    preview = backend("unit-retry-preview", scan_id)["result"]
+    assert (preview["retryable"], preview["refused"]) == (1, 2)
+    assert [unit["prevId"] for unit in preview["retryableUnits"]] == ["203"]
+
+    accepted = backend("retry-failed-units", scan_id)
+    assert accepted["ok"] and accepted["result"]["kind"] == "ok", accepted
+    assert accepted["result"]["retry"]["superseded_rows"] == 1
+    with db.connect() as conn:
+        phases = {
+            (row["prev_id"], row["phase"])
+            for row in conn.execute(
+                "SELECT prev_id, phase FROM workflows.step_metadata WHERE scan_id = %s", (scan_id,)
+            ).fetchall()
+        }
+        status = conn.execute("SELECT status FROM public.scans WHERE id = %s", (scan_id,)).fetchone()["status"]
+    assert phases == {(201, "failed"), (201, "unit_failed"), (202, "unit_refused"), (203, "superseded")}
+    assert status == "pending"
+    with db.connect() as conn:
+        from open_kritt_engine.db import Database as EngineDatabase
+
+        abandoned = EngineDatabase(DATABASE_URL).load_abandoned_unit_keys(conn, scan_id)
+    assert {key[1] for key in abandoned} == {201, 202}

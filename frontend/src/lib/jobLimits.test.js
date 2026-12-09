@@ -3,6 +3,8 @@ import {
   assessmentRefreshOffer,
   continuationEstimateText,
   continuationLimitError,
+  failedUnitRetryOffer,
+  failedUnitRetryText,
   refreshLimitError,
   scanJobLimitNotice,
   suggestedContinuationLimit,
@@ -125,5 +127,33 @@ describe('assessment refresh offer', () => {
     });
     expect(assessmentRefreshOffer({ status: 'running', refresh: { available: false, reason: 'x' } })).toBeNull();
     expect(assessmentRefreshOffer({ status: 'completed' })).toBeNull();
+  });
+});
+
+describe('failed unit retry', () => {
+  const units = [
+    { unit_id: 'a', status: 'failed' },
+    { unit_id: 'b', status: 'refused' },
+    { unit_id: 'c', status: 'failed' },
+    { unit_id: 'd', status: 'not_started' },
+  ];
+
+  it('is offered for completed or stopped scans with failed units; refused units do not count', () => {
+    expect(failedUnitRetryOffer({ status: 'completed', incomplete_units: units })).toEqual({ failed: 2 });
+    expect(failedUnitRetryOffer({ status: 'stopped', incomplete_units: units })).toEqual({ failed: 2 });
+    expect(failedUnitRetryOffer({ status: 'running', incomplete_units: units })).toBeNull();
+    expect(failedUnitRetryOffer({ status: 'completed', incomplete_units: [units[1]] })).toBeNull();
+    expect(failedUnitRetryOffer({ status: 'completed' })).toBeNull();
+  });
+
+  it('words the preview, naming the refused units it will not retry', () => {
+    expect(failedUnitRetryText(null)).toBeNull();
+    expect(failedUnitRetryText({ retryable: 2, refused: 1 })).toBe(
+      '2 units given up after their retries run again, with what they lead to. 1 unit was refused by the provider ' +
+        'and will not be retried. Completed work is not repeated.'
+    );
+    expect(failedUnitRetryText({ retryable: 0, refused: 3 })).toBe(
+      'No failed unit can be retried. 3 units were refused by the provider and will not be retried.'
+    );
   });
 });

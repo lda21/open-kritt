@@ -146,6 +146,23 @@ only the new findings: existing duplicates, ranks and enrichments are kept.
 To fold the new findings into an assessment that already reported, use
 [refresh](/assessments/api-reference#refresh-with-new-findings).
 
+## Retrying units a scan gave up on
+
+A unit that fails after its retries is listed in `incomplete_units` with status `failed` and the
+scan moves on. Once the cause is fixed, a completed or stopped scan offers **Retry failed units
+(N)**. From the API:
+
+| Request | What it does |
+| --- | --- |
+| `GET /api/scans/:id/failed-units` | `{ retryable, refused, retryableBySteps, ... }`: the given-up units a retry would run again, and the refused ones it never retries. |
+| `POST /api/scans/:id/retry-failed-units` with `{}` or `{ "jobLimit": N }` | Runs the retryable units again (and what they lead to) and returns the scan to `pending`. A retried unit keeps the job slot it used; `jobLimit` may raise the limit for what the units lead to and cannot be below the jobs already started. Returns `409` if the scan is not `completed` or `stopped`, a job is still running, or no unit can be retried. |
+
+Units the provider refused, and any unit with an attempt blocked by the provider's safety policy
+(`cyber_safety_blocked`), are never retried. The access program stored on the scan is checked
+again and an unavailable one is refused. Each retry is recorded in `reasoning.unit_retries`.
+Failure counts in the scan views count units with no completed attempt, so a unit that
+failed and then completed is shown as retried, not as failed.
+
 ## Multiple passes
 
 Because agents are non-deterministic, a second attempt sometimes finds what the first missed.

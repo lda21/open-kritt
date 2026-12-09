@@ -603,3 +603,64 @@ def test_continue_scan_to_completion_runs_until_no_work_remains_within_the_cap(s
     assert row["job_limit"] == 10_000
     modes = [item.get("mode") for item in row["reasoning"]["continuations"]]
     assert modes == ["run_to_completion", "run_to_completion"]
+
+
+def test_retry_failed_units_reruns_given_up_units_and_never_refused_ones(scan_env):
+    """A unit given up after its retries runs again on request; a refused unit never does."""
+
+    from open_kritt_engine.harnesses import HarnessError
+
+    env = scan_env
+    with env.db.connect() as conn:
+        conn.execute("UPDATE public.scans SET job_limit = 100 WHERE id = %s", (env.scan_id,))
+    failing: dict[str, str | None] = {"key": None}
+
+    def before_call(kind, key, login):
+        if kind != "investigate":
+            return
+        if failing["key"] is None:
+            failing["key"] = key
+        elif key != failing["key"] and not env.dispatches.blocked:
+            env.dispatches.blocked.add(key)
+        if key == failing["key"] and failing.get("active", True):
+            raise HarnessError("the output did not match the schema", code="invalid_output", harness="codex")
+
+    env.harness.before_call = before_call
+    row = run_scan(env)
+    assert row["status"] == "completed", row["reasoning"]
+    units = {unit["status"] for unit in row["reasoning"]["incomplete_units"]}
+    assert units == {"failed", "refused"}, row["reasoning"]["incomplete_units"]
+    (blocked_key,) = env.dispatches.blocked
+    blocked_sends = env.dispatches.blocked_sent[blocked_key]
+    started = row["jobs_started"]
+
+    preview = backend("unit-retry-preview", env.scan_id)["result"]
+    assert (preview["retryable"], preview["refused"], preview["retryAllowed"]) == (1, 1, True)
+
+    # A job limit below the jobs already started is refused; nothing changes.
+    tight = backend("retry-failed-units", env.scan_id, started - 1)
+    assert tight["ok"] and tight["result"]["kind"] == "conflict", tight
+    assert scan_row(env)["status"] == "completed"
+
+    failing["active"] = False
+    accepted = backend("retry-failed-units", env.scan_id)
+    assert accepted["ok"] and accepted["result"]["kind"] == "ok", accepted
+    retry = accepted["result"]["retry"]
+    assert (retry["retried_units"], retry["not_retried_refused_units"]) == (1, 1)
+    assert retry["superseded_rows"] >= 1
+    busy = backend("retry-failed-units", env.scan_id)
+    assert busy["ok"] and busy["result"]["kind"] == "conflict"
+
+    row = run_scan(env)
+    assert row["status"] == "completed", row["reasoning"]
+    # The failed unit ran again and completed; the refused unit was never sent again.
+    assert [unit["status"] for unit in row["reasoning"]["incomplete_units"]] == ["refused"]
+    assert env.dispatches.blocked_sent[blocked_key] == blocked_sends
+    # The retried unit ran in the job slot it had (the engine counts each unit once against the limit).
+    assert row["jobs_started"] == started
+    assert row["reasoning"]["unit_retries"][0]["retried_units"] == 1
+    nothing_left = backend("unit-retry-preview", env.scan_id)["result"]
+    assert (nothing_left["retryable"], nothing_left["refused"]) == (0, 1)
+    refused_only = backend("retry-failed-units", env.scan_id)
+    assert refused_only["result"]["kind"] == "conflict"
+    assert "never retried" in refused_only["result"]["error"]

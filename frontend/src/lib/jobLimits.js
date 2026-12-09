@@ -64,6 +64,30 @@ export function continuationEstimateText(estimate) {
   );
 }
 
+/**
+ * Whether to offer "Retry failed units": a completed or stopped scan that lists units it gave up on
+ * after their retries. Refused units are never retried, so they do not count.
+ */
+export function failedUnitRetryOffer(scan) {
+  if (!['completed', 'stopped'].includes(scan?.status)) return null;
+  const units = Array.isArray(scan?.incomplete_units) ? scan.incomplete_units : [];
+  const failed = units.filter((unit) => unit?.status === 'failed').length;
+  return failed > 0 ? { failed } : null;
+}
+
+/** Wording for the preview of a failed-unit retry. */
+export function failedUnitRetryText(preview) {
+  if (!preview) return null;
+  const refused = preview.refused
+    ? ` ${preview.refused} unit${preview.refused === 1 ? ' was' : 's were'} refused by the provider and will not be retried.`
+    : '';
+  if (!preview.retryable) return `No failed unit can be retried.${refused}`;
+  return (
+    `${preview.retryable} unit${preview.retryable === 1 ? '' : 's'} given up after their retries run again, with ` +
+    `what they lead to.${refused} Completed work is not repeated.`
+  );
+}
+
 /** Validate a job limit typed for a continuation; returns an error message or null. */
 export function continuationLimitError(value, outcome) {
   const limit = Number(value);

@@ -35,6 +35,13 @@ import {
   jobLimitOutcome,
   planScanContinuation,
 } from '../lib/scanContinuation.js';
+import {
+  RETRYABLE_SCAN_STATUSES,
+  classifyGivenUpUnits,
+  loadGivenUpUnits,
+  planUnitRetry,
+  supersedeGivenUpUnits,
+} from '../lib/scanUnitRetry.js';
 import { listScanJobAuditEvents, parseJobAuditQuery } from '../lib/jobAudit.js';
 import {
   createFindingExport,
@@ -617,6 +624,60 @@ export async function continueScan(tx, scanId, body, { checkAccessProgram = asse
   return { kind: 'ok', scan: updated, continuation: plan.entry };
 }
 
+/** Units the scan gave up on: those a retry would run again and those it never touches (refused). */
+export async function scanUnitRetryPreview(db, scan) {
+  const { retryable, refused, retryableBySteps } = classifyGivenUpUnits(await loadGivenUpUnits(db, scan.id));
+  const sample = (units) =>
+    units.slice(0, 50).map((unit) => ({
+      stepId: unit.stepId,
+      stepName: unit.stepName,
+      depth: unit.depth,
+      prevId: unit.prevId,
+      attempts: unit.attempts,
+      error: unit.error,
+    }));
+  return {
+    retryable: retryable.length,
+    refused: refused.length,
+    retryableBySteps,
+    retryableUnits: sample(retryable),
+    refusedUnits: sample(refused),
+    jobsStarted: Number(scan.jobsStarted ?? 0),
+    jobLimit: scan.jobLimit ?? null,
+    retryAllowed: RETRYABLE_SCAN_STATUSES.includes(scan.status) && retryable.length > 0,
+  };
+}
+
+/**
+ * Retry the units a completed or stopped scan gave up on after their retries (`unit_failed`):
+ * their given-up rows are marked superseded and the scan returns to `pending`, so the engine runs
+ * them again. Refused units and units blocked by the provider's safety policy are never retried.
+ * The stored access program is checked again (fail closed); `jobLimit` may raise the limit.
+ */
+export async function retryFailedUnits(tx, scanId, body = {}, { checkAccessProgram = assertStoredAccessProgram } = {}) {
+  await lockScanForMutation(tx, scanId);
+  const scan = await tx.scan.findUnique({ where: { id: scanId } });
+  if (!scan) return { kind: 'not-found' };
+  const hasLimit =
+    Object.prototype.hasOwnProperty.call(body, 'jobLimit') || Object.prototype.hasOwnProperty.call(body, 'job_limit');
+  let jobLimit;
+  if (hasLimit) {
+    jobLimit = validateScanJobLimit(body.jobLimit ?? body.job_limit);
+    if (jobLimit === null) {
+      throw new ValidationError([
+        { field: 'jobLimit', message: 'Give a job limit, or leave it out to keep the current one.' },
+      ]);
+    }
+  }
+  const units = await loadGivenUpUnits(tx, scanId);
+  const plan = planUnitRetry({ scan, units, jobLimit, runningJobs: await runningScanJobs(tx, scanId) });
+  if (plan.kind !== 'ok') return plan;
+  await checkAccessProgram(tx, scan);
+  const superseded = await supersedeGivenUpUnits(tx, scanId, plan.retryable);
+  const updated = await tx.scan.update({ where: { id: scanId }, data: plan.data });
+  return { kind: 'ok', scan: updated, retry: { ...plan.entry, superseded_rows: superseded } };
+}
+
 export async function deleteScanIfSafe(tx, scanId) {
   await lockScanForMutation(tx, scanId);
   const existing = await tx.scan.findUnique({ where: { id: scanId } });
@@ -1096,6 +1157,33 @@ router.post('/:id/continue', async (req, res, next) => {
   try {
     const id = BigInt(req.params.id);
     const result = await prisma.$transaction((tx) => continueScan(tx, id, req.body || {}));
+    if (result.kind === 'not-found') return res.status(404).json({ error: 'Scan not found.' });
+    if (result.kind === 'conflict') return res.status(409).json({ error: result.error });
+    res.json(await assembleScan(result.scan));
+  } catch (e) {
+    next(e);
+  }
+});
+
+// GET /api/scans/:id/failed-units — units the scan gave up on after their retries: how many a retry
+// would run again, and the refused ones it never retries.
+router.get('/:id/failed-units', async (req, res, next) => {
+  try {
+    const scan = await prisma.scan.findUnique({ where: { id: BigInt(req.params.id) } });
+    if (!scan) return res.status(404).json({ error: 'Scan not found.' });
+    res.json(await scanUnitRetryPreview(prisma, scan));
+  } catch (e) {
+    next(e);
+  }
+});
+
+// POST /api/scans/:id/retry-failed-units — {jobLimit?}: run the units a completed or stopped scan gave
+// up on after their retries again. Units refused by the provider (or blocked by its safety policy) are
+// never retried.
+router.post('/:id/retry-failed-units', async (req, res, next) => {
+  try {
+    const id = BigInt(req.params.id);
+    const result = await prisma.$transaction((tx) => retryFailedUnits(tx, id, req.body || {}));
     if (result.kind === 'not-found') return res.status(404).json({ error: 'Scan not found.' });
     if (result.kind === 'conflict') return res.status(409).json({ error: result.error });
     res.json(await assembleScan(result.scan));

@@ -7,6 +7,8 @@ import {
   assessmentRefreshOffer,
   continuationEstimateText,
   continuationLimitError,
+  failedUnitRetryOffer,
+  failedUnitRetryText,
   refreshLimitError,
   suggestedContinuationLimit,
   suggestedRunToCompletionCap,
@@ -128,6 +130,70 @@ export function ContinueScanButton({ scan, onContinued }) {
                   </Field>
                 )}
               </>
+            ),
+          }}
+          busy={busy}
+          error={error}
+          onConfirm={confirm}
+          onClose={() => !busy && setOpen(false)}
+        />
+      )}
+    </>
+  );
+}
+
+/** "Retry failed units (N)": run the units a scan gave up on after their retries again; never refused ones. */
+export function RetryFailedUnitsButton({ scan, onRetried }) {
+  const offer = failedUnitRetryOffer(scan);
+  const [open, setOpen] = useState(false);
+  const [preview, setPreview] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  if (!offer) return null;
+
+  const start = async () => {
+    setError(null);
+    setPreview(null);
+    setOpen(true);
+    try {
+      setPreview(await api.scanFailedUnits(scan.id));
+    } catch (failure) {
+      setError(apiErrorMessages(failure).join(' '));
+    }
+  };
+  const confirm = async () => {
+    if (busy) return;
+    if (preview && !preview.retryAllowed) {
+      setError('No unit of this scan can be retried.');
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await api.retryFailedUnits(scan.id);
+      setOpen(false);
+      onRetried?.();
+    } catch (failure) {
+      setError(apiErrorMessages(failure).join(' '));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <Button variant="ghost" onClick={start}>
+        Retry failed units ({offer.failed})
+      </Button>
+      {open && (
+        <ConfirmDialog
+          confirmation={{
+            title: 'Retry the failed units?',
+            confirm: 'Retry units',
+            body: (
+              <p style={{ margin: 0 }}>
+                {failedUnitRetryText(preview) ?? 'Checking which units can be retried…'} The scan returns to the queue;
+                its access program is checked again.
+              </p>
             ),
           }}
           busy={busy}
