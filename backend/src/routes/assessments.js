@@ -19,7 +19,12 @@ import {
   validateLaunchAction,
   validateLaunchRequest,
 } from '../lib/assessmentLaunch.js';
-import { planAssessmentRefresh, refreshAvailability, validateRefreshRequest } from '../lib/assessmentRefresh.js';
+import {
+  planAssessmentRefresh,
+  refreshAvailability,
+  refreshRoundJobFilter,
+  validateRefreshRequest,
+} from '../lib/assessmentRefresh.js';
 import { modelCatalogEntry } from '../lib/modelCatalog.js';
 import { logger } from '../lib/logger.js';
 import { assembleScans } from '../lib/repo.js';
@@ -225,6 +230,9 @@ export async function changeAssessmentStatus(tx, id, requestedStatus) {
     // Retry: the failed jobs of the current stage run again, except jobs the
     // provider blocked under its cyber-safety policy. Those stay failed (the
     // assessment continues without them), so a blocked request is never resent.
+    // During a refresh round only that round's failed jobs run again (the engine
+    // claims only them too): a failed job of the original run would re-validate a
+    // finding the round does not target and trip the round's integrity check.
     await tx.assessmentJob.updateMany({
       where: {
         assessmentId: id,
@@ -232,6 +240,7 @@ export async function changeAssessmentStatus(tx, id, requestedStatus) {
         status: 'failed',
         kind: { not: 'plan' },
         OR: [{ error: null }, { NOT: { error: { contains: CYBER_SAFETY_BLOCK_MARKER } } }],
+        ...refreshRoundJobFilter(existing.configuration),
       },
       data: { status: 'pending', availableAt: new Date(), error: null },
     });

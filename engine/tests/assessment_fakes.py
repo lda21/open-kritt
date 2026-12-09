@@ -26,6 +26,13 @@ class FakeConn:
         self.commits += 1
 
 
+def _in_round(job, refresh_round):
+    if refresh_round is None:
+        return True
+    target = job.get("target") if isinstance(job.get("target"), dict) else {}
+    return str(target.get("refresh")) == str(int(refresh_round))
+
+
 class InMemoryAssessmentStore:
     def __init__(self):
         self.assessments: dict[int, dict[str, Any]] = {}
@@ -277,11 +284,14 @@ class InMemoryAssessmentStore:
                 count += 1
         return count
 
-    def claim_job(self, conn, assessment_id, stage, *, now, serial):
+    def claim_job(self, conn, assessment_id, stage, *, now, serial, refresh_round=None):
         stage_jobs = [
             job
             for job in self.jobs
-            if job["assessment_id"] == assessment_id and job["stage"] == stage and job["kind"] != "plan"
+            if job["assessment_id"] == assessment_id
+            and job["stage"] == stage
+            and job["kind"] != "plan"
+            and _in_round(job, refresh_round)
         ]
         if serial and any(job["status"] == "running" for job in stage_jobs):
             return None
@@ -291,7 +301,7 @@ class InMemoryAssessmentStore:
                 return copy.deepcopy(job)
         return None
 
-    def count_open_jobs(self, conn, assessment_id, stage):
+    def count_open_jobs(self, conn, assessment_id, stage, *, refresh_round=None):
         return sum(
             1
             for job in self.jobs
@@ -299,6 +309,7 @@ class InMemoryAssessmentStore:
             and job["stage"] == stage
             and job["kind"] != "plan"
             and job["status"] in ("pending", "running")
+            and _in_round(job, refresh_round)
         )
 
     def count_model_jobs(self, conn, assessment_id):

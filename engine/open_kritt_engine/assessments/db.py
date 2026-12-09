@@ -93,6 +93,14 @@ def _set_clause(fields: dict[str, Any], allowed: frozenset[str]) -> tuple[str, l
     return ", ".join(parts), values
 
 
+def _round_scope(refresh_round: int | None) -> tuple[str, tuple[Any, ...]]:
+    """SQL limiting assessment jobs to one refresh round (every job of a round carries ``target.refresh``)."""
+
+    if refresh_round is None:
+        return "", ()
+    return " AND target->>'refresh' = %s", (str(int(refresh_round)),)
+
+
 class PostgresAssessmentStore:
     """Assessment persistence on top of ``Database.connect``."""
 
@@ -506,27 +514,43 @@ class PostgresAssessmentStore:
         ).fetchall()
         return len(rows)
 
-    def claim_job(self, conn, assessment_id: int, stage: str, *, now: datetime, serial: bool) -> dict[str, Any] | None:
+    def claim_job(
+        self,
+        conn,
+        assessment_id: int,
+        stage: str,
+        *,
+        now: datetime,
+        serial: bool,
+        refresh_round: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Claim the next pending job of a stage.
+
+        While a refresh round is active (``refresh_round``) only that round's jobs are claimed: a job of an
+        earlier run that a retry re-queued must not run again inside the round.
+        """
+
+        scope, scope_args = _round_scope(refresh_round)
         if serial:
             running = conn.execute(
-                """
+                f"""
                 SELECT 1 FROM workflows.assessment_jobs
-                WHERE assessment_id = %s AND stage = %s AND status = 'running' AND kind <> 'plan'
+                WHERE assessment_id = %s AND stage = %s AND status = 'running' AND kind <> 'plan'{scope}
                 LIMIT 1
                 """,
-                (assessment_id, stage),
+                (assessment_id, stage, *scope_args),
             ).fetchone()
             if running is not None:
                 return None
         row = conn.execute(
             f"""
             SELECT {JOB_COLUMNS} FROM workflows.assessment_jobs
-            WHERE assessment_id = %s AND stage = %s AND status = 'pending' AND kind <> 'plan' AND available_at <= %s
+            WHERE assessment_id = %s AND stage = %s AND status = 'pending' AND kind <> 'plan' AND available_at <= %s{scope}
             ORDER BY id ASC
             LIMIT 1
             FOR UPDATE SKIP LOCKED
             """,
-            (assessment_id, stage, now),
+            (assessment_id, stage, now, *scope_args),
         ).fetchone()
         if row is None:
             return None
@@ -573,13 +597,14 @@ class PostgresAssessmentStore:
         ).fetchone()
         return int(row["n"])
 
-    def count_open_jobs(self, conn, assessment_id: int, stage: str) -> int:
+    def count_open_jobs(self, conn, assessment_id: int, stage: str, *, refresh_round: int | None = None) -> int:
+        scope, scope_args = _round_scope(refresh_round)
         row = conn.execute(
-            """
+            f"""
             SELECT count(*) AS n FROM workflows.assessment_jobs
-            WHERE assessment_id = %s AND stage = %s AND status IN ('pending', 'running') AND kind <> 'plan'
+            WHERE assessment_id = %s AND stage = %s AND status IN ('pending', 'running') AND kind <> 'plan'{scope}
             """,
-            (assessment_id, stage),
+            (assessment_id, stage, *scope_args),
         ).fetchone()
         return int(row["n"])
 

@@ -31,6 +31,7 @@ from open_kritt_engine.assessments.catalog import load_catalog
 from open_kritt_engine.assessments.db import PostgresAssessmentStore
 from open_kritt_engine.assessments.processor import CYBER_SAFETY_BLOCK_MARKER, PLAN_KEY, AssessmentProcessor
 from open_kritt_engine.assessments.ranking import LEVEL_ORDER, RANKING_BATCH_SIZE
+from open_kritt_engine.assessments.refresh import active_refresh
 from open_kritt_engine.harnesses import HarnessError
 from open_kritt_engine.runtime_config import ensure_runtime_config_file
 
@@ -731,20 +732,31 @@ def test_engine_killed_mid_validation_requeues_running_jobs(database, repo, tmp_
 
 
 def retry_failed_assessment(db, assessment_id):
-    """What the API does for failed -> pending (``changeAssessmentStatus``)."""
+    """What the API does for failed -> pending (``changeAssessmentStatus``).
+
+    During a refresh round only the round's failed jobs are re-queued.
+    """
 
     with db.connect() as conn:
-        stage = conn.execute(
-            "SELECT stage FROM public.security_assessments WHERE id = %s FOR UPDATE", (assessment_id,)
-        ).fetchone()["stage"]
+        row = conn.execute(
+            "SELECT stage, configuration FROM public.security_assessments WHERE id = %s FOR UPDATE", (assessment_id,)
+        ).fetchone()
+        active = active_refresh({"configuration": row["configuration"]})
         conn.execute(
             """
             UPDATE workflows.assessment_jobs
             SET status = 'pending', available_at = now(), error = NULL
             WHERE assessment_id = %s AND stage = %s AND status = 'failed' AND kind <> 'plan'
               AND (error IS NULL OR NOT error LIKE '%%' || %s || '%%')
+              AND (%s::text IS NULL OR target->>'refresh' = %s::text)
             """,
-            (assessment_id, stage, CYBER_SAFETY_BLOCK_MARKER),
+            (
+                assessment_id,
+                row["stage"],
+                CYBER_SAFETY_BLOCK_MARKER,
+                None if active is None else str(active["round"]),
+                None if active is None else str(active["round"]),
+            ),
         )
         conn.execute(
             "UPDATE public.security_assessments SET status = 'pending', error = NULL, updated_at = now() WHERE id = %s",

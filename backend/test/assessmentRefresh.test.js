@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { planAssessmentRefresh, refreshAvailability, validateRefreshRequest } from '../src/lib/assessmentRefresh.js';
+import {
+  activeRefreshRound,
+  planAssessmentRefresh,
+  refreshAvailability,
+  refreshRoundJobFilter,
+  validateRefreshRequest,
+} from '../src/lib/assessmentRefresh.js';
 import { serializeAssessment } from '../src/lib/assessments.js';
 import { ValidationError } from '../src/lib/validation.js';
 import { assessmentRefreshAvailability, refreshAssessment } from '../src/routes/assessments.js';
@@ -182,4 +188,23 @@ test('availability reports the new findings and the model jobs a refresh limit m
   });
   const running = await assessmentRefreshAvailability(db, completed({ status: 'running' }));
   assert.equal(running.available, false);
+});
+
+test('activeRefreshRound names the requested last round only', () => {
+  assert.equal(activeRefreshRound(null), null);
+  assert.equal(activeRefreshRound({ refreshes: [] }), null);
+  assert.equal(activeRefreshRound({ refreshes: [{ round: 1, state: 'completed' }] }), null);
+  assert.equal(
+    activeRefreshRound({
+      refreshes: [
+        { round: 1, state: 'completed' },
+        { round: 2, state: 'requested' },
+      ],
+    }),
+    2
+  );
+  assert.deepEqual(refreshRoundJobFilter({ refreshes: [{ round: 3, state: 'requested' }] }), {
+    target: { path: ['refresh'], equals: 3 },
+  });
+  assert.deepEqual(refreshRoundJobFilter({}), {});
 });

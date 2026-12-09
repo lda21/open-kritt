@@ -603,12 +603,17 @@ class AssessmentProcessor:
                 serial = stage in SERIAL_STAGES or (
                     stage == "ranking" and self._ranking_needs_first_batch(conn, current)
                 )
-                job = self.store.claim_job(conn, assessment_id, stage, now=self.clock(), serial=serial)
+                # While a refresh round runs, only its own jobs are claimed or counted: a job of an earlier
+                # run that a retry re-queued must not re-validate (or re-rank) findings inside the round.
+                round_number = refresh["round"] if refresh is not None else None
+                job = self.store.claim_job(
+                    conn, assessment_id, stage, now=self.clock(), serial=serial, refresh_round=round_number
+                )
                 if job is not None and stage == "ranking":
                     # Still under the assessment row lock: no other job can reserve the same findings.
                     job = self._reserve_ranking_targets(conn, assessment_id, job)
                 if job is None:
-                    if self.store.count_open_jobs(conn, assessment_id, stage):
+                    if self.store.count_open_jobs(conn, assessment_id, stage, refresh_round=round_number):
                         conn.commit()
                         return False
                     if stage == "ranking" and self._ensure_ranking_jobs(conn, assessment_id):

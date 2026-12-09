@@ -24,6 +24,25 @@ export function refreshRounds(configuration) {
   return Array.isArray(value) ? value.filter(isObject) : [];
 }
 
+/** The number of the refresh round in progress (the last round, while it is `requested`), or null. */
+export function activeRefreshRound(configuration) {
+  const rounds = refreshRounds(configuration);
+  const last = rounds[rounds.length - 1];
+  if (!last || last.state !== 'requested') return null;
+  const round = Number(last.round);
+  return Number.isSafeInteger(round) ? round : null;
+}
+
+/**
+ * Prisma filter limiting assessment jobs to the refresh round in progress (every job of a round
+ * carries `target.refresh`), or an empty filter outside a round. A retry during a round must not
+ * re-queue failed jobs of an earlier run: they would re-validate findings the round never targets.
+ */
+export function refreshRoundJobFilter(configuration) {
+  const round = activeRefreshRound(configuration);
+  return round === null ? {} : { target: { path: ['refresh'], equals: round } };
+}
+
 /** Validate the optional new job limit of a refresh request. */
 export function validateRefreshRequest(rawBody) {
   const body = isObject(rawBody) ? rawBody : {};

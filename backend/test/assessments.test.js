@@ -1137,6 +1137,36 @@ test('changeAssessmentStatus locks the row, enforces transitions and requeues fa
   assert.ok(!('error' in callsNamed(running, 'securityAssessment.update')[0][1].data));
 });
 
+test('a retry during a refresh round requeues only the failed jobs of that round', async () => {
+  const configuration = {
+    refreshes: [
+      { round: 1, state: 'completed' },
+      { round: 2, state: 'requested' },
+    ],
+  };
+  const failed = fakeTx({
+    assessment: { id: 1n, status: 'failed', stage: 'validation', error: 'boom', configuration },
+  });
+  assert.equal((await changeAssessmentStatus(failed, 1n, 'pending')).kind, 'ok');
+  const [[, reset]] = callsNamed(failed, 'assessmentJob.updateMany');
+  assert.deepEqual(reset.where.target, { path: ['refresh'], equals: 2 });
+  assert.equal(reset.where.status, 'failed');
+  assert.ok(reset.where.OR, 'cyber-safety blocked jobs still stay failed');
+
+  // Outside a round (every round completed) the retry is not limited to a round.
+  const done = fakeTx({
+    assessment: {
+      id: 1n,
+      status: 'failed',
+      stage: 'validation',
+      error: 'boom',
+      configuration: { refreshes: [{ round: 1, state: 'completed' }] },
+    },
+  });
+  await changeAssessmentStatus(done, 1n, 'pending');
+  assert.ok(!('target' in callsNamed(done, 'assessmentJob.updateMany')[0][1].where));
+});
+
 function toolInput(content = [{ RuleID: 'r', File: 'a.env', Secret: PLACEHOLDER_SECRET }]) {
   return validateToolRunInput({ toolName: 'gitleaks', format: 'gitleaks', content });
 }
