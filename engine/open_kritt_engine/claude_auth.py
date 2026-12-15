@@ -25,16 +25,39 @@ DEFAULT_REFRESH_TIMEOUT_SECONDS = 120
 LOCK_WAIT_SECONDS = 30
 STALE_LOCK_SECONDS = 30 * 60
 MAX_CREDENTIAL_BYTES = 1024 * 1024
+# Claude Code renews its OAuth token only shortly before the token expires, so a probe early in the
+# refresh window exits 0 without renewing it. Such a token is still used while it covers at least this
+# much job time after the margin (the harness keeps the job inside the token's lifetime); closer to
+# expiry the job is told to try again shortly (``refresh_not_due``). After a probe that did not renew,
+# the same token is not probed again for ``UNRENEWED_PROBE_INTERVAL_SECONDS``.
+MIN_UNRENEWED_JOB_SECONDS = 10 * 60
+UNRENEWED_PROBE_INTERVAL_SECONDS = 60
 
 _THREAD_LOCK = threading.Lock()
+# (credential home, token expiry in ms) -> when a probe last left that token unrenewed (``now()`` seconds)
+_UNRENEWED: dict[tuple[str, int], float] = {}
 
 
 class ClaudeCredentialError(RuntimeError):
-    """A trusted Claude credential could not be safely prepared for a job."""
+    """A trusted Claude credential could not be safely prepared for a job (nothing was sent to the model).
+
+    ``reason`` is a fixed diagnostic code (never provider output, paths or account names).
+    ``transient`` is ``False`` only when the stored credential itself is unusable (missing,
+    malformed or unsafe) and the account must be reconnected; a failed or inconclusive refresh
+    probe, an I/O error or the lock may clear on its own and the job can be tried again later.
+    """
+
+    def __init__(self, message: str, *, reason: str = "credential_error", transient: bool = False):
+        super().__init__(message)
+        self.reason = reason
+        self.transient = transient
 
 
 class ClaudeCredentialBusy(ClaudeCredentialError):
     """Another job held the Claude credential lock for too long: transient, the job can be tried again shortly."""
+
+    def __init__(self, message: str):
+        super().__init__(message, reason="credential_busy", transient=True)
 
 
 class ClaudeCredentialRateLimited(RuntimeError):
@@ -93,13 +116,16 @@ def prepare_claude_job_credentials(
         if credential is None:
             return None
         if _expires_within(credential, now(), refresh_window_seconds):
-            credential = _refresh_credential(
-                source_home,
-                credential,
-                now=now,
-                refresh_window_seconds=refresh_window_seconds,
-                run_process=run_process or subprocess.run,
-            )
+            if _recently_unrenewed(source_home, credential, now()):
+                credential = _unrenewed_credential(credential, now())
+            else:
+                credential = _refresh_credential(
+                    source_home,
+                    credential,
+                    now=now,
+                    refresh_window_seconds=refresh_window_seconds,
+                    run_process=run_process or subprocess.run,
+                )
         _atomic_snapshot(credential, target_home / credential.path.name)
     return credential.expires_at_ms
 
@@ -134,35 +160,43 @@ def _read_credential(home: Path) -> _Credential | None:
             continue
         except OSError as exc:
             if exc.errno == errno.ELOOP:
-                raise _reconnect_error("Claude credentials must be a regular file, not a symbolic link.") from exc
-            raise _reconnect_error("Claude credentials could not be read.") from exc
+                raise _reconnect_error(
+                    "Claude credentials must be a regular file, not a symbolic link.", "credential_invalid"
+                ) from exc
+            raise _reconnect_error(
+                "Claude credentials could not be read.", "credential_unreadable", transient=True
+            ) from exc
         try:
             entry = os.fstat(descriptor)
             if not stat.S_ISREG(entry.st_mode):
-                raise _reconnect_error("Claude credentials must be a regular file, not a symbolic link.")
+                raise _reconnect_error(
+                    "Claude credentials must be a regular file, not a symbolic link.", "credential_invalid"
+                )
             if entry.st_size > MAX_CREDENTIAL_BYTES:
-                raise _reconnect_error("Claude credentials are unexpectedly large.")
+                raise _reconnect_error("Claude credentials are unexpectedly large.", "credential_invalid")
             with os.fdopen(descriptor, "rb") as credential_file:
                 descriptor = -1
                 content = credential_file.read(MAX_CREDENTIAL_BYTES + 1)
             if len(content) > MAX_CREDENTIAL_BYTES:
-                raise _reconnect_error("Claude credentials are unexpectedly large.")
+                raise _reconnect_error("Claude credentials are unexpectedly large.", "credential_invalid")
             payload = json.loads(content)
         except OSError as exc:
-            raise _reconnect_error("Claude credentials could not be read.") from exc
+            raise _reconnect_error(
+                "Claude credentials could not be read.", "credential_unreadable", transient=True
+            ) from exc
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise _reconnect_error("Claude credentials are not valid JSON.") from exc
+            raise _reconnect_error("Claude credentials are not valid JSON.", "credential_invalid") from exc
         finally:
             if descriptor >= 0:
                 os.close(descriptor)
         oauth = payload.get("claudeAiOauth") if isinstance(payload, dict) else None
         if not isinstance(oauth, dict):
-            raise _reconnect_error("Claude OAuth credentials are missing.")
+            raise _reconnect_error("Claude OAuth credentials are missing.", "credential_invalid")
         if not _nonempty_text(oauth.get("accessToken")) or not _nonempty_text(oauth.get("refreshToken")):
-            raise _reconnect_error("Claude OAuth credentials are incomplete.")
+            raise _reconnect_error("Claude OAuth credentials are incomplete.", "credential_invalid")
         expires_at_ms = _expiry_milliseconds(oauth.get("expiresAt"))
         if expires_at_ms is None:
-            raise _reconnect_error("Claude OAuth credential expiry is invalid.")
+            raise _reconnect_error("Claude OAuth credential expiry is invalid.", "credential_invalid")
         return _Credential(path=path, content=content, expires_at_ms=expires_at_ms, metadata=entry)
     return None
 
@@ -252,7 +286,9 @@ def _refresh_credential(
             )
     except (OSError, subprocess.SubprocessError) as exc:
         _restore_credential(original, original_stat)
-        raise _reconnect_error("Claude could not refresh its OAuth credential.") from exc
+        raise _reconnect_error(
+            "Claude could not refresh its OAuth credential.", "refresh_probe_error", transient=True
+        ) from exc
 
     if result.returncode != 0:
         rate_limit = _refresh_rate_limit(result, account_home=str(home))
@@ -261,23 +297,65 @@ def _refresh_credential(
                 _restore_credential(original, original_stat)
             raise rate_limit
         _restore_credential(original, original_stat)
-        raise _reconnect_error("Claude could not refresh its OAuth credential.")
+        raise _reconnect_error("Claude could not refresh its OAuth credential.", "refresh_failed", transient=True)
 
     try:
         refreshed = _read_credential(home)
-    except ClaudeCredentialError:
+    except ClaudeCredentialError as exc:
+        # The original credential is restored: what the probe left behind may be retried later.
         _restore_credential(original, original_stat)
-        raise
+        raise _reconnect_error(
+            "Claude left an unusable credential after its refresh.", "refresh_invalid", transient=True
+        ) from exc
     if refreshed is None or refreshed.expires_at_ms <= original.expires_at_ms:
+        # A probe that exits 0 but reports a usage or rate limit renewed nothing: a quota, not a reconnect.
+        rate_limit = _refresh_rate_limit(result, account_home=str(home))
+        if rate_limit is not None:
+            _restore_credential(original, original_stat)
+            raise rate_limit
         _restore_credential(original, original_stat)
-        raise _reconnect_error("Claude did not renew its OAuth credential.")
+        current = now()
+        for key, probed_at in list(_UNRENEWED.items()):
+            if not 0 <= current - probed_at < UNRENEWED_PROBE_INTERVAL_SECONDS:
+                del _UNRENEWED[key]
+        _UNRENEWED[(str(home), original.expires_at_ms)] = current
+        try:
+            restored = _read_credential(home)
+        except ClaudeCredentialError:
+            restored = None
+        if restored is None or restored.expires_at_ms != original.expires_at_ms:
+            raise _reconnect_error("Claude did not renew its OAuth credential.", "refresh_not_renewed", transient=True)
+        return _unrenewed_credential(restored, now())
     if _expires_within(refreshed, now(), refresh_window_seconds):
         _restore_credential(original, original_stat)
-        raise _reconnect_error("Claude renewed its credential for too short a job window.")
+        raise _reconnect_error(
+            "Claude renewed its credential for too short a job window.", "refresh_short_window", transient=True
+        )
 
     _secure_canonical_credential(refreshed.path, original_stat)
     _remove_alternate_credentials(home, keep=refreshed.path.name)
     return _read_credential(home) or refreshed
+
+
+def _recently_unrenewed(home: Path, credential: _Credential, current: float) -> bool:
+    probed_at = _UNRENEWED.get((str(home), credential.expires_at_ms))
+    return probed_at is not None and 0 <= current - probed_at < UNRENEWED_PROBE_INTERVAL_SECONDS
+
+
+def _unrenewed_credential(credential: _Credential, current: float) -> _Credential:
+    """A valid token the CLI did not renew yet: used while it covers a short job, else retried shortly."""
+
+    remaining = credential.expires_at_ms / 1000 - current
+    if remaining >= DEFAULT_REFRESH_MARGIN_SECONDS + MIN_UNRENEWED_JOB_SECONDS:
+        return credential
+    if remaining > 0:
+        raise ClaudeCredentialError(
+            "Claude has not renewed its OAuth credential yet; it renews it shortly before expiry. "
+            "Try again in a few minutes. Diagnostic: refresh_not_due.",
+            reason="refresh_not_due",
+            transient=True,
+        )
+    raise _reconnect_error("Claude did not renew its OAuth credential.", "refresh_not_renewed", transient=True)
 
 
 def _preserve_rotated_credential(home: Path, original: _Credential, original_stat: os.stat_result) -> bool:
@@ -298,14 +376,19 @@ def _refresh_rate_limit(result: subprocess.CompletedProcess[str], *, account_hom
     """Classify only fixed rate-limit signals without retaining provider output."""
 
     output = f"{result.stdout or ''}\n{result.stderr or ''}"
-    normalized = output.lower()
+    # Claude Code prints typographic apostrophes ("You\u2019ve hit your limit").
+    normalized = output.lower().replace("\u2019", "'").replace("\u2018", "'")
     quota_signals = (
         "usage_limit",
         "usage limit",
         "you've hit your limit",
         "you have hit your limit",
+        "hit your limit",
         "session limit",
-        "account limit reached",
+        "weekly limit",
+        "5-hour limit",
+        "limit reached",
+        "out of extra usage",
     )
     rate_limit_signals = (
         "rate_limit",
@@ -399,7 +482,9 @@ def _filesystem_lock(home: Path):
             except FileNotFoundError:
                 continue
             if stat.S_ISLNK(entry.st_mode) or not stat.S_ISDIR(entry.st_mode):
-                raise _reconnect_error("Claude credential lock is not a private directory.") from None
+                raise _reconnect_error(
+                    "Claude credential lock is not a private directory.", "credential_lock_invalid"
+                ) from None
             if time.time() - entry.st_mtime > STALE_LOCK_SECONDS:
                 try:
                     lock_path.rmdir()
@@ -413,7 +498,9 @@ def _filesystem_lock(home: Path):
                 ) from None
             time.sleep(0.05)
         except OSError as exc:
-            raise _reconnect_error("Claude credentials could not be locked.") from exc
+            raise _reconnect_error(
+                "Claude credentials could not be locked.", "credential_lock_failed", transient=True
+            ) from exc
     try:
         yield
     finally:
@@ -423,5 +510,7 @@ def _filesystem_lock(home: Path):
             pass
 
 
-def _reconnect_error(reason: str) -> ClaudeCredentialError:
-    return ClaudeCredentialError(f"{reason} Reconnect Claude in Accounts.")
+def _reconnect_error(message: str, reason: str, *, transient: bool = False) -> ClaudeCredentialError:
+    return ClaudeCredentialError(
+        f"{message} Reconnect Claude in Accounts. Diagnostic: {reason}.", reason=reason, transient=transient
+    )

@@ -53,7 +53,7 @@ from typing import Any
 
 from ..account_pool import ACCOUNT_REROUTE_DELAY_SECONDS, reset_account_wait
 from ..adaptive_concurrency import report_throttle
-from ..claude_auth import ClaudeCredentialBusy
+from ..claude_auth import ClaudeCredentialBusy, ClaudeCredentialError
 from ..codex_access import CONFIGURATION_KEY, normalize_access_program
 from ..harnesses import CAPACITY_RATE_LIMIT_FAILURES, PRECONDITION_PENDING_FAILURES, HarnessError
 from ..job_audit import _REFUSAL_TEXT_RE, summarize_harness_result_output
@@ -107,16 +107,39 @@ VERIFICATION_EVIDENCE_WORKSPACE_OFFSET = 1_800_000_000
 REPORT_REPAIR_INTERVAL_SECONDS = 30.0
 # Credential-lock contention (many Claude jobs preparing credentials at once) is transient: the
 # job goes back to the queue after a short, per-job staggered delay, a bounded number of times,
-# without counting as an attempt. Counted per engine process (a restart starts the count again).
+# without counting as an attempt; then the run is held back like any credential error (below).
+# Counted per engine process (a restart starts the count again).
 MAX_CREDENTIAL_BUSY_DEFERRALS = 5
 CREDENTIAL_BUSY_DELAY_SECONDS = 10.0
 CREDENTIAL_BUSY_SPREAD_SECONDS = 10
+# Other credential-preparation errors (a failed or inconclusive refresh probe, an I/O error on the
+# credential or its lock) are also met before anything is sent. They hold the whole run back, not
+# one job: the job and the run's other pending jobs wait (60 s, doubling, at most 10 min), counted
+# once per wait for the run. When the error persists past the last retry, or the stored credential
+# is unusable (reconnect needed), the run fails once and its jobs stay pending for a resume.
+# Counted per engine process, reset by any completed job of the run.
+MAX_CREDENTIAL_ERROR_RETRIES = 4
+CREDENTIAL_ERROR_DELAY_SECONDS = 60.0
+CREDENTIAL_ERROR_MAX_DELAY_SECONDS = 600.0
 
 
 def credential_busy_delay(deferrals: int, job_id: int) -> float:
     """Seconds before a job that met a busy credential lock is tried again (grows, and is spread by job)."""
 
     return CREDENTIAL_BUSY_DELAY_SECONDS * max(1, int(deferrals)) + float(int(job_id) % CREDENTIAL_BUSY_SPREAD_SECONDS)
+
+
+def credential_error_delay(retries: int) -> float:
+    """Seconds the run waits after a credential-preparation error before its jobs are tried again."""
+
+    return min(CREDENTIAL_ERROR_MAX_DELAY_SECONDS, CREDENTIAL_ERROR_DELAY_SECONDS * 2 ** (max(1, int(retries)) - 1))
+
+
+def credential_error_reason(exc: BaseException) -> str:
+    """The fixed diagnostic code of a credential error (never its text, paths or account names)."""
+
+    reason = str(getattr(exc, "reason", "") or "credential_error")
+    return reason if re.fullmatch(r"[a-z_]{1,40}", reason) else "credential_error"
 
 
 # Refusals that are not phrased as "I can't help": Claude Code's usage-policy answer and
@@ -341,6 +364,8 @@ class VerificationProcessor:
         # job id -> credential-busy deferrals in this process (see MAX_CREDENTIAL_BUSY_DEFERRALS)
         self._credential_busy: dict[int, int] = {}
         self._credential_busy_lock = threading.Lock()
+        # run id -> (credential-error retries, when the run's jobs may be tried again)
+        self._credential_errors: dict[int, tuple[int, datetime]] = {}
 
     @property
     def data_dir(self) -> str:
@@ -355,18 +380,21 @@ class VerificationProcessor:
     def process_once(self, harness_for_selection: Callable[[Any], Any]) -> bool:
         """Run at most one verification job. Returns ``True`` when work was done."""
 
-        finished: list[int] = []
-        with self.store.connect() as conn:
+        def claim(conn):
             requeued = self.store.requeue_orphaned_jobs(conn, started_before=self.engine_started_at)
-            if requeued:
-                LOGGER.info("requeued %s verification job(s) interrupted by an engine restart", requeued)
-            for run_id in self.store.idle_active_runs(conn):
-                if self._finish_run(conn, run_id, status="completed"):
-                    finished.append(run_id)
+            finished = [
+                run_id
+                for run_id in self.store.idle_active_runs(conn)
+                if self._finish_run(conn, run_id, status="completed")
+            ]
             job = self.store.claim_job(conn, now=self.clock())
             if job is not None:
                 self.store.mark_run_running(conn, int(job["run_id"]))
-            conn.commit()
+            return requeued, finished, job
+
+        requeued, finished, job = self.store.transaction(claim)
+        if requeued:
+            LOGGER.info("requeued %s verification job(s) interrupted by an engine restart", requeued)
         for run_id in finished:
             self._release_evidence(run_id)
         self._repair_report_sections()
@@ -489,12 +517,18 @@ class VerificationProcessor:
             # Nothing was sent: another job was updating the shared Claude credentials.
             self._credential_busy_retry(job, exc)
             return
+        except ClaudeCredentialError as exc:
+            # Nothing was sent: the shared Claude credential could not be prepared.
+            self._credential_error(job, exc)
+            return
         except Exception as exc:  # noqa: BLE001 - one job must never take down the worker
             LOGGER.warning("verification job %s (run %s) failed: %s", job_id, run_id, type(exc).__name__)
             self._terminal(job, status="failed", error=sanitize_error(f"verification job failed: {type(exc).__name__}"))
             return
 
         self._forget_credential_busy(job_id)
+        with self._credential_busy_lock:
+            self._credential_errors.pop(run_id, None)
         output = dict(outcome.output)
         output["evidence_available"] = evidence_root.available
         verdict = output.get("verdict")
@@ -544,31 +578,31 @@ class VerificationProcessor:
         return definitions, rubric
 
     def _update(self, job_id: int, **fields: Any) -> None:
-        with self.store.connect() as conn:
-            self.store.update_job(conn, job_id, **fields)
-            conn.commit()
+        self.store.transaction(lambda conn: self.store.update_job(conn, job_id, **fields))
 
     def _terminal(self, job: dict[str, Any], *, status: str, attempts: int = 0, **fields: Any) -> None:
         """Record a finished job and complete the run when it was the last open one."""
 
         run_id = int(job["run_id"])
-        finished = False
-        with self.store.connect() as conn:
+        finished_at = self.clock()
+
+        def record(conn) -> bool:
             self.store.update_job(
                 conn,
                 int(job["id"]),
                 status=status,
                 attempts=int(job.get("attempts") or 0) + int(attempts),
-                finished_at=self.clock(),
+                finished_at=finished_at,
                 **fields,
             )
             run = self.store.lock_run(conn, run_id)
             if run is not None:
                 if run["status"] in ("pending", "running") and self.store.count_open_jobs(conn, run_id) == 0:
-                    finished = self._finish_run(conn, run_id, status="completed")
-                else:
-                    self.store.store_summary(conn, run_id, summarize(self.store.load_jobs(conn, run_id)))
-            conn.commit()
+                    return self._finish_run(conn, run_id, status="completed")
+                self.store.store_summary(conn, run_id, summarize(self.store.load_jobs(conn, run_id)))
+            return False
+
+        finished = self.store.transaction(record)
         if finished:
             self._release_evidence(run_id)
         else:
@@ -579,7 +613,7 @@ class VerificationProcessor:
             self._credential_busy.pop(int(job_id), None)
 
     def _credential_busy_retry(self, job: dict[str, Any], exc: ClaudeCredentialBusy) -> None:
-        """Requeue a job that met a busy Claude credential lock; give up after a few tries."""
+        """Requeue a job that met a busy Claude credential lock; after a few tries the run is held back."""
 
         job_id = int(job["id"])
         with self._credential_busy_lock:
@@ -588,18 +622,13 @@ class VerificationProcessor:
         if deferrals > MAX_CREDENTIAL_BUSY_DEFERRALS:
             self._forget_credential_busy(job_id)
             LOGGER.warning(
-                "verification job %s (run %s): Claude credentials stayed busy after %s retries; giving up",
+                "verification job %s (run %s): Claude credentials stayed busy after %s retries; holding the run back",
                 job_id,
                 job["run_id"],
                 MAX_CREDENTIAL_BUSY_DEFERRALS,
             )
-            self._terminal(
-                job,
-                status="failed",
-                error=sanitize_error(
-                    f"Claude credentials stayed busy after {MAX_CREDENTIAL_BUSY_DEFERRALS} retries: {exc}"
-                ),
-            )
+            # Nothing was sent: the job is never failed for it; the whole run waits (and fails once if it persists).
+            self._credential_error(job, exc)
             return
         delay = credential_busy_delay(deferrals, job_id)
         self._update(
@@ -621,6 +650,73 @@ class VerificationProcessor:
             delay,
         )
 
+    def _credential_error(self, job: dict[str, Any], exc: ClaudeCredentialError) -> None:
+        """Requeue the job and hold the run back; fail the run once when the credential stays unusable."""
+
+        job_id = int(job["id"])
+        run_id = int(job["run_id"])
+        reason = credential_error_reason(exc)
+        now = self.clock()
+        with self._credential_busy_lock:
+            retries, retry_at = self._credential_errors.get(run_id, (0, now))
+            if retries == 0 or now >= retry_at:
+                # Jobs already running when the run was held back do not count again.
+                retries += 1
+                retry_at = now + timedelta(seconds=credential_error_delay(retries))
+                self._credential_errors[run_id] = (retries, retry_at)
+        give_up = not getattr(exc, "transient", False) or retries > MAX_CREDENTIAL_ERROR_RETRIES
+        if give_up:
+            message = (
+                f"Claude credentials for the selected account could not be prepared (Diagnostic: {reason}). "
+                + (
+                    f"The error persisted after {MAX_CREDENTIAL_ERROR_RETRIES} retries. "
+                    if getattr(exc, "transient", False)
+                    else ""
+                )
+                + "Nothing was sent; the pending findings are kept. Reconnect Claude in Accounts (or wait for "
+                "its usage to reset), then resume the run."
+            )
+            job_error = f"Claude credentials could not be prepared (Diagnostic: {reason}); nothing was sent."
+        else:
+            job_error = (
+                f"Claude credentials could not be prepared (Diagnostic: {reason}); nothing was sent. "
+                f"Retry {retries} of {MAX_CREDENTIAL_ERROR_RETRIES} at {retry_at.isoformat(timespec='seconds')}."
+            )
+
+        def record(conn) -> str:
+            self.store.update_job(
+                conn,
+                job_id,
+                status="pending",
+                started_at=None,
+                error=sanitize_error(job_error),
+                # A failed run's jobs are due again as soon as it is resumed.
+                available_at=now if give_up else retry_at + timedelta(seconds=job_id % CREDENTIAL_BUSY_SPREAD_SECONDS),
+            )
+            run = self.store.lock_run(conn, run_id)
+            if run is None or run["status"] not in ("pending", "running"):
+                return "run no longer active; job left pending"
+            if give_up:
+                self._finish_run(conn, run_id, status="failed", error=sanitize_error(message))
+                return "run failed"
+            self.store.delay_pending_jobs(conn, run_id, until=retry_at, exclude_job_id=job_id)
+            wait = (retry_at - now).total_seconds()
+            return f"run held back; retry {retries} of {MAX_CREDENTIAL_ERROR_RETRIES} in {wait:.0f}s"
+
+        outcome = self.store.transaction(record)
+        if give_up or outcome.startswith("run no longer"):
+            with self._credential_busy_lock:
+                self._credential_errors.pop(run_id, None)
+            self._release_if_idle(run_id)
+        LOGGER.warning(
+            "verification job %s (run %s): Claude credentials could not be prepared (Diagnostic: %s, transient: %s); %s",
+            job_id,
+            run_id,
+            reason,
+            bool(getattr(exc, "transient", False)),
+            outcome,
+        )
+
     def _refused(self, job: dict[str, Any], exc: _JobBlocked) -> None:
         """The provider refused: record it, never resend it, and stop the run for review."""
 
@@ -628,14 +724,16 @@ class VerificationProcessor:
         message = sanitize_error(exc)
         if CYBER_SAFETY_BLOCK_MARKER not in message:
             message = sanitize_error(f"{message} {CYBER_SAFETY_BLOCK_MARKER}.")
-        with self.store.connect() as conn:
+        finished_at = self.clock()
+
+        def record(conn) -> None:
             self.store.update_job(
                 conn,
                 int(job["id"]),
                 status="refused",
                 error=message,
                 attempts=int(job.get("attempts") or 0) + 1,
-                finished_at=self.clock(),
+                finished_at=finished_at,
             )
             self.store.lock_run(conn, run_id)
             if self.store.count_open_jobs(conn, run_id) == 0:
@@ -651,23 +749,27 @@ class VerificationProcessor:
                         "verify the remaining findings."
                     ),
                 )
-            conn.commit()
+
+        self.store.transaction(record)
         self._release_if_idle(run_id)
         LOGGER.warning("verification job %s (run %s) was refused by the provider; run stopped", job["id"], run_id)
 
     def _fail_run(self, job: dict[str, Any], message: str) -> None:
         run_id = int(job["run_id"])
-        with self.store.connect() as conn:
+        finished_at = self.clock()
+
+        def record(conn) -> None:
             self.store.update_job(
                 conn,
                 int(job["id"]),
                 status="failed",
                 error=sanitize_error(message),
-                finished_at=self.clock(),
+                finished_at=finished_at,
             )
             self.store.lock_run(conn, run_id)
             self._finish_run(conn, run_id, status="failed", error=sanitize_error(message))
-            conn.commit()
+
+        self.store.transaction(record)
         self._release_if_idle(run_id)
         LOGGER.warning("verification run %s failed (job %s)", run_id, job["id"])
 
@@ -693,7 +795,8 @@ class VerificationProcessor:
             return
         if exc.wait_exceeded:
             wait = exc.wait_message or "Waiting for an eligible account."
-            with self.store.connect() as conn:
+
+            def pause(conn) -> None:
                 self.store.update_job(
                     conn, job_id, status="pending", error=sanitize_error(f"{wait} Run paused: {exc}"), available_at=now
                 )
@@ -708,7 +811,8 @@ class VerificationProcessor:
                         "access program (or wait for its usage to reset), then resume the run."
                     ),
                 )
-                conn.commit()
+
+            self.store.transaction(pause)
             reset_account_wait(exc.account_provider, exc.account_requirement)
             self._release_if_idle(run_id)
             LOGGER.warning("verification run %s paused: no eligible account", run_id)
@@ -724,7 +828,8 @@ class VerificationProcessor:
                 rate_limit_deferrals=deferrals,
             )
             return
-        with self.store.connect() as conn:
+
+        def defer(conn) -> None:
             self.store.update_job(
                 conn,
                 job_id,
@@ -739,7 +844,8 @@ class VerificationProcessor:
             )
             if exc.limit_kind in ACCOUNT_RATE_LIMIT_FAILURES or catalog_pending:
                 self.store.delay_pending_jobs(conn, run_id, until=available_at, exclude_job_id=job_id)
-            conn.commit()
+
+        self.store.transaction(defer)
         LOGGER.warning(
             "verification job %s (run %s) was rate limited (%s); deferred %.0fs", job_id, run_id, exc.limit_kind, delay
         )
@@ -775,10 +881,12 @@ class VerificationProcessor:
         if self._last_repair is not None and now - self._last_repair < REPORT_REPAIR_INTERVAL_SECONDS:
             return
         self._last_repair = now
-        with self.store.connect() as conn:
+
+        def repair(conn) -> None:
             for assessment_id in self.store.assessments_missing_report_section(conn):
                 self._store_report_section(conn, assessment_id, only_if_missing=True)
-            conn.commit()
+
+        self.store.transaction(repair)
 
     # -- evidence workspace -----------------------------------------------------------
 
@@ -828,5 +936,7 @@ class VerificationProcessor:
             self._evidence.pop(run_id, None)
         with self._level_definitions_lock:
             self._level_definitions.pop(run_id, None)
+        with self._credential_busy_lock:
+            self._credential_errors.pop(run_id, None)
         if self.data_dir:
             cleanup_job_workspace(self.data_dir, VERIFICATION_EVIDENCE_WORKSPACE_OFFSET + run_id)

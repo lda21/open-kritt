@@ -305,3 +305,147 @@ def test_credential_lock_contention_raises_the_transient_busy_error(tmp_path, mo
     # Released: the next job takes the lock at once.
     with claude_auth._filesystem_lock(home):
         pass
+
+
+# -- refresh probes that do not renew, quota wording, diagnostic reasons ----------------------------
+
+
+@pytest.fixture(autouse=True)
+def _clear_unrenewed():
+    from open_kritt_engine import claude_auth
+
+    claude_auth._UNRENEWED.clear()
+    yield
+    claude_auth._UNRENEWED.clear()
+
+
+def _probe(calls, *, returncode=0, stdout="", write=None):
+    def run(_command, **_options):
+        calls.append(1)
+        if write is not None:
+            write()
+        return SimpleNamespace(returncode=returncode, stdout=stdout, stderr="")
+
+    return run
+
+
+def test_a_valid_token_the_cli_did_not_renew_yet_is_used_and_not_probed_again_at_once(tmp_path):
+    now = 1_800_000_000.0
+    source = tmp_path / "source"
+    expires = int((now + 70 * 60) * 1000)  # inside the 75-minute refresh window
+    source_path = _write_credential(source, access_token="current", expires_at_ms=expires)
+    original = source_path.read_bytes()
+    calls = []
+
+    for job in ("job-1", "job-2"):
+        assert (
+            prepare_claude_job_credentials(
+                source, tmp_path / job, harness_timeout_seconds=3600, now=lambda: now, run_process=_probe(calls)
+            )
+            == expires
+        )
+        assert (tmp_path / job / ".credentials.json").read_bytes() == original
+    assert len(calls) == 1  # the second job reuses the recent "not renewed" answer
+    assert source_path.read_bytes() == original
+    assert stat.S_IMODE(source_path.stat().st_mode) == 0o600
+
+    later = now + 61
+    prepare_claude_job_credentials(
+        source, tmp_path / "job-3", harness_timeout_seconds=3600, now=lambda: later, run_process=_probe(calls)
+    )
+    assert len(calls) == 2
+
+
+def test_a_token_close_to_expiry_that_the_cli_did_not_renew_is_retried_later_not_reconnected(tmp_path):
+    now = 1_800_000_000.0
+    source = tmp_path / "source"
+    _write_credential(source, access_token="current", expires_at_ms=int((now + 20 * 60) * 1000))
+    calls = []
+
+    for _ in range(2):
+        with pytest.raises(ClaudeCredentialError) as raised:
+            prepare_claude_job_credentials(
+                source, tmp_path / "job", harness_timeout_seconds=3600, now=lambda: now, run_process=_probe(calls)
+            )
+        assert raised.value.reason == "refresh_not_due" and raised.value.transient is True
+        assert "Reconnect" not in str(raised.value)
+    assert len(calls) == 1
+    assert not (tmp_path / "job" / ".credentials.json").exists()
+
+    # Closer to expiry the CLI renews it: the next probe (after the interval) succeeds.
+    later = now + 16 * 60
+    renewed = int((later + 8 * 60 * 60) * 1000)
+    prepare_claude_job_credentials(
+        source,
+        tmp_path / "job",
+        harness_timeout_seconds=3600,
+        now=lambda: later,
+        run_process=_probe(calls, write=lambda: _write_credential(source, access_token="new", expires_at_ms=renewed)),
+    )
+    assert len(calls) == 2
+    payload = json.loads((tmp_path / "job" / ".credentials.json").read_text(encoding="utf-8"))
+    assert payload["claudeAiOauth"]["accessToken"] == "new"
+
+
+def test_an_expired_token_the_cli_did_not_renew_is_a_transient_not_renewed_error(tmp_path):
+    now = 1_800_000_000.0
+    source = tmp_path / "source"
+    _write_credential(source, access_token="current", expires_at_ms=int((now - 60) * 1000))
+
+    with pytest.raises(ClaudeCredentialError) as raised:
+        prepare_claude_job_credentials(
+            source, tmp_path / "job", harness_timeout_seconds=3600, now=lambda: now, run_process=_probe([])
+        )
+    assert raised.value.reason == "refresh_not_renewed" and raised.value.transient is True
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout"),
+    [
+        (1, "You’ve hit your limit · resets 3pm (UTC)"),
+        (1, "5-hour limit reached ∙ resets 2pm"),
+        (1, "Weekly limit reached"),
+        (0, '{"type":"result","is_error":true,"result":"Claude AI usage limit reached|1800000000"}'),
+    ],
+)
+def test_quota_wording_during_the_refresh_probe_is_a_rate_limit_not_a_reconnect(tmp_path, returncode, stdout):
+    now = 1_800_000_000.0
+    source = tmp_path / "source"
+    source_path = _write_credential(source, access_token="old", expires_at_ms=int((now + 60) * 1000))
+    original = source_path.read_bytes()
+
+    with pytest.raises(ClaudeCredentialRateLimited) as raised:
+        prepare_claude_job_credentials(
+            source,
+            tmp_path / "job",
+            harness_timeout_seconds=3600,
+            now=lambda: now,
+            run_process=_probe([], returncode=returncode, stdout=stdout),
+        )
+    assert raised.value.limit_kind == "account_quota_limited"
+    assert source_path.read_bytes() == original
+    assert not (tmp_path / "job" / ".credentials.json").exists()
+
+
+def test_credential_errors_carry_a_fixed_reason_and_whether_they_are_transient(tmp_path):
+    now = 1_800_000_000.0
+    source = tmp_path / "source"
+    _write_credential(source, access_token="old", expires_at_ms=int((now + 60) * 1000))
+    with pytest.raises(ClaudeCredentialError) as failed:
+        prepare_claude_job_credentials(
+            source,
+            tmp_path / "job",
+            harness_timeout_seconds=3600,
+            now=lambda: now,
+            run_process=_probe([], returncode=1, stdout="unexpected secret-ish output"),
+        )
+    assert failed.value.reason == "refresh_failed" and failed.value.transient is True
+    assert "secret-ish" not in str(failed.value) and "Diagnostic: refresh_failed." in str(failed.value)
+
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / ".credentials.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(ClaudeCredentialError) as invalid:
+        prepare_claude_job_credentials(broken, tmp_path / "job-2", harness_timeout_seconds=3600)
+    assert invalid.value.reason == "credential_invalid" and invalid.value.transient is False
+    assert str(tmp_path) not in str(invalid.value)

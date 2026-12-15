@@ -1091,7 +1091,7 @@ def test_a_busy_claude_credential_lock_requeues_the_job_instead_of_failing_it(da
     assert verifier._credential_busy == {}
 
 
-def test_a_credential_lock_that_stays_busy_fails_the_job_after_a_few_retries(database, repo, tmp_path):
+def test_a_credential_lock_that_stays_busy_holds_the_run_back_instead_of_failing_the_job(database, repo, tmp_path):
     from open_kritt_engine.assessments.verification_runner import MAX_CREDENTIAL_BUSY_DEFERRALS
 
     db, created = database
@@ -1108,33 +1108,189 @@ def test_a_credential_lock_that_stays_busy_fails_the_job_after_a_few_retries(dat
         _make_due(db, run_id)
     assert verifier.process_once(lambda selection: harness) is True
     (row,) = verification_rows(db, run_id)
-    assert row["status"] == "failed"
-    assert f"stayed busy after {MAX_CREDENTIAL_BUSY_DEFERRALS} retries" in row["error"]
+    # Nothing was sent: the job is never failed for it; the run waits (credential-error retries).
+    assert row["status"] == "pending" and row["finished_at"] is None and row["attempts"] == 0
+    assert "Diagnostic: credential_busy" in row["error"] and "Retry 1 of" in row["error"]
     assert seen["busy"] == MAX_CREDENTIAL_BUSY_DEFERRALS + 1
     assert harness.titles() == []
-    # One failed job of a finished run: the run completes (as for any failed job), not stopped or failed.
-    assert run_row(db, run_id)["status"] == "completed"
+    assert run_row(db, run_id)["status"] == "running"
     assert verifier._credential_busy == {}
+    assert verifier._credential_errors[run_id][0] == 1
 
 
-def test_other_credential_errors_still_fail_the_job(database, repo, tmp_path):
+class _Clock:
+    def __init__(self):
+        self.now = datetime.now(timezone.utc)
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += timedelta(seconds=seconds)
+
+
+def _credential_error_prepare(verifier, error, calls):
+    original = verifier.runner.prepare_workspace
+
+    def prepare(**kwargs):
+        if kwargs.get("harness_name") != "none" and calls["remaining"] > 0:
+            calls["remaining"] -= 1
+            calls["raised"] += 1
+            raise error
+        return original(**kwargs)
+
+    verifier.runner.prepare_workspace = prepare
+
+
+def _credential_error(reason, *, transient):
     from open_kritt_engine.claude_auth import ClaudeCredentialError
 
+    return ClaudeCredentialError(
+        f"Claude could not refresh its OAuth credential at /home/someone/.claude. Diagnostic: {reason}.",
+        reason=reason,
+        transient=transient,
+    )
+
+
+def test_a_transient_credential_error_requeues_the_job_and_holds_the_run_back(database, repo, tmp_path):
+    db, created = database
+    assessment_id, ids = seed_completed(db, created)
+    run_id = create_run(db, assessment_id)  # four targets
+    verifier = make_verifier(db, repo, tmp_path)
+    clock = _Clock()
+    verifier.clock = clock
+    calls = {"remaining": 1, "raised": 0}
+    _credential_error_prepare(verifier, _credential_error("refresh_not_renewed", transient=True), calls)
+    harness = VerifyHarness()
+
+    assert verifier.process_once(lambda selection: harness) is True
+    rows = verification_rows(db, run_id)
+    assert {row["status"] for row in rows} == {"pending"}
+    failed_one = next(row for row in rows if row["error"])
+    assert failed_one["attempts"] == 0 and failed_one["started_at"] is None
+    assert "Diagnostic: refresh_not_renewed" in failed_one["error"] and "nothing was sent" in failed_one["error"]
+    assert "/home/someone" not in failed_one["error"]
+    # Every pending job of the run waits for the retry: no burst of jobs meets the same error.
+    assert all(row["available_at"] >= clock.now + timedelta(seconds=59) for row in rows)
+    assert verifier.process_once(lambda selection: harness) is False
+    assert harness.titles() == [] and calls["raised"] == 1
+    assert run_row(db, run_id)["status"] == "running"
+
+    clock.advance(120)
+    while verifier.process_once(lambda selection: harness):
+        pass
+    rows = verification_rows(db, run_id)
+    assert {row["status"] for row in rows} == {"completed"}
+    assert sorted(harness.titles()) == sorted(DEFAULT_TARGETS)
+    assert run_row(db, run_id)["status"] == "completed"
+    assert verifier._credential_errors == {}
+
+
+def test_a_credential_error_that_persists_fails_the_run_once_and_keeps_its_jobs(database, repo, tmp_path):
+    from open_kritt_engine.assessments.verification_runner import MAX_CREDENTIAL_ERROR_RETRIES
+
+    db, created = database
+    assessment_id, ids = seed_completed(db, created)
+    run_id = create_run(db, assessment_id)
+    verifier = make_verifier(db, repo, tmp_path)
+    clock = _Clock()
+    verifier.clock = clock
+    calls = {"remaining": 1000, "raised": 0}
+    _credential_error_prepare(verifier, _credential_error("refresh_failed", transient=True), calls)
+    harness = VerifyHarness()
+
+    for retry in range(1, MAX_CREDENTIAL_ERROR_RETRIES + 1):
+        assert verifier.process_once(lambda selection: harness) is True
+        assert run_row(db, run_id)["status"] == "running"
+        assert verifier._credential_errors[run_id][0] == retry
+        clock.advance(1000)
+    assert verifier.process_once(lambda selection: harness) is True
+    run = run_row(db, run_id)
+    assert run["status"] == "failed"
+    assert "Diagnostic: refresh_failed" in run["error"] and "resume the run" in run["error"]
+    assert "/home/someone" not in run["error"]
+    rows = verification_rows(db, run_id)
+    # No job is failed: nothing was sent, a resume verifies them all.
+    assert {row["status"] for row in rows} == {"pending"}
+    assert calls["raised"] == MAX_CREDENTIAL_ERROR_RETRIES + 1
+    assert harness.titles() == []
+    assert verifier.process_once(lambda selection: harness) is False
+
+
+def test_an_unusable_stored_credential_fails_the_run_at_once(database, repo, tmp_path):
+    db, created = database
+    assessment_id, ids = seed_completed(db, created)
+    run_id = create_run(db, assessment_id)
+    verifier = make_verifier(db, repo, tmp_path)
+    calls = {"remaining": 1000, "raised": 0}
+    _credential_error_prepare(verifier, _credential_error("credential_invalid", transient=False), calls)
+    harness = VerifyHarness()
+
+    run_verifier(verifier, db, [run_id], harness, workers=4)
+    run = run_row(db, run_id)
+    assert run["status"] == "failed" and "Diagnostic: credential_invalid" in run["error"]
+    assert "Reconnect Claude in Accounts" in run["error"]
+    rows = verification_rows(db, run_id)
+    assert {row["status"] for row in rows} == {"pending"}
+    assert calls["raised"] <= 4  # at most the jobs already claimed by the workers
+    assert harness.titles() == []
+
+
+def test_a_quota_signal_during_the_credential_refresh_defers_the_job(database, repo, tmp_path):
+    from open_kritt_engine.claude_auth import ClaudeCredentialRateLimited
+    from open_kritt_engine.workspace import mark_provider_account_available
+
+    db, created = database
+    assessment_id, ids = seed_completed(db, created)
+    run_id = create_run(db, assessment_id)
+    verifier = make_verifier(db, repo, tmp_path)
+    home = str(tmp_path / "claude-account")
+    calls = {"remaining": 1, "raised": 0}
+    _credential_error_prepare(
+        verifier, ClaudeCredentialRateLimited(account_home=home, limit_kind="account_quota_limited"), calls
+    )
+    harness = VerifyHarness()
+    try:
+        before = datetime.now(timezone.utc)
+        assert verifier.process_once(lambda selection: harness) is True
+        rows = verification_rows(db, run_id)
+        assert {row["status"] for row in rows} == {"pending"}
+        deferred = next(row for row in rows if row["rate_limit_deferrals"])
+        assert deferred["rate_limit_deferrals"] == 1 and deferred["attempts"] == 0
+        assert "usage quota" in deferred["error"]
+        assert all(row["available_at"] >= before + timedelta(seconds=59) for row in rows)
+        assert harness.titles() == [] and run_row(db, run_id)["status"] == "running"
+    finally:
+        mark_provider_account_available("claude", home)
+
+
+def test_a_deadlock_while_recording_a_result_retries_the_transaction(database, repo, tmp_path, monkeypatch):
+    from psycopg import errors as pg_errors
+
+    from open_kritt_engine.assessments import verification_store
+
+    monkeypatch.setattr(verification_store, "TRANSACTION_RETRY_BASE_SECONDS", 0.001)
     db, created = database
     assessment_id, ids = seed_completed(db, created)
     run_id = create_run(db, assessment_id, run_filter={"impact_levels": ["medium"], "verdicts": ["confirmed"]})
     verifier = make_verifier(db, repo, tmp_path)
-    original = verifier.runner.prepare_workspace
+    original = verifier.store.update_job
+    deadlocks = []
 
-    def prepare(**kwargs):
-        if kwargs.get("harness_name") != "none":
-            raise ClaudeCredentialError("Claude credentials could not be locked. Reconnect Claude in Accounts.")
-        return original(**kwargs)
+    def update_job(conn, job_id, **fields):
+        original(conn, job_id, **fields)
+        if fields.get("status") == "completed" and len(deadlocks) < 2:
+            deadlocks.append(job_id)
+            raise pg_errors.DeadlockDetected("deadlock detected")
 
-    verifier.runner.prepare_workspace = prepare
-    assert verifier.process_once(lambda selection: VerifyHarness()) is True
+    monkeypatch.setattr(verifier.store, "update_job", update_job)
+    harness = VerifyHarness()
+    assert verifier.process_once(lambda selection: harness) is True
     (row,) = verification_rows(db, run_id)
-    assert row["status"] == "failed" and "ClaudeCredentialError" in row["error"]
+    assert len(deadlocks) == 2
+    assert row["status"] == "completed" and row["verdict"] == "confirmed" and row["attempts"] == 1
+    assert harness.titles() == ["Delta"]
+    assert run_row(db, run_id)["status"] == "completed"
 
 
 # -- reviewer follow-ups: repair pass and per-run level definitions -------------------------------

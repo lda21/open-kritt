@@ -12,9 +12,14 @@ of the stored report (:meth:`store_report_section`). Nothing here writes to
 
 from __future__ import annotations
 
+import logging
+import random
+import time
+from collections.abc import Callable
 from datetime import datetime
-from typing import Any
+from typing import Any, TypeVar
 
+from psycopg import errors as pg_errors
 from psycopg.types.json import Jsonb
 
 from .db import FINDING_COLUMNS
@@ -58,6 +63,16 @@ JOB_UPDATE_FIELDS = frozenset(
 JSON_FIELDS = frozenset({"validation", "raw_token_usage"})
 # Selection of verification targets, mirrored by the backend (backend/src/lib/assessmentVerifications.js):
 # canonical findings whose impact level (``unrated`` = none) and primary verdict are in the filter.
+# A transaction that loses a deadlock (or a serialization conflict) is rolled back by PostgreSQL and
+# run again from the start, a few times, after a short jittered pause (many workers update the same
+# run's rows at once).
+TRANSACTION_RETRIES = 3
+TRANSACTION_RETRY_BASE_SECONDS = 0.05
+RETRYABLE_TRANSACTION_ERRORS = (pg_errors.DeadlockDetected, pg_errors.SerializationFailure)
+
+LOGGER = logging.getLogger("open_kritt_engine.assessments.verification")
+_T = TypeVar("_T")
+
 TARGETS_SQL = """
     SELECT id, validation_verdict, impact_level, cwe, rank
     FROM workflows.assessment_findings
@@ -82,6 +97,32 @@ class PostgresVerificationStore:
 
     def connect(self):
         return self.database.connect()
+
+    def transaction(self, work: Callable[[Any], _T], *, sleep: Callable[[float], None] = time.sleep) -> _T:
+        """Run ``work(conn)`` in one transaction and commit it; retried from the start after a deadlock.
+
+        ``work`` must only touch the database (it may run more than once). Other errors are raised at once.
+        """
+
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                with self.connect() as conn:
+                    result = work(conn)
+                    conn.commit()
+                    return result
+            except RETRYABLE_TRANSACTION_ERRORS as exc:
+                if attempt > TRANSACTION_RETRIES:
+                    raise
+                delay = TRANSACTION_RETRY_BASE_SECONDS * attempt * (1.0 + random.random())
+                LOGGER.info(
+                    "verification transaction retried after %s (attempt %s of %s)",
+                    type(exc).__name__,
+                    attempt,
+                    TRANSACTION_RETRIES,
+                )
+                sleep(delay)
 
     # -- runs -------------------------------------------------------------------
 

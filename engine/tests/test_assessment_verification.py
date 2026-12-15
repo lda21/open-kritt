@@ -539,3 +539,77 @@ def test_the_refusal_guard_turns_a_refusal_into_the_cyber_safety_block_and_passe
 
     ok = SimpleNamespace(payload={"verdict": "confirmed"}, output=HarnessOutput(stdout='{"verdict":"confirmed"}'))
     assert RefusalGuard(Harness(ok), "claude-code").run(prompt="p") is ok
+
+
+# -- deadlock retries of the verification store ---------------------------------------------------
+
+
+class _FakeConnection:
+    def __init__(self, log):
+        self.log = log
+
+    def commit(self):
+        self.log.append("commit")
+
+
+class _FakeDatabase:
+    def __init__(self):
+        self.log = []
+
+    def connect(self):
+        from contextlib import contextmanager
+
+        @contextmanager
+        def connection():
+            self.log.append("open")
+            try:
+                yield _FakeConnection(self.log)
+            except BaseException:
+                self.log.append("rollback")
+                raise
+
+        return connection()
+
+
+def test_the_verification_store_retries_a_deadlocked_transaction_with_a_jittered_pause():
+    from psycopg import errors as pg_errors
+
+    from open_kritt_engine.assessments.verification_store import (
+        TRANSACTION_RETRIES,
+        PostgresVerificationStore,
+    )
+
+    database = _FakeDatabase()
+    store = PostgresVerificationStore(database)
+    pauses = []
+    tries = []
+
+    def work(conn):
+        tries.append(1)
+        if len(tries) < 3:
+            raise pg_errors.DeadlockDetected("deadlock detected")
+        return "done"
+
+    assert store.transaction(work, sleep=pauses.append) == "done"
+    assert len(tries) == 3 and database.log.count("rollback") == 2 and database.log.count("commit") == 1
+    assert len(pauses) == 2 and all(0 < pause < 1 for pause in pauses)
+
+    always = []
+
+    def deadlocked(conn):
+        always.append(1)
+        raise pg_errors.DeadlockDetected("deadlock detected")
+
+    with pytest.raises(pg_errors.DeadlockDetected):
+        store.transaction(deadlocked, sleep=lambda _seconds: None)
+    assert len(always) == TRANSACTION_RETRIES + 1
+
+    other = []
+
+    def broken(conn):
+        other.append(1)
+        raise ValueError("not a deadlock")
+
+    with pytest.raises(ValueError):
+        store.transaction(broken, sleep=lambda _seconds: None)
+    assert other == [1]
