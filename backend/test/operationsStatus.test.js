@@ -116,6 +116,44 @@ test('sensitive keys and strings are recognised', () => {
   assert.deepEqual(sanitizeOperationsStatus([1]), {});
 });
 
+test('disk activity, I/O stall averages and the per-report bottleneck pass through', () => {
+  const disk = {
+    available: true,
+    device: 'nvme1n1',
+    seconds: 60,
+    reason: null,
+    read_ops_per_second: 12.5,
+    write_ops_per_second: 2900,
+    read_mb_per_second: 0.4,
+    write_mb_per_second: 118.25,
+  };
+  const point = {
+    timestamp: '2026-01-01T00:00:00+00:00',
+    io_pressure: 4,
+    io_pressure_avg60: 23.5,
+    disk_write_ops_per_second: 2900,
+    disk_write_mb_per_second: 118.25,
+    bottleneck: 'disk_io',
+  };
+  const clean = sanitizeOperationsStatus({
+    host: { io_pressure: 4, io_pressure_avg60: 23.5, io_pressure_avg300: 28.1, disk_activity: disk },
+    limits: { disk_provisioned_iops: 3000, disk_provisioned_throughput_mb: null },
+    bottleneck: { code: 'disk_io', detail: 'io stall 28.0% (lowering the runners target)' },
+    history: [point],
+  });
+  assert.deepEqual(clean.host.disk_activity, disk);
+  assert.equal(clean.host.io_pressure_avg300, 28.1);
+  assert.deepEqual(clean.limits, { disk_provisioned_iops: 3000, disk_provisioned_throughput_mb: null });
+  assert.deepEqual(clean.history, [point]);
+  assert.equal(clean.bottleneck.detail, 'io stall 28.0% (lowering the runners target)');
+  const unavailable = sanitizeOperationsStatus({
+    host: {
+      disk_activity: { available: false, reason: "the data directory's disk was not found in the disk statistics" },
+    },
+  });
+  assert.equal(unavailable.host.disk_activity.reason, "the data directory's disk was not found in the disk statistics");
+});
+
 test('stale threshold follows the engine interval', () => {
   assert.equal(staleAfterSeconds({}), 600);
   assert.equal(staleAfterSeconds({ interval_seconds: 0 }), 600);

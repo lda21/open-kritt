@@ -41,15 +41,35 @@ running, queued and done jobs, failures, its **share of runners** (its running u
 share of all busy runners, so a scan that gets none is visible), its **incomplete** jobs
 (queued plus running, when known) and its estimate. Names link to the scan or assessment.
 
+Under the tiles, **Current bottleneck** repeats the bottleneck with its code and the
+engine's own explanation (for example `io stall 28.0% (lowering the runners target)`), and
+**What held concurrency back** counts, over the reports in **Trends**, how many named each
+bottleneck. A short spike that lowered the target between two page refreshes still shows
+up there.
+
 **Host and engine** shows host CPU busy, memory used, free disk against
-`ENGINE_MIN_FREE_STORAGE_GB`, I/O stall pressure (Linux PSI), the engine container's memory
-against its limit and its stall pressure, and database connections against
-`max_connections`. Every gauge has a text level (OK, High, Critical) next to its value;
-the High and Critical marks follow the adaptive thresholds. **Provider throttling** shows
+`ENGINE_MIN_FREE_STORAGE_GB`, I/O stall pressure (Linux PSI), disk activity, the engine
+container's memory against its limit and its stall pressure, and database connections
+against `max_connections`. Every gauge has a text level (OK, High, Critical) next to its
+value; the High and Critical marks follow the adaptive thresholds.
+
+- **I/O stall** shows the share of time some task waited for I/O over the last 10 s (the
+  figure the adaptive controller compares with `ENGINE_ADAPTIVE_PRESSURE_HIGH_PERCENT`),
+  1 min and 5 min, and the threshold. The level uses the higher of the 10 s and 1 min
+  figures, so a dip at the moment of the report does not hide a sustained stall.
+- **Disk activity** shows read and write operations per second and MB/s (1 MB = 1,048,576
+  bytes) of the disk that holds the engine data directory, measured from `/proc/diskstats`
+  between two reports. Set `ENGINE_DISK_PROVISIONED_IOPS` and
+  `ENGINE_DISK_PROVISIONED_THROUGHPUT_MB` to what the disk is provisioned for (for example a
+  cloud volume's IOPS and throughput) to get a bar against the busier of the two; without
+  them the row shows plain figures. It shows *Not available* with the reason when the
+  statistics cannot be read or the data directory is not on a block device listed there
+  (for example an overlay or btrfs filesystem). **Provider throttling** shows
 throttle events by kind, an active backoff with its countdown, the per-account limit,
 accounts in use and jobs waiting for an account slot, and recent against baseline job
 latency. **Trends** draws the last 120 reports (2 hours at the default interval): running
-units against the target, throughput, and host memory used. The history is kept in the
+units against the target, throughput, host memory used, I/O stall (10 s and 1 min) and
+disk writes in MB/s. The history is kept in the
 status file, so it survives an engine restart.
 
 A scan's page shows a compact chip with the same data while the scan is active.

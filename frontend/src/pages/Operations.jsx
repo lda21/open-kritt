@@ -9,6 +9,8 @@ import {
   backoffRemainingNow,
   formatBytes,
   formatDuration,
+  formatMbPerSecond,
+  formatOpsPerSecond,
   formatPercent,
   formatRate,
   levelFor,
@@ -218,11 +220,14 @@ function OperationsBody({ response, stale, sinceFetch }) {
             title={m.overall.basis || undefined}
           />
         </div>
-        {m.bottleneck?.detail && !idle && (
-          <p className="ops-note">
-            <strong>Why:</strong> {m.bottleneck.detail}
-          </p>
-        )}
+        <CurrentBottleneck
+          bottleneck={m.bottleneck}
+          summary={bottleneckSummary}
+          tone={idle ? null : bottleneckTone(m.bottleneck?.code)}
+          tally={m.bottleneckTally}
+          // Only reports that name their bottleneck count (older history points do not).
+          reports={m.bottleneckTally.reduce((total, entry) => total + entry.count, 0)}
+        />
       </section>
 
       <section aria-labelledby="ops-work" className="ops-section">
@@ -290,10 +295,17 @@ function OperationsBody({ response, stale, sinceFetch }) {
           />
           <Gauge
             label="I/O stall"
+            valueText={m.host.ioPressure === null ? null : `${fmtPsi(m.host.ioPressure)} now`}
             fraction={m.host.ioPressure === null ? null : m.host.ioPressure / 100}
-            level={levelFor(m.host.ioPressure, m.thresholds.pressureHigh / 2, m.thresholds.pressureHigh)}
-            detail={`PSI some avg10 · memory stall ${fmtPsi(m.host.memoryPressure)}`}
+            // A short dip in the 10 s figure does not hide a stall that lasts a minute.
+            level={levelFor(
+              maxOf(m.host.ioPressure, m.host.ioPressureAvg60),
+              m.thresholds.pressureHigh / 2,
+              m.thresholds.pressureHigh
+            )}
+            detail={`${fmtPsi(m.host.ioPressureAvg60)} over 1 min · ${fmtPsi(m.host.ioPressureAvg300)} over 5 min · lowers concurrency at ${m.thresholds.pressureHigh}% (10 s figure) · memory stall ${fmtPsi(m.host.memoryPressure)}`}
           />
+          <DiskActivityGauge disk={m.host.disk} />
           <Gauge
             label="Engine container memory"
             fraction={m.host.engineMemory}
@@ -416,6 +428,37 @@ function OperationsBody({ response, stale, sinceFetch }) {
               ]}
             />
           </div>
+          <div className="ops-card">
+            <Sparkline
+              title="I/O stall"
+              unit="%"
+              min={0}
+              max={100}
+              format={(v) => v.toFixed(1)}
+              timestamps={m.history.map((p) => p.timestamp)}
+              series={[
+                { label: '10 s', color: 'var(--pend)', values: m.history.map((p) => p.io_pressure) },
+                {
+                  label: '1 min',
+                  color: 'var(--text-3)',
+                  dashed: true,
+                  values: m.history.map((p) => p.io_pressure_avg60),
+                },
+              ]}
+            />
+          </div>
+          <div className="ops-card">
+            <Sparkline
+              title="Disk writes"
+              unit=" MB/s"
+              min={0}
+              format={(v) => v.toFixed(1)}
+              timestamps={m.history.map((p) => p.timestamp)}
+              series={[
+                { label: 'writes', color: 'var(--run)', values: m.history.map((p) => p.disk_write_mb_per_second) },
+              ]}
+            />
+          </div>
         </div>
       </section>
     </>
@@ -424,6 +467,91 @@ function OperationsBody({ response, stale, sinceFetch }) {
 
 const pct = (fraction) => (fraction === null || fraction === undefined ? null : fraction * 100);
 const fmtPsi = (value) => (value === null || value === undefined ? '—' : `${value.toFixed(1)}%`);
+const maxOf = (...values) => {
+  const present = values.filter((value) => value !== null && value !== undefined);
+  return present.length ? Math.max(...present) : null;
+};
+
+function CurrentBottleneck({ bottleneck, summary, tone, tally, reports }) {
+  return (
+    <div className="ops-card" style={{ marginTop: 12 }} role="group" aria-labelledby="ops-bottleneck">
+      <div id="ops-bottleneck" className="ops-tile-label mono">
+        Current bottleneck
+      </div>
+      <div style={{ fontSize: 15, fontWeight: 600, marginTop: 4 }}>
+        {tone && (
+          <span aria-hidden="true" style={{ color: `var(--${tone})`, marginRight: 6 }}>
+            {tone === 'pend' ? '▲' : '●'}
+          </span>
+        )}
+        {summary}
+        {bottleneck?.code && (
+          <code className="mono ops-muted" style={{ marginLeft: 8, fontWeight: 400 }}>
+            {bottleneck.code}
+          </code>
+        )}
+      </div>
+      {bottleneck?.detail && (
+        <p className="ops-note">
+          <strong>Why:</strong> {bottleneck.detail}
+        </p>
+      )}
+      <h3 className="ops-h3">
+        What held concurrency back{' '}
+        <span className="ops-muted" style={{ fontWeight: 400 }}>
+          reports per reason, last {reports} report{reports === 1 ? '' : 's'}
+        </span>
+      </h3>
+      {tally.length ? (
+        <ul className="ops-kinds" aria-label="Reports per bottleneck" style={{ marginTop: 0 }}>
+          {tally.map(({ code, count }) => (
+            <li key={code} title={code}>
+              <span className="mono">{code.replace(/_/g, ' ')}</span>
+              <strong>{count}</strong>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="ops-muted" style={{ margin: 0 }}>
+          Not recorded yet: the count starts with the next engine report.
+        </p>
+      )}
+    </div>
+  );
+}
+
+function DiskActivityGauge({ disk }) {
+  if (!disk.available || !disk.measured) {
+    return (
+      <Gauge
+        label="Disk activity"
+        valueText={disk.available ? '—' : 'Not available'}
+        level={null}
+        detail={[disk.reason, disk.device ? `disk ${disk.device}` : null].filter(Boolean).join(' · ') || null}
+      />
+    );
+  }
+  const provisioned = [
+    disk.provisionedIops ? `${disk.provisionedIops} IOPS` : null,
+    disk.provisionedMb ? `${disk.provisionedMb} MB/s` : null,
+  ].filter(Boolean);
+  return (
+    <Gauge
+      label="Disk activity"
+      valueText={`${formatOpsPerSecond(disk.ops)} · ${formatMbPerSecond(disk.mb)}`}
+      fraction={disk.usedFraction}
+      level={disk.usedFraction === null ? null : levelFor(pct(disk.usedFraction), 75, 90)}
+      detail={[
+        `read ${formatOpsPerSecond(disk.readOps)}, ${formatMbPerSecond(disk.readMb)}`,
+        `write ${formatOpsPerSecond(disk.writeOps)}, ${formatMbPerSecond(disk.writeMb)}`,
+        disk.device ? `disk ${disk.device}` : null,
+        provisioned.length ? `bar: share of the provisioned ${provisioned.join(' / ')}` : null,
+      ]
+        .filter(Boolean)
+        .join(' · ')}
+    />
+  );
+}
 
 function Tile({ label, value, unit, sub, small = false, wide = false, tone = null, title }) {
   return (
@@ -443,6 +571,7 @@ function Tile({ label, value, unit, sub, small = false, wide = false, tone = nul
   );
 }
 
+// level null: a plain figure with nothing to compare it against (no bar, no level).
 function Gauge({ label, fraction, valueText, level, detail }) {
   const known = fraction !== null && fraction !== undefined && Number.isFinite(fraction);
   const clamped = known ? Math.max(0, Math.min(1, fraction)) : 0;
@@ -452,23 +581,30 @@ function Gauge({ label, fraction, valueText, level, detail }) {
       <div className="ops-gauge-head">
         <span>{label}</span>
         <span className="mono">
-          <strong>{text}</strong>{' '}
-          <span style={{ color: LEVEL_COLOR[level] }}>
-            <span aria-hidden="true">{LEVEL_ICON[level]}</span> {LEVEL_LABEL[level]}
-          </span>
+          <strong>{text}</strong>
+          {level && (
+            <>
+              {' '}
+              <span style={{ color: LEVEL_COLOR[level] }}>
+                <span aria-hidden="true">{LEVEL_ICON[level]}</span> {LEVEL_LABEL[level]}
+              </span>
+            </>
+          )}
         </span>
       </div>
-      <div
-        className="ops-gauge-track"
-        role="meter"
-        aria-label={label}
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={known ? Math.round(clamped * 100) : undefined}
-        aria-valuetext={`${text}, ${LEVEL_LABEL[level]}`}
-      >
-        <div className="ops-gauge-fill" style={{ width: `${clamped * 100}%`, background: LEVEL_COLOR[level] }} />
-      </div>
+      {level && (
+        <div
+          className="ops-gauge-track"
+          role="meter"
+          aria-label={label}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={known ? Math.round(clamped * 100) : undefined}
+          aria-valuetext={`${text}, ${LEVEL_LABEL[level]}`}
+        >
+          <div className="ops-gauge-fill" style={{ width: `${clamped * 100}%`, background: LEVEL_COLOR[level] }} />
+        </div>
+      )}
       {detail && <div className="ops-gauge-detail">{detail}</div>}
     </div>
   );

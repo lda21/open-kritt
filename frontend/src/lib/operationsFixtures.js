@@ -143,6 +143,18 @@ function busy() {
     memory_available_fraction: 21 / 64,
     disk_free_bytes: 140 * 1024 ** 3,
     io_pressure: 6.4,
+    io_pressure_avg60: 5.1,
+    io_pressure_avg300: 4.2,
+    disk_activity: {
+      available: true,
+      device: 'nvme1n1',
+      seconds: 60,
+      reason: null,
+      read_ops_per_second: 42.5,
+      write_ops_per_second: 610,
+      read_mb_per_second: 1.25,
+      write_mb_per_second: 38.4,
+    },
     memory_pressure: 1.2,
     engine_cpu_pressure: 3.1,
     engine_memory_used_fraction: 0.62,
@@ -336,6 +348,11 @@ function busy() {
     assessment_running: 3,
     cpu_percent: Math.min(72, 10 + i * 0.8),
     memory_used_percent: Math.min(68, 19 + i * 0.6),
+    io_pressure: 2 + (i % 7),
+    io_pressure_avg60: 4 + (i % 3),
+    disk_write_ops_per_second: 400 + i * 2,
+    disk_write_mb_per_second: 20 + (i % 10) * 2,
+    bottleneck: i < 30 ? 'ramping_up' : 'configured_maximum',
   }));
   response.names = {
     scans: {
@@ -379,6 +396,39 @@ function throttled() {
   return response;
 }
 
+// A run slowed by disk I/O: the 10 s stall figure dips below the threshold while the
+// 1 and 5 min figures stay above it, and the disk is close to its provisioned IOPS.
+function diskBound() {
+  const response = busy();
+  const status = response.status;
+  status.host = {
+    ...status.host,
+    io_pressure: 4,
+    io_pressure_avg60: 23.5,
+    io_pressure_avg300: 27.9,
+    disk_activity: {
+      ...status.host.disk_activity,
+      read_ops_per_second: 120,
+      write_ops_per_second: 2760,
+      read_mb_per_second: 4.5,
+      write_mb_per_second: 96.2,
+    },
+  };
+  status.limits = { ...status.limits, disk_provisioned_iops: 3000, disk_provisioned_throughput_mb: 125 };
+  status.pools.runners = { ...status.pools.runners, state: 'pressure', reasons: ['io stall 28.0%'], target: 5 };
+  status.bottleneck = {
+    code: 'disk_io',
+    summary: 'Disk I/O pressure',
+    detail: 'io stall 28.0% (lowering the runners target)',
+    limit: { name: 'ENGINE_ADAPTIVE_PRESSURE_HIGH_PERCENT', value: 20 },
+  };
+  status.history = status.history.map((point, index) => ({
+    ...point,
+    bottleneck: index % 3 === 0 ? 'ramping_up' : 'disk_io',
+  }));
+  return response;
+}
+
 function stale() {
   const response = busy();
   response.stale = true;
@@ -390,7 +440,7 @@ function offline() {
   return { available: false, reason: 'not_reported' };
 }
 
-export const OPERATIONS_FIXTURES = { idle, busy, throttled, stale, offline };
+export const OPERATIONS_FIXTURES = { idle, busy, throttled, diskBound, stale, offline };
 
 export function operationsFixture(name) {
   return OPERATIONS_FIXTURES[name]();

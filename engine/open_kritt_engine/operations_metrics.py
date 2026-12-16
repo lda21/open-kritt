@@ -617,6 +617,7 @@ def history_sample(status: dict[str, Any]) -> dict[str, Any]:
     host = status.get("host") or {}
     available = host.get("memory_available_fraction")
     memory_used = None if available is None else _percent(1.0 - float(available))
+    disk = host.get("disk_activity") if isinstance(host.get("disk_activity"), dict) else {}
     return {
         "timestamp": status.get("timestamp"),
         "target": runners.get("target"),
@@ -627,6 +628,12 @@ def history_sample(status: dict[str, Any]) -> dict[str, Any]:
         "assessment_running": assessment.get("running"),
         "cpu_percent": _percent(host.get("cpu_utilization")),
         "memory_used_percent": memory_used,
+        "io_pressure": host.get("io_pressure"),
+        "io_pressure_avg60": host.get("io_pressure_avg60"),
+        "disk_write_ops_per_second": disk.get("write_ops_per_second"),
+        "disk_write_mb_per_second": disk.get("write_mb_per_second"),
+        # What held work back at this report, for the "what held concurrency back" tally.
+        "bottleneck": (status.get("bottleneck") or {}).get("code"),
     }
 
 

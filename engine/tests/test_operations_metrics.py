@@ -368,7 +368,14 @@ def test_history_is_bounded_and_samples_are_compact():
         {
             "timestamp": "t",
             "pools": {"runners": pool(running=3, target=4), "assessment": pool(running=1)},
-            "host": {"cpu_utilization": 0.5, "memory_available_fraction": 0.25},
+            "host": {
+                "cpu_utilization": 0.5,
+                "memory_available_fraction": 0.25,
+                "io_pressure": 4.0,
+                "io_pressure_avg60": 23.5,
+                "disk_activity": {"write_ops_per_second": 310.5, "write_mb_per_second": 42.25},
+            },
+            "bottleneck": {"code": "disk_io", "detail": "io stall 28.0% (lowering the runners target)"},
         }
     )
     assert sample == {
@@ -381,7 +388,14 @@ def test_history_is_bounded_and_samples_are_compact():
         "assessment_running": 1,
         "cpu_percent": 50.0,
         "memory_used_percent": 75.0,
+        "io_pressure": 4.0,
+        "io_pressure_avg60": 23.5,
+        "disk_write_ops_per_second": 310.5,
+        "disk_write_mb_per_second": 42.25,
+        "bottleneck": "disk_io",
     }
+    # Points from before the disk figures existed, or a report without a bottleneck.
+    assert history_sample({"host": {"disk_activity": None}, "bottleneck": None})["bottleneck"] is None
 
 
 def test_emit_writes_operations_sections_and_keeps_history_across_restarts(tmp_path, caplog):
@@ -397,12 +411,28 @@ def test_emit_writes_operations_sections_and_keeps_history_across_restarts(tmp_p
     assert saved["provider_accounts"]["limit_per_account"] == 15
     assert saved["interval_seconds"] == 60.0
     assert len(saved["history"]) == 2
+    assert set(saved["host"]["disk_activity"]) >= {"available", "write_ops_per_second", "write_mb_per_second"}
+    assert saved["limits"]["disk_provisioned_iops"] is None
+    assert saved["history"][-1]["bottleneck"] == saved["bottleneck"]["code"]
     log_lines = [record.message for record in caplog.records if record.message.startswith("concurrency_metrics")]
     assert log_lines and all('"history"' not in line for line in log_lines)
 
     restarted = EngineConcurrency(worker, assessment_maximum=lambda: 2, sampler=FakeSampler(cpu_busy_fraction=0.4))
     restarted.emit()
     assert len(json.loads((tmp_path / "concurrency-status.json").read_text())["history"]) == 3
+
+
+def test_provisioned_disk_figures_are_reported_as_limits_when_set(tmp_path, monkeypatch):
+    monkeypatch.setenv("ENGINE_DISK_PROVISIONED_IOPS", "3000")
+    monkeypatch.setenv("ENGINE_DISK_PROVISIONED_THROUGHPUT_MB", "125")
+    worker = FakeWorker(tmp_path)
+    engine = EngineConcurrency(worker, assessment_maximum=lambda: 2, sampler=FakeSampler(cpu_busy_fraction=0.4))
+    limits = engine.collect(include_queue=False)["limits"]
+    assert (limits["disk_provisioned_iops"], limits["disk_provisioned_throughput_mb"]) == (3000.0, 125.0)
+    monkeypatch.setenv("ENGINE_DISK_PROVISIONED_IOPS", "not-a-number")
+    monkeypatch.setenv("ENGINE_DISK_PROVISIONED_THROUGHPUT_MB", "0")
+    limits = engine.collect(include_queue=False)["limits"]
+    assert (limits["disk_provisioned_iops"], limits["disk_provisioned_throughput_mb"]) == (None, None)
 
 
 def test_account_gate_counts_waiting_jobs_without_identifiers(monkeypatch, tmp_path):

@@ -73,6 +73,8 @@ configured fixed value, but it keeps an active throttle backoff.
 | `ENGINE_ADAPTIVE_CPU_LOW_PERCENT` | `75` | Host CPU busy above this stops growth |
 | `ENGINE_ADAPTIVE_MEMORY_LOW_PERCENT` | `10` | Available memory below this lowers the target |
 | `ENGINE_ADAPTIVE_PRESSURE_HIGH_PERCENT` | `20` | PSI `some avg10` above this lowers the target |
+| `ENGINE_DISK_PROVISIONED_IOPS` | unset | Optional: the IOPS the data disk is provisioned for; the Operations page shows disk activity against it. Does not change concurrency |
+| `ENGINE_DISK_PROVISIONED_THROUGHPUT_MB` | unset | Optional: the throughput (MB/s, 1 MB = 1,048,576 bytes) the data disk is provisioned for; shown like the IOPS figure |
 | `ENGINE_ADAPTIVE_DB_CONNECTIONS_HIGH_PERCENT` | `80` | Open connections above this share of `max_connections` stop growth |
 | `ENGINE_ADAPTIVE_THROTTLE_BACKOFF` | `0.5` | Multiplier applied on a provider throttle |
 | `ENGINE_ADAPTIVE_THROTTLE_COOLDOWN_SECONDS` | `300` | Hold after a throttle |

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 PSI_RESOURCES = ("cpu", "memory", "io")
+PSI_AVERAGES = ("avg10", "avg60", "avg300")
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,10 @@ class HostMetrics:
     cpu_pressure: float | None = None
     memory_pressure: float | None = None
     io_pressure: float | None = None
+    # PSI io "some" over longer windows: a short spike and a sustained stall look
+    # alike in avg10, so the Operations view shows all three.
+    io_pressure_avg60: float | None = None
+    io_pressure_avg300: float | None = None
     # The engine container's own cgroup (v2): stall pressure and memory use
     # against its limit. These show when the engine process, not the host, is
     # the bottleneck (for example a small CPU or memory cap on the container).
@@ -152,13 +157,20 @@ def read_pressure(proc_root: Path, resource: str) -> float | None:
     return _parse_pressure(_read_text(proc_root / "pressure" / resource))
 
 
+def read_pressure_averages(proc_root: Path, resource: str) -> dict[str, float | None]:
+    """PSI ``some`` ``avg10``, ``avg60`` and ``avg300`` percentages (each ``None`` when unavailable)."""
+
+    text = _read_text(proc_root / "pressure" / resource)
+    return {key: _parse_pressure(text, key) for key in PSI_AVERAGES}
+
+
 def read_cgroup_pressure(cgroup_root: Path, resource: str) -> float | None:
     """The same figure for one cgroup v2 (``cpu.pressure``, ``memory.pressure``)."""
 
     return _parse_pressure(_read_text(cgroup_root / f"{resource}.pressure"))
 
 
-def _parse_pressure(text: str | None) -> float | None:
+def _parse_pressure(text: str | None, average: str = "avg10") -> float | None:
     if not text:
         return None
     for line in text.splitlines():
@@ -167,12 +179,138 @@ def _parse_pressure(text: str | None) -> float | None:
             continue
         for field in fields[1:]:
             key, _, value = field.partition("=")
-            if key == "avg10":
+            if key == average:
                 try:
                     return max(0.0, float(value))
                 except ValueError:
                     return None
     return None
+
+
+# -- disk activity ---------------------------------------------------------------------------
+
+SECTOR_BYTES = 512  # /proc/diskstats counts 512-byte sectors whatever the device's block size
+MIB = 1024**2
+
+
+@dataclass(frozen=True)
+class DiskCounters:
+    """Cumulative counters of one ``/proc/diskstats`` line."""
+
+    name: str
+    reads: int
+    read_sectors: int
+    writes: int
+    write_sectors: int
+
+
+def read_diskstats(proc_root: Path) -> dict[tuple[int, int], DiskCounters] | None:
+    """``{(major, minor): counters}`` from ``/proc/diskstats``; ``None`` when it cannot be read."""
+
+    text = _read_text(proc_root / "diskstats")
+    if text is None:
+        return None
+    devices: dict[tuple[int, int], DiskCounters] = {}
+    for line in text.splitlines():
+        fields = line.split()
+        # major minor name reads reads_merged sectors_read ms_reading writes writes_merged sectors_written ...
+        if len(fields) < 10:
+            continue
+        try:
+            major, minor = int(fields[0]), int(fields[1])
+            reads, read_sectors = int(fields[3]), int(fields[5])
+            writes, write_sectors = int(fields[7]), int(fields[9])
+        except ValueError:
+            continue
+        devices[(major, minor)] = DiskCounters(fields[2], reads, read_sectors, writes, write_sectors)
+    return devices
+
+
+def device_numbers(path: str | Path) -> tuple[int, int] | None:
+    """``(major, minor)`` of the block device that holds ``path``; ``None`` when it cannot be read."""
+
+    try:
+        device = os.stat(path).st_dev
+    except (OSError, ValueError):
+        return None
+    return os.major(device), os.minor(device)
+
+
+class DiskActivitySampler:
+    """Read and write operations and MiB per second for the device that holds one path.
+
+    Rates are the ``/proc/diskstats`` counter deltas between two consecutive
+    :meth:`sample` calls (the engine calls it once per metrics report). Never
+    raises: when the statistics, the path or the device cannot be read, the
+    result says ``available: False`` with a plain reason. Inside a container
+    ``/proc/diskstats`` is the host's (it is not namespaced) and a bind-mounted
+    data directory keeps the host device numbers, so no extra mount is needed;
+    a directory on an overlay or btrfs filesystem has no matching line and is
+    reported as not available.
+    """
+
+    def __init__(self, path: str | Path | None, *, proc_root: str | Path = "/proc", clock=time.monotonic):
+        self.path = str(path) if path else None
+        self.proc_root = Path(proc_root)
+        self.clock = clock
+        self._lock = threading.Lock()
+        self._last: tuple[float, tuple[int, int], DiskCounters] | None = None
+
+    def sample(self) -> dict[str, Any]:
+        with self._lock:
+            try:
+                return self._sample()
+            except Exception:  # noqa: BLE001 - metrics must never break the engine
+                self._last = None
+                return _disk_unavailable("disk statistics could not be read")
+
+    def _sample(self) -> dict[str, Any]:
+        if not self.path:
+            return _disk_unavailable("no data directory configured")
+        numbers = device_numbers(self.path)
+        if numbers is None:
+            return _disk_unavailable("the data directory could not be read")
+        stats = read_diskstats(self.proc_root)
+        if stats is None:
+            self._last = None
+            return _disk_unavailable("disk statistics are not readable here")
+        counters = stats.get(numbers)
+        if counters is None:
+            self._last = None
+            return _disk_unavailable("the data directory's disk was not found in the disk statistics")
+        now = self.clock()
+        previous, self._last = self._last, (now, numbers, counters)
+        result = {"available": True, "device": counters.name, "seconds": None, "reason": None}
+        result.update(dict.fromkeys(DISK_RATE_KEYS))
+        if previous is None or previous[1] != numbers:
+            result["reason"] = "first reading; rates appear with the next report"
+            return result
+        elapsed = now - previous[0]
+        before = previous[2]
+        deltas = (
+            counters.reads - before.reads,
+            counters.writes - before.writes,
+            counters.read_sectors - before.read_sectors,
+            counters.write_sectors - before.write_sectors,
+        )
+        if elapsed <= 0 or any(delta < 0 for delta in deltas):
+            # A counter reset (device re-attached) or a clock that did not move: start over.
+            result["reason"] = "counters restarted; rates appear with the next report"
+            return result
+        reads, writes, read_sectors, write_sectors = deltas
+        result["seconds"] = round(elapsed, 1)
+        result["read_ops_per_second"] = round(reads / elapsed, 1)
+        result["write_ops_per_second"] = round(writes / elapsed, 1)
+        result["read_mb_per_second"] = round(read_sectors * SECTOR_BYTES / MIB / elapsed, 2)
+        result["write_mb_per_second"] = round(write_sectors * SECTOR_BYTES / MIB / elapsed, 2)
+        return result
+
+
+DISK_RATE_KEYS = ("read_ops_per_second", "write_ops_per_second", "read_mb_per_second", "write_mb_per_second")
+
+
+def _disk_unavailable(reason: str) -> dict[str, Any]:
+    return {"available": False, "device": None, "seconds": None, "reason": reason, **dict.fromkeys(DISK_RATE_KEYS)}
 
 
 class HostMetricsSampler:
@@ -248,6 +386,7 @@ class HostMetricsSampler:
             max(0.0, min(1.0, 1 - cgroup_available / limit)) if limit and cgroup_available is not None else None
         )
 
+        io_pressure = read_pressure_averages(self.proc_root, "io")
         return HostMetrics(
             sampled_at=now,
             cpu_count=cpus,
@@ -258,7 +397,9 @@ class HostMetricsSampler:
             disk_free_bytes=disk_free,
             cpu_pressure=read_pressure(self.proc_root, "cpu"),
             memory_pressure=read_pressure(self.proc_root, "memory"),
-            io_pressure=read_pressure(self.proc_root, "io"),
+            io_pressure=io_pressure["avg10"],
+            io_pressure_avg60=io_pressure["avg60"],
+            io_pressure_avg300=io_pressure["avg300"],
             engine_cpu_pressure=read_cgroup_pressure(self.cgroup_root, "cpu"),
             engine_memory_pressure=read_cgroup_pressure(self.cgroup_root, "memory"),
             engine_memory_used_fraction=engine_memory,

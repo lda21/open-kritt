@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from .adaptive_concurrency import ConcurrencyController, concurrency_mode, load_adaptive_settings
-from .host_metrics import HostMetricsSampler
+from .host_metrics import DiskActivitySampler, HostMetricsSampler
 from .operations_metrics import (
     ACTIVE_SCAN_STATUSES,
     SCAN_WORK,
@@ -51,6 +51,10 @@ DEFAULT_METRICS_INTERVAL_SECONDS = 60.0
 STATUS_FILENAME = "concurrency-status.json"
 DB_CONNECTIONS_HIGH_SETTING = "ENGINE_ADAPTIVE_DB_CONNECTIONS_HIGH_PERCENT"
 DB_CHECK_INTERVAL_SECONDS = 30.0
+# Optional figures the disk is provisioned for (for example a cloud volume's IOPS and
+# MiB/s); when set, the Operations view shows disk activity against them. 0 = not set.
+DISK_PROVISIONED_IOPS_SETTING = "ENGINE_DISK_PROVISIONED_IOPS"
+DISK_PROVISIONED_THROUGHPUT_SETTING = "ENGINE_DISK_PROVISIONED_THROUGHPUT_MB"
 QUEUE_STATUSES = ("pending", "queued", "rate_limited", "prewarming_cache", "running", "post_processing")
 
 
@@ -332,12 +336,15 @@ class EngineConcurrency:
         *,
         assessment_maximum: Callable[[], int],
         sampler: HostMetricsSampler | None = None,
+        disk_activity: DiskActivitySampler | None = None,
         clock: Callable[[], float] = time.monotonic,
     ):
         self.worker = worker
         config = getattr(worker, "config", None)
         self.data_dir = getattr(config, "data_dir", None)
         self.sampler = sampler or HostMetricsSampler(disk_path=self.data_dir)
+        # Sampled once per report, so its rates cover the time between two reports.
+        self.disk_activity = disk_activity or DiskActivitySampler(self.data_dir)
         self.clock = clock
         self._db_lock = threading.Lock()
         self._db_checked_at = -DB_CHECK_INTERVAL_SECONDS
@@ -457,6 +464,12 @@ class EngineConcurrency:
         if callable(storage):
             read("min_free_storage_gb", lambda: round(int(storage()) / 1024**3, 1))
         read("assessment_workers", lambda: int(self.assessment.maximum_provider()))
+        for name, setting in (
+            ("disk_provisioned_iops", DISK_PROVISIONED_IOPS_SETTING),
+            ("disk_provisioned_throughput_mb", DISK_PROVISIONED_THROUGHPUT_SETTING),
+        ):
+            value = runtime_float(setting, 0.0, data_dir=self.data_dir, minimum=0.0)
+            limits[name] = value if value > 0 else None
         read("workers_per_account", lambda: _provider_account_stats(self.data_dir)["limit_per_account"])
         settings = load_adaptive_settings(self.data_dir)
         limits["adaptive"] = {
@@ -483,7 +496,7 @@ class EngineConcurrency:
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "interval_seconds": metrics_interval_seconds(self.data_dir),
             "mode": concurrency_mode(self.data_dir),
-            "host": metrics.as_dict(),
+            "host": {**metrics.as_dict(), "disk_activity": self.disk_activity.sample()},
             "pools": {"runners": self.runners.snapshot(), "assessment": self.assessment.snapshot()},
             "database_connections": self.database_connections(),
             "engine_running_units": {"scans": self._scan_allocations(), "assessments": assessments},

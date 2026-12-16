@@ -69,6 +69,48 @@ describe('operations page', () => {
     expect(html).toContain('ENGINE_ADAPTIVE_THROTTLE_COOLDOWN_SECONDS = 300');
   });
 
+  it('shows I/O stall over three windows, disk activity and what held concurrency back', () => {
+    const html = render(operationsFixture('diskBound'));
+    expect(html).toContain('Current bottleneck');
+    expect(html).toContain('>disk_io</code>');
+    expect(html).toContain('io stall 28.0% (lowering the runners target)');
+    expect(html).toContain('What held concurrency back');
+    expect(html).toContain('last 90 reports');
+    expect(html).toMatch(/disk io<\/span><strong>60<\/strong>/);
+    expect(html).toMatch(/ramping up<\/span><strong>30<\/strong>/);
+    // 4% now hides nothing: the 1 min figure is above the 20% threshold.
+    expect(html).toContain('4.0% now');
+    expect(html).toContain('23.5% over 1 min · 27.9% over 5 min · lowers concurrency at 20% (10 s figure)');
+    expect(html).toMatch(/aria-label="I\/O stall" [^>]*aria-valuetext="4.0% now, Critical"/);
+    expect(html).toContain('2880 ops/s · 101 MB/s');
+    expect(html).toContain('read 120 ops/s, 4.5 MB/s · write 2760 ops/s, 96.2 MB/s · disk nvme1n1');
+    expect(html).toContain('bar: share of the provisioned 3000 IOPS / 125 MB/s');
+    expect(html).toMatch(/aria-label="Disk activity" [^>]*aria-valuenow="96"/);
+    expect(html).toMatch(/aria-label="I\/O stall, last 90 samples/);
+    expect(html).toMatch(/aria-label="Disk writes, last 90 samples/);
+  });
+
+  it('shows plain disk figures without provisioned limits and says when they are not available', () => {
+    const busy = render(operationsFixture('busy'));
+    expect(busy).toContain('Disk activity');
+    expect(busy).not.toContain('aria-label="Disk activity"');
+    expect(busy).toContain('read 43 ops/s, 1.3 MB/s · write 610 ops/s, 38.4 MB/s · disk nvme1n1');
+    const response = operationsFixture('busy');
+    response.status.host.disk_activity = {
+      available: false,
+      reason: 'disk statistics are not readable here',
+    };
+    const unavailable = render(response);
+    expect(unavailable).toContain('Not available');
+    expect(unavailable).toContain('disk statistics are not readable here');
+    // An engine from before this change reports neither figure: the rows still render.
+    delete response.status.host.disk_activity;
+    delete response.status.host.io_pressure_avg60;
+    const old = render(response);
+    expect(old).toContain('— over 1 min');
+    expect(old).toContain('Not available');
+  });
+
   it('warns when the figures are stale', () => {
     const html = render(operationsFixture('stale'));
     expect(html).toContain('Stale figures');

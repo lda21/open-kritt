@@ -93,6 +93,67 @@ export function describeEstimate(estimate) {
   };
 }
 
+// Disk throughput in MB/s (1 MB = 1024 × 1024 bytes, the unit cloud providers use for
+// provisioned throughput) and operations per second.
+export function formatMbPerSecond(value) {
+  const v = num(value);
+  if (v === null) return '—';
+  return `${v >= 100 ? v.toFixed(0) : v.toFixed(1)} MB/s`;
+}
+
+export function formatOpsPerSecond(value) {
+  const v = num(value);
+  if (v === null) return '—';
+  return `${v >= 10 ? Math.round(v) : v.toFixed(1)} ops/s`;
+}
+
+// Read and write activity of the disk that holds the engine data directory, with the
+// share of the provisioned IOPS / throughput when those are configured.
+export function diskActivityModel(activity, limits = {}) {
+  const disk = activity && typeof activity === 'object' ? activity : {};
+  const readOps = num(disk.read_ops_per_second);
+  const writeOps = num(disk.write_ops_per_second);
+  const readMb = num(disk.read_mb_per_second);
+  const writeMb = num(disk.write_mb_per_second);
+  const ops = readOps === null && writeOps === null ? null : int(readOps) + int(writeOps);
+  const mb = readMb === null && writeMb === null ? null : int(readMb) + int(writeMb);
+  const provisionedIops = num(limits.disk_provisioned_iops) > 0 ? limits.disk_provisioned_iops : null;
+  const provisionedMb = num(limits.disk_provisioned_throughput_mb) > 0 ? limits.disk_provisioned_throughput_mb : null;
+  const shares = [
+    provisionedIops && ops !== null ? ops / provisionedIops : null,
+    provisionedMb && mb !== null ? mb / provisionedMb : null,
+  ].filter((value) => value !== null);
+  return {
+    available: Boolean(disk.available),
+    measured: ops !== null || mb !== null,
+    reason: typeof disk.reason === 'string' ? disk.reason : null,
+    device: typeof disk.device === 'string' ? disk.device : null,
+    readOps,
+    writeOps,
+    readMb,
+    writeMb,
+    ops,
+    mb,
+    provisionedIops,
+    provisionedMb,
+    // The busier of the two against what the disk is provisioned for; null without a figure.
+    usedFraction: shares.length ? Math.max(...shares) : null,
+  };
+}
+
+// How many reports in the history each bottleneck held work back, most frequent first.
+export function bottleneckTally(history) {
+  const counts = new Map();
+  for (const point of history || []) {
+    const code = point?.bottleneck;
+    if (typeof code !== 'string' || !code) continue;
+    counts.set(code, (counts.get(code) || 0) + 1);
+  }
+  return [...counts.entries()]
+    .map(([code, count]) => ({ code, count }))
+    .sort((a, b) => b.count - a.count || a.code.localeCompare(b.code));
+}
+
 // ok / warn / crit for a value where higher is worse. Never shown as colour alone.
 export function levelFor(value, warnAt, critAt) {
   const v = num(value);
@@ -224,6 +285,7 @@ export function operationsModel(response) {
     throttleKinds[kind] = Math.max(throttleKinds[kind] || 0, int(count));
   }
   const backoff = [runners, assessment].find((pool) => pool.backoff_active) || null;
+  const history = Array.isArray(status.history) ? status.history : [];
 
   return {
     mode: status.mode || runners.mode || 'fixed',
@@ -275,6 +337,9 @@ export function operationsModel(response) {
       diskFree: num(host.disk_free_bytes),
       diskFloorGb: num(limits.min_free_storage_gb),
       ioPressure: num(host.io_pressure),
+      ioPressureAvg60: num(host.io_pressure_avg60),
+      ioPressureAvg300: num(host.io_pressure_avg300),
+      disk: diskActivityModel(host.disk_activity, limits),
       memoryPressure: num(host.memory_pressure),
       cpuPressure: num(host.cpu_pressure),
       engineMemory: num(host.engine_memory_used_fraction),
@@ -298,7 +363,8 @@ export function operationsModel(response) {
     database: status.database_connections || null,
     scans,
     assessments,
-    history: Array.isArray(status.history) ? status.history : [],
+    history,
+    bottleneckTally: bottleneckTally(history),
   };
 }
 
