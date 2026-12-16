@@ -25,7 +25,7 @@ from .account_pool import AccountBinding, AccountRequirement
 from .account_pool import disabled_homes as account_disabled_homes
 from .claude_auth import CLAUDE_OAUTH_EXPIRY_ENV, prepare_claude_job_credentials
 from .codex_access import scan_access_program
-from .harnesses import HarnessError
+from .harnesses import READONLY_WORKSPACE_ENV, HarnessError
 from .provider_credentials import job_environment
 from .repository import (
     LOCAL_SNAPSHOT_REVISION,
@@ -97,6 +97,24 @@ class DependencyWorkspace:
     setup_timings_ms: dict[str, int] | None = None
     source_repo_dir: str | None = None
     runner_image: str | None = None
+
+
+@dataclass(frozen=True)
+class SharedWorkspaceTree:
+    """A prepared repository tree that several jobs read through a read-only runner mount.
+
+    It is a complete job workspace tree (``prepare_dependency_workspace`` output, with
+    ``WORKSPACE.json``/``WORKSPACE.md`` written for the runner path ``/workspace``), so a
+    job reading it sees the same files at the same paths as in its own copy.
+    """
+
+    metadata_id: int
+    repo_dir: str
+    checked_out_commit: str
+    manifest: dict[str, Any]
+    layout: str
+    manifest_json: str
+    source_repo_dir: str | None = None
 
 
 @dataclass(frozen=True)
@@ -468,6 +486,90 @@ def prepare_dependency_workspace(
         layout=prepared_tree.layout,
         manifest_json=prepared_tree.manifest_json,
         setup_timings_ms=timings,
+    )
+
+
+def shared_workspace_tree(prepared: DependencyWorkspace, metadata_id: int) -> SharedWorkspaceTree:
+    """Describe a prepared physical job workspace as a tree other jobs read (read-only).
+
+    Only a physical copy qualifies: an image workspace has no host tree to mount.
+    """
+
+    if getattr(prepared, "runner_image", None):
+        raise RepoError("an image workspace cannot be shared as a read-only tree")
+    repo_dir = str(prepared.repo_dir)
+    if not Path(repo_dir).is_dir():
+        raise RepoError("the shared workspace tree is missing")
+    return SharedWorkspaceTree(
+        metadata_id=int(metadata_id),
+        repo_dir=repo_dir,
+        checked_out_commit=prepared.checked_out_commit,
+        manifest=copy.deepcopy(prepared.manifest),
+        layout=prepared.layout,
+        manifest_json=prepared.manifest_json,
+        source_repo_dir=getattr(prepared, "source_repo_dir", None),
+    )
+
+
+def prepare_shared_tree_job_workspace(
+    *,
+    data_dir: str,
+    metadata_id: int,
+    shared_tree: SharedWorkspaceTree,
+    scan_id: Any | None = None,
+    agent_skills: list[dict[str, Any]] | None = None,
+    harness_name: str | None = None,
+    model_provider: str | None = None,
+    account_requirement: AccountRequirement | None = None,
+) -> DependencyWorkspace:
+    """A job workspace that reads ``shared_tree`` instead of copying the repository.
+
+    The job still gets its own private home (provider credentials, config and caches,
+    owned by the job's own uid, exactly as ``prepare_job_workspace`` makes it). Its
+    environment carries ``READONLY_WORKSPACE_ENV``, so the runner bind-mounts the
+    shared tree read-only at ``/workspace``. Cleaning the job workspace up removes only
+    the job's own directory, never the shared tree.
+    """
+
+    total_started = time.perf_counter()
+    timings: dict[str, int] = {}
+    home_started = time.perf_counter()
+    workspace = prepare_job_workspace(
+        data_dir,
+        metadata_id,
+        agent_skills=agent_skills,
+        harness_name=harness_name,
+        model_provider=model_provider,
+        account_requirement=account_requirement,
+    )
+    timings["job_home_ms"] = _elapsed_ms(home_started)
+    # Fail closed: a job that reads a shared tree always has the read-only marker.
+    workspace.env[READONLY_WORKSPACE_ENV] = "1"
+    if not Path(shared_tree.repo_dir).is_dir():
+        raise RepoError("the shared read-only workspace tree is missing")
+    timings["checkout_cache_ms"] = 0
+    timings["workspace_copy_ms"] = 0
+    timings["manifest_ms"] = 0
+    timings["shared_readonly_workspace"] = 1
+    timings["shared_workspace_metadata"] = int(shared_tree.metadata_id)
+    timings["total_ms"] = _elapsed_ms(total_started)
+    LOGGER.info(
+        "prepared %s workspace for metadata %s scan %s in %sms: %s",
+        "job",
+        metadata_id,
+        scan_id,
+        timings["total_ms"],
+        timings,
+    )
+    return DependencyWorkspace(
+        workspace=workspace,
+        repo_dir=shared_tree.repo_dir,
+        checked_out_commit=shared_tree.checked_out_commit,
+        manifest=copy.deepcopy(shared_tree.manifest),
+        layout=shared_tree.layout,
+        manifest_json=shared_tree.manifest_json,
+        setup_timings_ms=timings,
+        source_repo_dir=shared_tree.source_repo_dir,
     )
 
 

@@ -136,7 +136,8 @@ def test_retention_extends_sets_without_duplicating_scans(monkeypatch):
         retain_finished_after=datetime.now(timezone.utc),
         retain_inactive_after=datetime.now(timezone.utc),
     )
-    assert workspace_ids == {1, 1_500_000_007, 1_900_000_003, 1_600_000_004, 1_800_000_002}
+    # The run's shared read-only source tree (1.7e9 + run id) is kept with its evidence workspace.
+    assert workspace_ids == {1, 1_500_000_007, 1_900_000_003, 1_600_000_004, 1_800_000_002, 1_700_000_002}
     assert scan_ids == {2, 5, 8}
     assert out == [{"id": 2}, {"id": 5, "repo": "b"}, {"id": 8, "repo": "c"}]
 

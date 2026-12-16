@@ -47,6 +47,7 @@ from .verification_runner import (
     VERIFICATION_EVIDENCE_WORKSPACE_OFFSET,
     VERIFICATION_JOB_WORKSPACE_OFFSET,
     VerificationProcessor,
+    source_workspace_ids,
 )
 from .verification_store import PostgresVerificationStore
 
@@ -343,6 +344,8 @@ def retain_assessment_artifacts(
         job_offset=VERIFICATION_JOB_WORKSPACE_OFFSET,
         evidence_offset=VERIFICATION_EVIDENCE_WORKSPACE_OFFSET,
     )
+    # A run's shared read-only source tree lives exactly as long as its evidence workspace.
+    verification_ids = set(verification_ids) | source_workspace_ids(set(verification_ids))
     workspace_ids = set(workspace_ids) | set(verification_ids)
     scans = [*scans, *verification_scans]
     active_workspace_ids.update(workspace_ids)

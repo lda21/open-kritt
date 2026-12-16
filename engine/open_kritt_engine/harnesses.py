@@ -249,6 +249,9 @@ CLAUDE_WORKSPACE_SYSTEM_PROMPT = (
 TRUE_ENV_VALUES = {"1", "true", "yes", "on"}
 CLAUDE_RUNNER_WORKDIR = "/workspace"
 CLAUDE_RUNNER_HOME = "/home/runner"
+# Job environment marker (engine side only, never passed into the runner): the job's
+# workspace is a tree other jobs also read, so the runner mounts it read-only.
+READONLY_WORKSPACE_ENV = "OPEN_KRITT_WORKSPACE_READONLY"
 SCAN_SANDBOX_NETWORK_PREFIX = "open-kritt-scan-"
 CLAUDE_GENERATION_SYSTEM_PROMPT = (
     "Design the requested open-kritt draft from the supplied text only. Do not inspect files, run commands, "
@@ -884,14 +887,23 @@ def _host_path_for_engine_data_path(path: str) -> str:
     return str(host_root / relative)
 
 
-def _docker_container_name(repo_dir: str) -> str:
+def _docker_container_name(repo_dir: str, home: str | None = None) -> str:
     digest = hashlib.sha256(f"{repo_dir}:{time.time_ns()}:{os.getpid()}".encode()).hexdigest()[:12]
     metadata = "job"
-    for part in Path(repo_dir).parts:
+    # A shared read-only workspace lives in another job's directory: callers then pass the
+    # job home, which names the runner after the job itself.
+    parts = [*(Path(home).parts if home else ()), *Path(repo_dir).parts]
+    for part in parts:
         if part.startswith("metadata-"):
             metadata = re.sub(r"[^A-Za-z0-9_.-]+", "-", part)
             break
     return f"open-kritt-scan-{metadata}-{digest}"[:63].rstrip("-.")
+
+
+def readonly_workspace_requested(env: dict[str, str] | None) -> bool:
+    """Whether the job's workspace must be mounted read-only (see ``READONLY_WORKSPACE_ENV``)."""
+
+    return str((env or {}).get(READONLY_WORKSPACE_ENV) or "").strip().lower() in TRUE_ENV_VALUES
 
 
 def _container_path(value: str, *, repo_dir: str, home: str) -> str:
@@ -935,9 +947,10 @@ def _scan_docker_command(
 
     home_host = _host_path_for_engine_data_path(home)
     workspace_host = None if runner_image else _host_path_for_engine_data_path(repo_dir)
+    readonly_workspace = readonly_workspace_requested(env)
     image = runner_image or os.getenv("ENGINE_SCAN_RUNNER_IMAGE", "open-kritt-engine:local")
     user = "0:0"
-    container_name = _docker_container_name(repo_dir)
+    container_name = _docker_container_name(repo_dir, home if readonly_workspace else None)
     network = f"{SCAN_SANDBOX_NETWORK_PREFIX}{container_name.removeprefix('open-kritt-scan-')}"[:63].rstrip("-.")
     container_env = {
         "HOME": CLAUDE_RUNNER_HOME,
@@ -1001,12 +1014,12 @@ def _scan_docker_command(
     if reservation_mb > 0:
         docker_cmd.extend(["--memory-reservation", f"{reservation_mb}m"])
     if workspace_host is not None:
-        docker_cmd.extend(
-            [
-                "--mount",
-                f"type=bind,src={workspace_host},dst={CLAUDE_RUNNER_WORKDIR}",
-            ]
-        )
+        workspace_mount = f"type=bind,src={workspace_host},dst={CLAUDE_RUNNER_WORKDIR}"
+        if readonly_workspace:
+            # Enforced by the kernel (read-only bind mount): the runner, root in its
+            # container, has no CAP_SYS_ADMIN to remount it writable.
+            workspace_mount += ",readonly"
+        docker_cmd.extend(["--mount", workspace_mount])
     docker_cmd.extend(
         [
             "--mount",

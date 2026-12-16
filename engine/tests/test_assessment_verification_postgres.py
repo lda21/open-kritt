@@ -1214,3 +1214,163 @@ def test_a_ranker_that_could_not_be_read_is_not_cached_for_the_run(database, rep
     assert len(calls) == 2
     rubrics = [row["validation"]["level_rubric"]["source"] for row in verification_rows(db, run_id)]
     assert rubrics[0].startswith("default (ranker unavailable") and len(set(rubrics[1:])) == 1
+
+
+# -- shared read-only workspace (ENGINE_VERIFICATION_SHARED_WORKSPACE) -------------------------------
+
+
+def copying_prepare(repo):
+    """``prepare_dependency_workspace`` double that makes a physical copy of ``repo`` per call."""
+
+    import shutil
+    from pathlib import Path
+
+    calls = []
+    lock = threading.Lock()
+
+    def prepare(**kwargs):
+        with lock:
+            calls.append(int(kwargs["metadata_id"]))
+        root = Path(kwargs["data_dir"]) / "jobs" / f"metadata-{kwargs['metadata_id']}"
+        (root / "home").mkdir(parents=True, exist_ok=True)
+        shutil.copytree(repo, root / "workspace", dirs_exist_ok=True)
+        return SimpleNamespace(
+            workspace=SimpleNamespace(
+                root_dir=str(root),
+                env={"HOME": str(root / "home")},
+                provider_account_provider=None,
+                provider_account_home=None,
+            ),
+            repo_dir=str(root / "workspace"),
+            checked_out_commit="abc123",
+            manifest={"primary": {"path": "/workspace"}, "dependencies": []},
+            layout="Current working directory / primary repository root: /workspace",
+            manifest_json='{"primary": {"path": "/workspace"}}',
+            source_repo_dir=None,
+            runner_image=None,
+        )
+
+    prepare.calls = calls
+    return prepare
+
+
+class WorkspaceHarness(VerifyHarness):
+    """Also records the workspace each job's runner is given."""
+
+    def run(self, *, repo_dir, env, **kwargs):
+        with self.lock:
+            self.workspaces = [*getattr(self, "workspaces", []), (repo_dir, dict(env))]
+        return super().run(repo_dir=repo_dir, env=env, **kwargs)
+
+
+def shared_verifier(db, repo, tmp_path):
+    verifier = make_verifier(db, repo, tmp_path)
+    prepare = copying_prepare(repo)
+    verifier.prepare_workspace = prepare
+    verifier.runner.prepare_workspace = prepare
+    return verifier, prepare
+
+
+def job_dirs(tmp_path, offset):
+    from pathlib import Path
+
+    jobs = Path(tmp_path / "data" / "jobs")
+    if not jobs.is_dir():
+        return []
+    return sorted(
+        path.name for path in jobs.iterdir() if offset <= int(path.name.removeprefix("metadata-")) < offset + 10**8
+    )
+
+
+def test_shared_workspace_jobs_read_one_read_only_tree_per_run_and_copy_nothing(database, repo, tmp_path, monkeypatch):
+    from open_kritt_engine.assessments.verification_runner import (
+        VERIFICATION_EVIDENCE_WORKSPACE_OFFSET,
+        VERIFICATION_JOB_WORKSPACE_OFFSET,
+        VERIFICATION_SOURCE_WORKSPACE_OFFSET,
+    )
+    from open_kritt_engine.harnesses import READONLY_WORKSPACE_ENV
+
+    monkeypatch.setenv("ENGINE_VERIFICATION_SHARED_WORKSPACE", "true")
+    db, created = database
+    assessment_id, _ids = seed_completed(db, created)
+    run_id = create_run(db, assessment_id, provider="openrouter", harness="claude-code")
+    verifier, prepare = shared_verifier(db, repo, tmp_path)
+    harness = WorkspaceHarness()
+
+    run_verifier(verifier, db, [run_id], harness, workers=4)
+
+    assert run_row(db, run_id)["status"] == "completed"
+    assert sorted(harness.titles()) == sorted(DEFAULT_TARGETS)
+    assert all(row["status"] == "completed" and row["verdict"] for row in verification_rows(db, run_id))
+    source_id = VERIFICATION_SOURCE_WORKSPACE_OFFSET + run_id
+    # One copy for the evidence checks and one for the jobs, never one per job.
+    assert sorted(prepare.calls) == sorted([VERIFICATION_EVIDENCE_WORKSPACE_OFFSET + run_id, source_id])
+    source_tree = str(tmp_path / "data" / "jobs" / f"metadata-{source_id}" / "workspace")
+    assert {repo_dir for repo_dir, _env in harness.workspaces} == {source_tree}
+    assert all(env[READONLY_WORKSPACE_ENV] == "1" for _repo_dir, env in harness.workspaces)
+    homes = [env["HOME"] for _repo_dir, env in harness.workspaces]
+    assert len(set(homes)) == len(DEFAULT_TARGETS)
+    job_ids = [int(home.split("metadata-")[1].split("/")[0]) for home in homes]
+    assert all(VERIFICATION_JOB_WORKSPACE_OFFSET < job_id < VERIFICATION_SOURCE_WORKSPACE_OFFSET for job_id in job_ids)
+    # Released with the run: the tree, the evidence workspace and every job directory are gone.
+    assert job_dirs(tmp_path, VERIFICATION_SOURCE_WORKSPACE_OFFSET) == []
+    assert job_dirs(tmp_path, VERIFICATION_EVIDENCE_WORKSPACE_OFFSET) == []
+    assert job_dirs(tmp_path, VERIFICATION_JOB_WORKSPACE_OFFSET) == []
+
+
+def test_shared_workspace_is_rebuilt_when_a_stopped_run_resumes_and_refusals_stay_final(
+    database, repo, tmp_path, monkeypatch
+):
+    from open_kritt_engine.assessments.verification_runner import VERIFICATION_SOURCE_WORKSPACE_OFFSET
+
+    monkeypatch.setenv("ENGINE_VERIFICATION_SHARED_WORKSPACE", "true")
+    monkeypatch.setenv("ENGINE_CYBER_SAFETY_RETRY_COUNT", "3")
+    db, created = database
+    assessment_id, ids = seed_completed(db, created)
+    run_id = create_run(db, assessment_id, provider="openrouter", harness="claude-code")
+    verifier, prepare = shared_verifier(db, repo, tmp_path)
+    harness = WorkspaceHarness(refuse=("Alpha",))
+    source_id = VERIFICATION_SOURCE_WORKSPACE_OFFSET + run_id
+
+    run_verifier(verifier, db, [run_id], harness, workers=1)
+    assert run_row(db, run_id)["status"] == "stopped"
+    assert prepare.calls.count(source_id) == 1
+    assert job_dirs(tmp_path, VERIFICATION_SOURCE_WORKSPACE_OFFSET) == []  # released with the stopped run
+
+    with db.connect() as conn:
+        conn.execute(
+            "UPDATE workflows.assessment_verification_runs SET status = 'pending', error = NULL WHERE id = %s",
+            (run_id,),
+        )
+    run_verifier(verifier, db, [run_id], harness, workers=2)
+
+    assert run_row(db, run_id)["status"] == "completed"
+    assert prepare.calls.count(source_id) == 2
+    assert harness.titles().count("Alpha") == 1
+    assert {row["finding_id"]: row["status"] for row in verification_rows(db, run_id)}[ids["Alpha"]] == "refused"
+    assert job_dirs(tmp_path, VERIFICATION_SOURCE_WORKSPACE_OFFSET) == []
+
+
+def test_without_the_setting_every_job_still_gets_its_own_writable_copy(database, repo, tmp_path):
+    from open_kritt_engine.assessments.verification_runner import (
+        VERIFICATION_EVIDENCE_WORKSPACE_OFFSET,
+        VERIFICATION_JOB_WORKSPACE_OFFSET,
+    )
+    from open_kritt_engine.harnesses import READONLY_WORKSPACE_ENV
+
+    db, created = database
+    assessment_id, _ids = seed_completed(db, created)
+    run_id = create_run(db, assessment_id, provider="openrouter", harness="claude-code")
+    verifier, prepare = shared_verifier(db, repo, tmp_path)
+    harness = WorkspaceHarness()
+
+    run_verifier(verifier, db, [run_id], harness, workers=2)
+
+    assert run_row(db, run_id)["status"] == "completed"
+    job_copies = [call for call in prepare.calls if call != VERIFICATION_EVIDENCE_WORKSPACE_OFFSET + run_id]
+    assert len(job_copies) == len(DEFAULT_TARGETS)
+    assert all(
+        VERIFICATION_JOB_WORKSPACE_OFFSET <= call < VERIFICATION_EVIDENCE_WORKSPACE_OFFSET for call in job_copies
+    )
+    assert len({repo_dir for repo_dir, _env in harness.workspaces}) == len(DEFAULT_TARGETS)
+    assert not any(READONLY_WORKSPACE_ENV in env for _repo_dir, env in harness.workspaces)

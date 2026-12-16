@@ -2661,6 +2661,11 @@ class AssessmentProcessor:
             account_requirement=requirement,
         )
 
+    def _prepare_model_job_workspace(self, job: dict[str, Any], **arguments: Any):
+        """The job's workspace: a private physical copy (or image) of the scan's repositories."""
+
+        return self.prepare_workspace(**arguments)
+
     def _run_model_job(
         self,
         assessment: dict[str, Any],
@@ -2702,7 +2707,8 @@ class AssessmentProcessor:
                 "harness": selection.harness,
                 "thinking_effort": selection.thinking_effort,
             }
-            prepared = self.prepare_workspace(
+            prepared = self._prepare_model_job_workspace(
+                job,
                 data_dir=self.data_dir,
                 checkout_cache_dir=getattr(self.config, "checkout_cache_dir", None),
                 metadata_id=workspace_id,

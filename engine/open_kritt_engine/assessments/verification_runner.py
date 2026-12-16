@@ -30,7 +30,13 @@ What differs from an assessment validation job:
   or invalid level is stored as ``None`` with a reason without failing the
   verdict (the primary validation prompt and contract are not changed);
 * systemic failures (authentication, unverified access program, model not
-  available) fail the run, not the assessment.
+  available) fail the run, not the assessment;
+* with ``ENGINE_VERIFICATION_SHARED_WORKSPACE`` on (and the copy workspace mode),
+  the jobs of a run do not copy the repository each: the run prepares one source
+  tree (``VERIFICATION_SOURCE_WORKSPACE_OFFSET + run id``) that every job's runner
+  mounts read-only at ``/workspace``; each job still gets its own private home
+  (credentials, config) under its own uid. The tree lives as long as the run's
+  evidence workspace and is rebuilt on the first job after a restart or resume.
 
 Jobs left ``running`` by an engine that stopped are requeued at the next pass
 (checkpoint/resume): completed jobs are never rerun.
@@ -58,10 +64,15 @@ from ..codex_access import CONFIGURATION_KEY, normalize_access_program
 from ..harnesses import CAPACITY_RATE_LIMIT_FAILURES, PRECONDITION_PENDING_FAILURES, HarnessError
 from ..job_audit import _REFUSAL_TEXT_RE, summarize_harness_result_output
 from ..neutral_ranker import DEFAULT_NEUTRAL_LEVEL_DEFINITIONS
+from ..runtime_config import runtime_value
 from ..workspace import (
+    SharedWorkspaceTree,
     cleanup_job_workspace,
+    image_workspace_enabled,
     mark_provider_account_rate_limited,
     prepare_dependency_workspace,
+    prepare_shared_tree_job_workspace,
+    shared_workspace_tree,
 )
 from .catalog import AsvsCatalog
 from .evidence import EvidenceRoot
@@ -100,7 +111,13 @@ LOGGER = logging.getLogger("open_kritt_engine.assessments.verification")
 VERIFICATION_STAGE = "verification"
 # Workspace id ranges (``jobs/metadata-<id>``) next to the assessment ones (1.5e9 jobs, 1.9e9 evidence).
 VERIFICATION_JOB_WORKSPACE_OFFSET = 1_600_000_000
+# The per-run source tree the jobs' runners mount read-only (shared workspace mode).
+VERIFICATION_SOURCE_WORKSPACE_OFFSET = 1_700_000_000
 VERIFICATION_EVIDENCE_WORKSPACE_OFFSET = 1_800_000_000
+# Width of each per-run workspace id range (run ids stay far below it).
+VERIFICATION_RUN_WORKSPACE_SPAN = 100_000_000
+SHARED_WORKSPACE_SETTING = "ENGINE_VERIFICATION_SHARED_WORKSPACE"
+_TRUE_VALUES = {"1", "true", "yes", "on"}
 # Migration 046 keeps the section when a report is replaced; the repair pass covers reports
 # written while the row had none (for example a report cleared and rebuilt). It is a safety net,
 # driven from the runs table (only assessments that have a run are looked at).
@@ -111,6 +128,25 @@ REPORT_REPAIR_INTERVAL_SECONDS = 30.0
 MAX_CREDENTIAL_BUSY_DEFERRALS = 5
 CREDENTIAL_BUSY_DELAY_SECONDS = 10.0
 CREDENTIAL_BUSY_SPREAD_SECONDS = 10
+
+
+def shared_workspace_enabled(data_dir: str | None = None) -> bool:
+    """Whether verification jobs read one read-only source tree per run instead of a copy each (default off)."""
+
+    raw = runtime_value(SHARED_WORKSPACE_SETTING, "false", data_dir=data_dir or None)
+    return str(raw or "").strip().lower() in _TRUE_VALUES
+
+
+def source_workspace_ids(workspace_ids: set[int]) -> set[int]:
+    """The source-tree workspace ids of the runs whose evidence workspace ids are listed (cleanup retention)."""
+
+    return {
+        VERIFICATION_SOURCE_WORKSPACE_OFFSET + (int(workspace_id) - VERIFICATION_EVIDENCE_WORKSPACE_OFFSET)
+        for workspace_id in workspace_ids
+        if VERIFICATION_EVIDENCE_WORKSPACE_OFFSET
+        <= int(workspace_id)
+        < VERIFICATION_EVIDENCE_WORKSPACE_OFFSET + VERIFICATION_RUN_WORKSPACE_SPAN
+    }
 
 
 def credential_busy_delay(deferrals: int, job_id: int) -> float:
@@ -233,9 +269,34 @@ class _VerificationModelRunner(AssessmentProcessor):
 
     job_workspace_offset = VERIFICATION_JOB_WORKSPACE_OFFSET
 
+    def __init__(self, *, prepare_shared_workspace: Callable[..., Any] = prepare_shared_tree_job_workspace, **kwargs):
+        super().__init__(**kwargs)
+        self.prepare_shared_workspace = prepare_shared_workspace
+
     def cyber_safety_retry_count(self) -> int:
         # A refused verification request is never sent again.
         return 0
+
+    def _prepare_model_job_workspace(self, job: dict[str, Any], **arguments: Any):
+        """A private home over the run's read-only source tree when there is one, else the usual copy."""
+
+        shared = job.get("shared_workspace")
+        if (
+            not isinstance(shared, SharedWorkspaceTree)
+            or arguments.get("use_snapshot_image")
+            or not os.path.isdir(shared.repo_dir)
+        ):
+            return super()._prepare_model_job_workspace(job, **arguments)
+        return self.prepare_shared_workspace(
+            data_dir=arguments["data_dir"],
+            metadata_id=arguments["metadata_id"],
+            shared_tree=shared,
+            scan_id=(arguments.get("scan") or {}).get("id"),
+            agent_skills=arguments.get("agent_skills"),
+            harness_name=arguments.get("harness_name"),
+            model_provider=arguments.get("model_provider"),
+            account_requirement=arguments.get("account_requirement"),
+        )
 
 
 def selection_problem(run: dict[str, Any]) -> str | None:
@@ -313,6 +374,7 @@ class VerificationProcessor:
         config,
         catalog: AsvsCatalog | None = None,
         prepare_workspace: Callable[..., Any] = prepare_dependency_workspace,
+        prepare_shared_workspace: Callable[..., Any] = prepare_shared_tree_job_workspace,
         engine_started_at: datetime | None = None,
         clock: Callable[[], datetime] | None = None,
         audit_enabled: bool = True,
@@ -326,6 +388,7 @@ class VerificationProcessor:
             config=config,
             catalog=catalog,
             prepare_workspace=prepare_workspace,
+            prepare_shared_workspace=prepare_shared_workspace,
             engine_started_at=self.engine_started_at,
             clock=self.clock,
             audit_enabled=audit_enabled,
@@ -334,6 +397,9 @@ class VerificationProcessor:
         self.config = config
         self._evidence: dict[int, EvidenceRoot] = {}
         self._evidence_lock = threading.Lock()
+        # run id -> the run's read-only source tree (shared workspace mode)
+        self._sources: dict[int, SharedWorkspaceTree] = {}
+        self._source_lock = threading.Lock()
         self._last_repair: float | None = None
         # run id -> (level definitions, rubric): the ranker is resolved once per run, not per job.
         self._level_definitions: dict[int, tuple[str, dict[str, Any]]] = {}
@@ -425,6 +491,7 @@ class VerificationProcessor:
             return
 
         evidence_root = self.evidence_root(run, scans)
+        shared_workspace = self.shared_workspace(run, scans)
         config = assessment_configuration(assessment)
         known = self.runner.known_cwe_ids()
 
@@ -463,6 +530,7 @@ class VerificationProcessor:
             "target_key": f"run-{run_id}:finding-{int(job['finding_id'])}",
             "attempts": job.get("attempts") or 0,
             "rate_limit_deferrals": job.get("rate_limit_deferrals") or 0,
+            "shared_workspace": shared_workspace,
         }
         try:
             outcome = self.runner._run_model_job(
@@ -814,6 +882,57 @@ class VerificationProcessor:
                 self._evidence[run_id] = root
             return root
 
+    def shared_workspace(self, run: dict[str, Any], scans: list[dict[str, Any]]) -> SharedWorkspaceTree | None:
+        """The run's source tree that its jobs' runners mount read-only, or ``None`` (each job copies).
+
+        Prepared once per run (and again when it is missing, for example after a restart or a
+        resume), exactly as a job's own copy is prepared, so the jobs see the same files at the
+        same paths. ``None`` when the setting is off, in image workspace mode (no copies to
+        save) or when it cannot be prepared: the jobs then fall back to their own copy.
+        """
+
+        data_dir = self.data_dir or None
+        if not data_dir or not shared_workspace_enabled(data_dir) or image_workspace_enabled(data_dir=data_dir):
+            return None
+        run_id = int(run["id"])
+        with self._source_lock:
+            cached = self._sources.get(run_id)
+            if cached is not None and os.path.isdir(cached.repo_dir):
+                return cached
+            self._sources.pop(run_id, None)
+            workspace_id = VERIFICATION_SOURCE_WORKSPACE_OFFSET + run_id
+            started = time.perf_counter()
+            try:
+                cleanup_job_workspace(self.data_dir, workspace_id)
+                prepared = self.prepare_workspace(
+                    data_dir=self.data_dir,
+                    checkout_cache_dir=getattr(self.config, "checkout_cache_dir", None),
+                    metadata_id=workspace_id,
+                    scan=primary_member_scan(scans),
+                    github_token=getattr(self.config, "github_token", None),
+                    agent_skills=[],
+                    harness_name="none",
+                    model_provider=None,
+                    use_snapshot_image=False,
+                )
+                tree = shared_workspace_tree(prepared, workspace_id)
+            except Exception as exc:  # noqa: BLE001 - the jobs fall back to their own copy
+                LOGGER.warning(
+                    "verification run %s shared read-only workspace unavailable (%s); jobs copy the repository",
+                    run_id,
+                    type(exc).__name__,
+                )
+                cleanup_job_workspace(self.data_dir, workspace_id)
+                return None
+            self._sources[run_id] = tree
+            LOGGER.info(
+                "verification run %s: shared read-only workspace metadata-%s ready in %sms",
+                run_id,
+                workspace_id,
+                int((time.perf_counter() - started) * 1000),
+            )
+            return tree
+
     def _release_if_idle(self, run_id: int) -> None:
         """Drop the evidence workspace of a run that is no longer active once none of its jobs is running."""
 
@@ -824,9 +943,17 @@ class VerificationProcessor:
             self._release_evidence(run_id)
 
     def _release_evidence(self, run_id: int) -> None:
+        """Drop the run's evidence workspace and its shared read-only source tree."""
+
         with self._evidence_lock:
             self._evidence.pop(run_id, None)
         with self._level_definitions_lock:
             self._level_definitions.pop(run_id, None)
         if self.data_dir:
             cleanup_job_workspace(self.data_dir, VERIFICATION_EVIDENCE_WORKSPACE_OFFSET + run_id)
+        # Under the source lock: a tree being built for a resumed run is removed only once
+        # complete, and the next job of that run then finds it missing and builds it again.
+        with self._source_lock:
+            self._sources.pop(run_id, None)
+            if self.data_dir:
+                cleanup_job_workspace(self.data_dir, VERIFICATION_SOURCE_WORKSPACE_OFFSET + run_id)
